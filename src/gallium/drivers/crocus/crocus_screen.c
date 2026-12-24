@@ -289,6 +289,7 @@ crocus_init_screen_caps(struct crocus_screen *screen)
    caps->gl_clamp = true;
    caps->legacy_math_rules = true;
    caps->native_fence_fd = true;
+   caps->polygon_stipple = true;
 
    caps->int64 =
    caps->shader_ballot =
@@ -354,6 +355,7 @@ crocus_init_screen_caps(struct crocus_screen *screen)
    caps->glsl_feature_level_compatibility =
    caps->glsl_feature_level = devinfo->verx10 >= 75 ? 460 :
       (devinfo->ver >= 7 ? 420 : (devinfo->ver >= 6 ? 330 : 140));
+   caps->fs_sample_variables = devinfo->ver >= 7;
    caps->clip_planes = devinfo->verx10 < 45 ? 6 : 1; // defaults to MAX (8)
    /* 3DSTATE_CONSTANT_XS requires the start of UBOs to be 32B aligned */
    caps->constant_buffer_offset_alignment = 32;
@@ -374,6 +376,7 @@ crocus_init_screen_caps(struct crocus_screen *screen)
    caps->max_texture_gather_offset = devinfo->ver >= 7 ? 31 :
       (devinfo->ver == 6 ? 7 : 0);
    caps->max_vertex_streams = devinfo->ver >= 7 ? 4 : 1;
+   caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
    caps->vendor_id = 0x8086;
    caps->device_id = screen->pci_id;
 
@@ -620,6 +623,8 @@ crocus_screen_create(int fd, const struct pipe_screen_config *config)
    screen->compiler->shader_perf_log = crocus_shader_perf_log;
    screen->compiler->supports_shader_constants = false;
    screen->compiler->constant_buffer_0_is_relative = true;
+   screen->compiler->limit_trig_input_range =
+      screen->driconf.limit_trig_input_range;
 
    if (screen->devinfo.ver >= 7) {
       screen->l3_config_3d = crocus_get_default_l3_config(&screen->devinfo, false);

@@ -24,6 +24,7 @@
 #include "nir/pipe_nir.h"
 #include "util/format/u_format.h"
 #include "util/perf/cpu_trace.h"
+#include "util/u_gen_mipmap.h"
 #include "util/u_surface.h"
 #include "util/u_blitter.h"
 #include "compiler/nir/nir_builder.h"
@@ -268,11 +269,22 @@ v3d_generate_mipmap(struct pipe_context *pctx,
                                          layer, layer,
                                          true)) {
                         assert(layer == first_layer);
-                        return false;
+                        goto fallback;
                 }
         }
 
         return true;
+
+fallback:
+        perf_debug("Software fallback for generate_mipmap()");
+        unsigned filter = PIPE_TEX_FILTER_NEAREST;
+
+        /* Check if the format supports filtering */
+        if (v3d_format_supports_filtering(devinfo, format))
+                filter = PIPE_TEX_FILTER_LINEAR;
+
+        return util_gen_mipmap(pctx, prsc, format, base_level, last_level,
+                               first_layer, last_layer, filter);
 }
 
 static void
@@ -467,6 +479,26 @@ v3d_tlb_blit_fast(struct pipe_context *pctx, struct pipe_blit_info *info)
         if (!(job->store & (PIPE_CLEAR_COLOR0 << idx)))
                 return;
 
+        /* The jobs that use the blit destination have to be submitted before
+         * the blit, and that includes this job if it uses it too:
+         *
+         * - If it samples the destination, the draws that sampled it before
+         *   the blit would then see the results of the blit.
+         *
+         * - If the destination is another of its attachments, the job would
+         *   store two of its tile buffers to it: the one of that attachment
+         *   and the one of the blit source.
+         *
+         * The attachments are in write_jobs since the job was created, but
+         * their BOs are only added to job->bos by the first draw that writes
+         * to them, so both checks are needed.
+         */
+        struct hash_entry *dst_entry =
+                _mesa_hash_table_search(v3d->write_jobs, info->dst.resource);
+        if ((dst_entry && dst_entry->data == job) ||
+            _mesa_set_search(job->bos, v3d_resource(info->dst.resource)->bo))
+                return;
+
         struct pipe_surface dbuf;
         v3d_set_blit_surface(&dbuf, pctx, info->dst.resource,
                              info->dst.format, info->dst.level,
@@ -487,13 +519,14 @@ v3d_tlb_blit_fast(struct pipe_context *pctx, struct pipe_blit_info *info)
 
         MESA_TRACE_FUNC();
 
-        /* If we had any other jobs writing to the blit dst we should submit
-         * them now before we blit.
+        /* If we had any other jobs writing to the blit dst, or reading it,
+         * we should submit them now before we blit. Flushing the jobs that
+         * read it flushes the ones writing it too.
          *
-         * FIXME: We could just drop these jobs completely if they are
-         * rendering a subset of the resource being blit here.
+         * FIXME: We could just drop the jobs writing it completely if they
+         * are rendering a subset of the resource being blit here.
          */
-        v3d_flush_jobs_writing_resource(v3d, info->dst.resource,
+        v3d_flush_jobs_reading_resource(v3d, info->dst.resource,
                                         V3D_FLUSH_DEFAULT, false);
 
         /* Program the job to blit from the TLB into the destination buffer */
@@ -813,6 +846,7 @@ static void
 v3d_sand8_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
 {
         struct v3d_context *v3d = v3d_context(pctx);
+        struct v3d_device_info *devinfo = &v3d->screen->devinfo;
         struct v3d_resource *src = v3d_resource(info->src.resource);
         ASSERTED struct v3d_resource *dst = v3d_resource(info->dst.resource);
 
@@ -834,10 +868,18 @@ v3d_sand8_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
         assert(info->src.box.width == info->dst.box.width);
         assert(info->src.box.height == info->dst.box.height);
 
+        /* V3D 7.x is able to detile SAND formats in hardware */
+        if (v3d_X(devinfo, tfu_sand)(pctx, info->dst.resource, info->dst.level,
+                                     info->src.resource, info->src.level)) {
+                info->mask &= ~PIPE_MASK_RGBA;
+                return;
+        }
+
         MESA_TRACE_FUNC();
 
         v3d_blitter_save(v3d, info->render_condition_enable ?
-                         V3D_BLIT_COND : V3D_BLIT);
+                         V3D_BLIT_COND | V3D_SAVE_FRAGMENT_CONSTANT :
+                         V3D_BLIT | V3D_SAVE_FRAGMENT_CONSTANT);
 
         struct pipe_surface dst_surf;
         /* Although the src textures are cpp=1 or cpp=2, the dst texture
@@ -857,7 +899,7 @@ v3d_sand8_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
         pipe_surface_size(&dst_surf, &width, &height);
         width = align(width, 8) / 2;
         if (src->cpp == 1)
-                height /= 2;
+                height = DIV_ROUND_UP(height, 2);
 
         /* Set the constant buffer. */
         struct pipe_constant_buffer cb_uniforms = {
@@ -1124,6 +1166,7 @@ static void
 v3d_sand30_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
 {
         struct v3d_context *v3d = v3d_context(pctx);
+        struct v3d_device_info *devinfo = &v3d->screen->devinfo;
         struct v3d_resource *src = v3d_resource(info->src.resource);
         ASSERTED struct v3d_resource *dst = v3d_resource(info->dst.resource);
 
@@ -1146,10 +1189,18 @@ v3d_sand30_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
         assert(info->src.box.width == info->dst.box.width);
         assert(info->src.box.height == info->dst.box.height);
 
+        /* V3D 7.x is able to detile SAND formats in hardware */
+        if (v3d_X(devinfo, tfu_sand)(pctx, info->dst.resource, info->dst.level,
+                                     info->src.resource, info->src.level)) {
+                info->mask &= ~PIPE_MASK_RGBA;
+                return;
+        }
+
         MESA_TRACE_FUNC();
 
         v3d_blitter_save(v3d, info->render_condition_enable ?
-                         V3D_BLIT_COND : V3D_BLIT);
+                         V3D_BLIT_COND | V3D_SAVE_FRAGMENT_CONSTANT :
+                         V3D_BLIT | V3D_SAVE_FRAGMENT_CONSTANT);
 
         struct pipe_surface dst_surf;
         v3d_set_blit_surface(&dst_surf, pctx, info->dst.resource,
@@ -1163,7 +1214,7 @@ v3d_sand30_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
          */
         unsigned width, height;
         pipe_surface_size(&dst_surf, &width, &height);
-        height /= 2;
+        height = DIV_ROUND_UP(height, 2);
         width = align(width, 8);
         if (src->cpp == 2)
                 width /= 2;

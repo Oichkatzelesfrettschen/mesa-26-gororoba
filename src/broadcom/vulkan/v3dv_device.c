@@ -65,7 +65,7 @@
 
 #include <sys/stat.h>
 
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
 #include <vndk/hardware_buffer.h>
 #include "util/u_gralloc/u_gralloc.h"
 #endif
@@ -85,7 +85,7 @@
 
 #define V3DV_API_VERSION VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION)
 
-#ifdef ANDROID_STRICT
+#ifdef MESA_ANDROID_STRICT
 #if ANDROID_API_LEVEL <= 32
 /* Android 12.1 and lower support only Vulkan API v1.1 */
 #undef V3DV_API_VERSION
@@ -202,6 +202,10 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .KHR_maintenance3                     = true,
       .KHR_maintenance4                     = true,
       .KHR_maintenance5                     = true,
+      .KHR_maintenance6                     = true,
+      .KHR_maintenance7                     = true,
+      .KHR_maintenance8                     = true,
+      .KHR_map_memory2                      = true,
       .KHR_multiview                        = true,
       .KHR_pipeline_executable_properties   = true,
       .KHR_separate_depth_stencil_layouts   = true,
@@ -223,6 +227,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .KHR_shader_integer_dot_product       = true,
       .KHR_shader_terminate_invocation      = true,
       .KHR_synchronization2                 = true,
+      .KHR_unified_image_layouts            = true,
       .KHR_workgroup_memory_explicit_layout = true,
 #ifdef V3DV_USE_WSI_PLATFORM
       .KHR_swapchain                        = true,
@@ -238,6 +243,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .KHR_vertex_attribute_divisor         = true,
       .KHR_vulkan_memory_model              = true,
       .KHR_zero_initialize_workgroup_memory = true,
+      .ARM_rasterization_order_attachment_access = true,
       .EXT_4444_formats                     = true,
       .EXT_attachment_feedback_loop_layout  = true,
       .EXT_border_color_swizzle             = true,
@@ -247,6 +253,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .EXT_depth_clamp_zero_one             = device->devinfo.ver >= 71,
       .EXT_depth_clip_control               = true,
       .EXT_depth_clip_enable                = device->devinfo.ver >= 71,
+      .EXT_device_memory_report             = true,
       .EXT_load_store_op_none               = true,
       .EXT_inline_uniform_block             = true,
       .EXT_extended_dynamic_state           = true,
@@ -256,6 +263,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .EXT_hdr_metadata                     = true,
 #endif
       .EXT_host_query_reset                 = true,
+      .EXT_host_image_copy                  = true,
       .EXT_image_drm_format_modifier        = true,
       .EXT_image_robustness                 = true,
       .EXT_index_type_uint8                 = true,
@@ -266,6 +274,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .EXT_pipeline_creation_cache_control  = true,
       .EXT_pipeline_creation_feedback       = true,
       .EXT_pipeline_robustness              = true,
+      .EXT_rasterization_order_attachment_access = true,
       .EXT_robustness2                      = true,
       .EXT_primitive_topology_list_restart  = true,
       .EXT_private_data                     = true,
@@ -286,7 +295,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(device->vk.instance, &v3dv_instance->drirc.options),
 #endif
    };
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    struct u_gralloc *gralloc = vk_android_get_ugralloc();
    if (gralloc && u_gralloc_get_type(gralloc) != U_GRALLOC_TYPE_FALLBACK) {
       ext->ANDROID_external_memory_android_hardware_buffer = true;
@@ -295,10 +304,10 @@ get_device_extensions(const struct v3dv_physical_device *device,
 #endif
 }
 
-/* V3D_WEBGPU_OVERRIDE=1 advertises higher limits and features required by
- * Dawn/WebGPU implementation that is over what V3D actually supports. Turn
- * on for WebGPU usage with the understanding that the over-advertised paths
- * may fail or assert.
+/* V3D_WEBGPU_OVERRIDE=1 advertises higher limits required by Dawn/WebGPU
+ * implementation that are over what V3D actually supports. Turn on for WebGPU
+ * usage with the understanding that the over-advertised paths may fail or
+ * assert.
  */
 bool
 v3dv_webgpu_override_enabled(void)
@@ -313,8 +322,6 @@ static void
 get_features(const struct v3dv_physical_device *physical_device,
              struct vk_features *features)
 {
-   const bool webgpu = v3dv_webgpu_override_enabled();
-
    *features = (struct vk_features) {
       /* Vulkan 1.0 */
       .robustBufferAccess = true, /* This feature is mandatory */
@@ -326,7 +333,7 @@ get_features(const struct v3dv_physical_device *physical_device,
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
-      .multiDrawIndirect = false,
+      .multiDrawIndirect = true,
       .drawIndirectFirstInstance = true,
       .depthClamp = physical_device->devinfo.ver >= 71,
       .depthClampZeroOne = physical_device->devinfo.ver >= 71,
@@ -355,14 +362,10 @@ get_features(const struct v3dv_physical_device *physical_device,
       .shaderStorageImageMultisample = false,
       .shaderStorageImageReadWithoutFormat = true,
       .shaderStorageImageWriteWithoutFormat = false,
-      /* Next four features are not actually implemented yet; advertise them
-       * only under V3D_WEBGPU_OVERRIDE=1 so Dawn/WebGPU setups can claim they
-       * are available. Debug build will assert if feature is really used.
-       */
-      .shaderUniformBufferArrayDynamicIndexing = webgpu,
-      .shaderSampledImageArrayDynamicIndexing = webgpu,
-      .shaderStorageBufferArrayDynamicIndexing = webgpu,
-      .shaderStorageImageArrayDynamicIndexing = webgpu,
+      .shaderUniformBufferArrayDynamicIndexing = true,
+      .shaderSampledImageArrayDynamicIndexing = true,
+      .shaderStorageBufferArrayDynamicIndexing = true,
+      .shaderStorageImageArrayDynamicIndexing = true,
       .shaderClipDistance = true,
       .shaderCullDistance = false,
       .shaderFloat16 = physical_device->devinfo.ver >= 71,
@@ -446,6 +449,9 @@ get_features(const struct v3dv_physical_device *physical_device,
       .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = true,
 
+      .shaderUniformTexelBufferArrayDynamicIndexing = true,
+      .shaderStorageTexelBufferArrayDynamicIndexing = true,
+
       .bufferDeviceAddress = true,
       .bufferDeviceAddressCaptureReplay = false,
       .bufferDeviceAddressMultiDevice = false,
@@ -494,6 +500,11 @@ get_features(const struct v3dv_physical_device *physical_device,
 
       /* VK_EXT_color_write_enable */
       .colorWriteEnable = true,
+
+      /* VK_EXT_rasterization_order_attachment_access */
+      .rasterizationOrderColorAttachmentAccess = true,
+      .rasterizationOrderDepthAttachmentAccess = true,
+      .rasterizationOrderStencilAttachmentAccess = true,
 
       /* VK_EXT_extended_dynamic_state */
       .extendedDynamicState = true,
@@ -547,6 +558,9 @@ get_features(const struct v3dv_physical_device *physical_device,
       /* VK_EXT_depth_clip_enable */
       .depthClipEnable = physical_device->devinfo.ver >= 71,
 
+      /* VK_EXT_device_memory_report */
+      .deviceMemoryReport = true,
+
       /* VK_EXT_attachment_feedback_loop_layout */
       .attachmentFeedbackLoopLayout = true,
 
@@ -580,6 +594,10 @@ get_features(const struct v3dv_physical_device *physical_device,
       /* VK_KHR_maintenance5 */
       .maintenance5 = true,
 
+      /* VK_KHR_unified_layouts */
+      .unifiedImageLayouts = true,
+      .unifiedImageLayoutsVideo = false,
+
 #ifdef V3DV_USE_WSI_PLATFORM
       /* VK_KHR_swapchain_maintenance1 */
       .swapchainMaintenance1 = true,
@@ -609,6 +627,18 @@ get_features(const struct v3dv_physical_device *physical_device,
 
       /* VK_KHR_shader_relaxed_extended_instruction */
       .shaderRelaxedExtendedInstruction = true,
+
+      /* VK_KHR_maintenance6 */
+      .maintenance6 = true,
+
+      /* VK_EXT_host_image_copy */
+      .hostImageCopy = true,
+
+      /* VK_KHR_maintenance7 */
+      .maintenance7 = true,
+
+      /* VK_KHR_maintenance8 */
+      .maintenance8 = true,
    };
 }
 
@@ -701,6 +731,16 @@ v3dv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    instance->pipeline_cache_enabled = true;
    instance->default_pipeline_cache_enabled = true;
    instance->meta_cache_enabled = true;
+   int64_t pipeline_cache_max_entries =
+      debug_get_num_option("V3DV_MAX_PIPELINE_CACHE_ENTRIES", 0);
+   if (pipeline_cache_max_entries < 0 ||
+       pipeline_cache_max_entries > UINT32_MAX) {
+      mesa_loge("V3DV_MAX_PIPELINE_CACHE_ENTRIES must be between 0 and %u\n",
+                UINT32_MAX);
+      pipeline_cache_max_entries = 0;
+   }
+   instance->pipeline_cache_max_entries = (uint32_t) pipeline_cache_max_entries;
+
    const char *pipeline_cache_str = os_get_option("V3DV_ENABLE_PIPELINE_CACHE");
    uint64_t pipeline_cache_flags =
       parse_debug_string(pipeline_cache_str, v3dv_pipeline_cache_control);
@@ -760,14 +800,14 @@ physical_device_finish(struct v3dv_physical_device *device)
    v3dv_physical_device_free_disk_cache(device);
    v3d_compiler_free(device->compiler);
 
-   util_sparse_array_finish(&device->bo_map);
-
    if (device->perfcntr)
       v3d_perfcntrs_fini(device->perfcntr);
 
    close(device->render_fd);
    if (device->display_fd >= 0)
       close(device->display_fd);
+   if (device->primary_fd >= 0)
+      close(device->primary_fd);
 
    free(device->name);
 
@@ -826,11 +866,17 @@ compute_heap_size(struct v3dv_instance *instance)
 #endif
 }
 
+/* VkPhysicalDeviceMemoryBudgetPropertiesEXT::heapUsage is the memory used by
+ * the whole process, so it has to account for allocations made through any
+ * instance. There is only one V3D in the system, so a single counter is enough.
+ */
+static alignas(8) uint64_t process_heap_used;
+
 static uint64_t
 compute_memory_budget(struct v3dv_physical_device *device)
 {
    uint64_t heap_size = device->memory.memoryHeaps[0].size;
-   uint64_t heap_used = p_atomic_read(&device->heap_used);
+   uint64_t heap_used = p_atomic_read(&process_heap_used);
 
 #if !USE_V3D_SIMULATOR
    /* Let's not incite the app to starve the system: report at most 90% of
@@ -1185,9 +1231,9 @@ get_device_properties(const struct v3dv_physical_device *device,
       .driverID = VK_DRIVER_ID_MESA_V3DV,
       .conformanceVersion = {
          .major = 1,
-         .minor = 3,
-         .subminor = 8,
-         .patch = 3,
+         .minor = 4,
+         .subminor = 6,
+         .patch = 2,
       },
       .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
       .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
@@ -1319,7 +1365,7 @@ get_device_properties(const struct v3dv_physical_device *device,
       /* VkPhysicalDevicePerformanceQueryPropertiesKHR */
       .allowCommandBufferQueryCopies = true,
 
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
       /* VkPhysicalDevicePresentationPropertiesANDROID */
       .sharedImage = !!vk_android_get_front_buffer_usage(),
 #endif
@@ -1369,6 +1415,24 @@ get_device_properties(const struct v3dv_physical_device *device,
       .polygonModePointSize = true,
       .nonStrictSinglePixelWideLinesUseParallelogram = true,
       .nonStrictWideLinesUseParallelogram = true,
+
+      /* VK_KHR_maintenance6 */
+      .blockTexelViewCompatibleMultipleLayers = false,
+      .maxCombinedImageSamplerDescriptorCount = V3DV_MAX_PLANE_COUNT,
+      .fragmentShadingRateClampCombinerInputs = false,
+
+      /* VK_KHR_maintenance7 */
+      .robustFragmentShadingRateAttachmentAccess = false,
+      .separateDepthStencilAttachmentAccess = false,
+      .maxDescriptorSetTotalUniformBuffersDynamic = MAX_DYNAMIC_UNIFORM_BUFFERS,
+      .maxDescriptorSetTotalStorageBuffersDynamic = MAX_DYNAMIC_STORAGE_BUFFERS,
+      .maxDescriptorSetTotalBuffersDynamic = MAX_DYNAMIC_BUFFERS,
+      .maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic =
+         MAX_DYNAMIC_UNIFORM_BUFFERS,
+      .maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic =
+         MAX_DYNAMIC_STORAGE_BUFFERS,
+      .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic =
+         MAX_DYNAMIC_BUFFERS,
    };
 
    /* VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT */
@@ -1395,6 +1459,55 @@ get_device_properties(const struct v3dv_physical_device *device,
    memset(properties->driverInfo, 0, VK_MAX_DRIVER_INFO_SIZE);
    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+
+   /* We don't use image layouts, so every layout
+    * is supported for host copies.
+    */
+   static VkImageLayout supported_host_copy_layouts[] = {
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      VK_IMAGE_LAYOUT_PREINITIALIZED,
+      VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT,
+
+      /*  Vulkan 1.1 or VK_KHR_maintenance2 */
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+
+      /*  Vulkan 1.2 or VK_KHR_separate_depth_stencil_layouts */
+      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+
+      /* Vulkan 1.3 or VK_KHR_synchronization2 */
+      VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+
+      /* Vulkan 1.4 or VK_KHR_dynamic_rendering_local_read */
+      VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+
+      /* VK_KHR_swapchain */
+      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+
+      /* VK_EXT_attachment_feedback_loop_layout */
+      VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+   };
+   properties->pCopySrcLayouts = supported_host_copy_layouts;
+   properties->copySrcLayoutCount = ARRAY_SIZE(supported_host_copy_layouts);
+   properties->pCopyDstLayouts = supported_host_copy_layouts;
+   properties->copyDstLayoutCount = ARRAY_SIZE(supported_host_copy_layouts);
+   properties->identicalMemoryTypeRequirements = true;
+
+   /* One tiling scheme across all V3D HW, so this only needs to change when
+    * the driver build does. driver_uuid is already derived from the build.
+    */
+   memcpy(properties->optimalTilingLayoutUUID, device->driver_uuid,
+          VK_UUID_SIZE);
 
 }
 
@@ -1486,6 +1599,9 @@ create_physical_device(struct v3dv_instance *instance,
       }
    }
 
+   device->has_tfu_ccol = v3d_has_feature(device,
+                                          DRM_V3D_PARAM_SUPPORTS_TFU_CCOL);
+
    result = init_uuids(device);
    if (result != VK_SUCCESS)
       goto fail;
@@ -1517,9 +1633,6 @@ create_physical_device(struct v3dv_instance *instance,
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    mem->memoryTypes[0].heapIndex = 0;
-
-   /* Initialize sparse array for refcounting imported BOs */
-   util_sparse_array_init(&device->bo_map, sizeof(struct v3dv_bo), 512);
 
    device->merge_jobs = !V3D_DBG(NO_MERGE_JOBS);
 
@@ -1735,6 +1848,8 @@ enumerate_devices(struct vk_instance *vk_instance)
    if (render_fd < 0) {
       if (display_fd != -1)
          close(display_fd);
+      if (primary_fd != -1)
+         close(primary_fd);
       result = VK_ERROR_INCOMPATIBLE_DRIVER;
    } else
       result = create_physical_device(instance, primary_fd, render_fd, display_fd);
@@ -1785,8 +1900,8 @@ v3dv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
    vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
       p->queueFamilyProperties = v3dv_queue_family_properties;
 
-      vk_foreach_struct(s, p->pNext) {
-         vk_debug_ignored_stype(s->sType);
+      vk_foreach_struct(sType, s, p->pNext) {
+         vk_debug_ignored_stype(sType);
       }
    }
 }
@@ -1808,12 +1923,12 @@ v3dv_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
    v3dv_GetPhysicalDeviceMemoryProperties(physicalDevice,
                                           &pMemoryProperties->memoryProperties);
 
-   vk_foreach_struct(ext, pMemoryProperties->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct(sType, ext, pMemoryProperties->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
          VkPhysicalDeviceMemoryBudgetPropertiesEXT *p =
             (VkPhysicalDeviceMemoryBudgetPropertiesEXT *) ext;
-         p->heapUsage[0] = device->heap_used;
+         p->heapUsage[0] = p_atomic_read(&process_heap_used);
          p->heapBudget[0] = compute_memory_budget(device);
 
          /* The heapBudget and heapUsage values must be zero for array elements
@@ -1826,7 +1941,7 @@ v3dv_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
          break;
       }
       default:
-         vk_debug_ignored_stype(ext->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -1885,8 +2000,7 @@ destroy_queue_syncs(struct v3dv_queue *queue)
 {
    for (int i = 0; i < V3DV_QUEUE_COUNT; i++) {
       if (queue->last_job_syncs.syncs[i]) {
-         drmSyncobjDestroy(queue->device->pdevice->render_fd,
-                           queue->last_job_syncs.syncs[i]);
+         drmSyncobjDestroy(queue->device->fd, queue->last_job_syncs.syncs[i]);
       }
    }
 }
@@ -1915,8 +2029,7 @@ queue_init(struct v3dv_device *device, struct v3dv_queue *queue,
 
    for (int i = 0; i < V3DV_QUEUE_COUNT; i++) {
       queue->last_job_syncs.first[i] = true;
-      int ret = drmSyncobjCreate(device->pdevice->render_fd,
-                                 DRM_SYNCOBJ_CREATE_SIGNALED,
+      int ret = drmSyncobjCreate(device->fd, DRM_SYNCOBJ_CREATE_SIGNALED,
                                  &queue->last_job_syncs.syncs[i]);
       if (ret) {
          result = vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
@@ -1954,13 +2067,68 @@ static void
 destroy_device_meta(struct v3dv_device *device)
 {
    if (device->meta.tfu_fill_zero.src_bo) {
-      v3dv_bo_free(device, device->meta.tfu_fill_zero.src_bo);
+      v3dv_bo_free(device, device->meta.tfu_fill_zero.src_bo, 0);
       device->meta.tfu_fill_zero.src_bo = NULL;
    }
    mtx_destroy(&device->meta.mtx);
    v3dv_meta_clear_finish(device);
    v3dv_meta_blit_finish(device);
    v3dv_meta_texel_buffer_copy_finish(device);
+}
+
+static VkResult
+device_open_render_node(struct v3dv_device *device)
+{
+   drmDevicePtr drm_device = NULL;
+
+   if (drmGetDeviceFromDevId(device->pdevice->render_devid, 0, &drm_device)) {
+      return vk_errorf(device->instance, VK_ERROR_INITIALIZATION_FAILED,
+                       "Failed to get DRM device: %m");
+   }
+
+   const char *path = drm_device->nodes[DRM_NODE_RENDER];
+   device->fd = open(path, O_RDWR | O_CLOEXEC);
+   if (device->fd < 0) {
+      VkResult result = vk_errorf(device->instance,
+                                  VK_ERROR_INITIALIZATION_FAILED,
+                                  "Failed to open device %s: %m", path);
+      drmFreeDevice(&drm_device);
+      return result;
+   }
+   drmFreeDevice(&drm_device);
+
+#if USE_V3D_SIMULATOR
+   device->sim_file = v3d_simulator_init(device->fd);
+#endif
+
+   /* Initialize sparse array for refcounting imported BOs */
+   util_sparse_array_init(&device->bo_map, sizeof(struct v3dv_bo), 512);
+
+   return VK_SUCCESS;
+}
+
+static void
+device_close_render_node(struct v3dv_device *device)
+{
+   util_sparse_array_finish(&device->bo_map);
+
+#if USE_V3D_SIMULATOR
+   v3d_simulator_destroy(device->sim_file);
+#endif
+
+   close(device->fd);
+}
+
+static VkResult
+v3dv_device_check_status(struct vk_device *vk_device)
+{
+   struct v3dv_device *device = container_of(vk_device, struct v3dv_device, vk);
+
+   /* The device owns its fd, so any reset counted on it was caused by us. */
+   if (v3d_get_reset_count(device->fd, true) != 0)
+      return vk_device_set_lost(&device->vk, "GPU hang caused by this device");
+
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -2010,12 +2178,17 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
 
    mtx_init(&device->queue_mutex, mtx_plain);
    mtx_init(&device->query_mutex, mtx_plain);
+   mtx_init(&device->events.lock, mtx_plain);
    cnd_init(&device->query_ended);
+
+   result = device_open_render_node(device);
+   if (result != VK_SUCCESS)
+      goto fail_open;
 
    device->vk.command_buffer_ops = &v3dv_cmd_buffer_ops;
    device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
 
-   vk_device_set_drm_fd(&device->vk, physical_device->render_fd);
+   vk_device_set_drm_fd(&device->vk, device->fd);
 
    /* Threaded submit requires an implementation of syncobj which is not
     * available on the shim driver.
@@ -2037,13 +2210,16 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
          result = queue_init(device, &device->queues[device->queue_count],
                              &pCreateInfo->pQueueCreateInfos[i], j);
          if (result != VK_SUCCESS)
-            goto fail;
+            goto fail_queues_init;
 
          device->queue_count++;
       }
    }
 
    device->devinfo = physical_device->devinfo;
+
+   if (device->devinfo.has_reset_counter)
+      device->vk.check_status = v3dv_device_check_status;
 
    if (device->vk.enabled_features.robustBufferAccess)
       perf_debug("Device created with Robust Buffer Access enabled.\n");
@@ -2060,12 +2236,25 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
    v3dv_bo_cache_init(device);
    v3dv_pipeline_cache_init(&device->default_pipeline_cache, device, 0,
                             device->instance->default_pipeline_cache_enabled);
-   device->default_attribute_float =
-      v3d_X((&device->devinfo), create_default_attribute_values)(device, NULL);
+   if (v3d_device_needs_default_attribute_values(&device->devinfo)) {
+      device->default_attribute_float =
+         v3d_X((&device->devinfo), create_default_attribute_values)(device, NULL);
+      if (!device->default_attribute_float) {
+         result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto fail;
+      }
+   }
 
-   if (device->vk.enabled_features.nullDescriptor) {
+   if (device->vk.enabled_features.nullDescriptor ||
+       device->vk.enabled_features.maintenance6) {
+      const uint32_t null_bo_size =
+         device->vk.enabled_features.maintenance6 ?
+            V3DV_NULL_BO_SIZE_MAINTENANCE6 : 4096;
+
       device->null_bo =
-         v3dv_bo_alloc(device, 4096, "null texture data", true);
+         v3dv_bo_alloc(device, null_bo_size, "null texture data", true,
+                       VK_OBJECT_TYPE_DEVICE,
+                       vk_object_to_u64_handle(&device->vk.base));
       if (!device->null_bo ||
           !v3dv_bo_map(device, device->null_bo,
                        device->null_bo->size)) {
@@ -2076,10 +2265,13 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    device->device_address_mem_ctx = ralloc_context(NULL);
+   if (!device->device_address_mem_ctx) {
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto fail;
+   }
    util_dynarray_init(&device->device_address_bo_list,
                       device->device_address_mem_ctx);
 
-   mtx_init(&device->events.lock, mtx_plain);
    result = v3dv_event_allocate_resources(device);
    if (result != VK_SUCCESS)
       goto fail;
@@ -2098,18 +2290,28 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
    return VK_SUCCESS;
 
 fail:
-   for (uint32_t i = 0; i < device->queue_count; i++)
-      queue_finish(&device->queues[i]);
-   vk_free2(&device->vk.alloc, pAllocator, device->queues);
-fail_queues_alloc:
-   cnd_destroy(&device->query_ended);
-   mtx_destroy(&device->query_mutex);
-   mtx_destroy(&device->queue_mutex);
    destroy_device_meta(device);
    v3dv_pipeline_cache_finish(&device->default_pipeline_cache);
    v3dv_event_free_resources(device);
    v3dv_query_free_resources(device);
-   v3dv_bo_free(device, device->null_bo);
+   v3dv_bo_free(device, device->default_attribute_float, 0);
+   v3dv_bo_free(device, device->null_bo, 0);
+   ralloc_free(device->device_address_mem_ctx);
+   /* The BO cache has to go last, since the frees above return their private
+    * BOs to it.
+    */
+   v3dv_bo_cache_destroy(device);
+fail_queues_init:
+   for (uint32_t i = 0; i < device->queue_count; i++)
+      queue_finish(&device->queues[i]);
+   vk_free2(&device->vk.alloc, pAllocator, device->queues);
+fail_queues_alloc:
+   device_close_render_node(device);
+fail_open:
+   cnd_destroy(&device->query_ended);
+   mtx_destroy(&device->events.lock);
+   mtx_destroy(&device->query_mutex);
+   mtx_destroy(&device->queue_mutex);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
 
@@ -2136,12 +2338,12 @@ v3dv_DestroyDevice(VkDevice _device,
    v3dv_pipeline_cache_finish(&device->default_pipeline_cache);
 
    if (device->default_attribute_float) {
-      v3dv_bo_free(device, device->default_attribute_float);
+      v3dv_bo_free(device, device->default_attribute_float, 0);
       device->default_attribute_float = NULL;
    }
 
    if (device->null_bo) {
-      v3dv_bo_free(device, device->null_bo);
+      v3dv_bo_free(device, device->null_bo, 0);
       device->null_bo = NULL;
    }
 
@@ -2151,6 +2353,8 @@ v3dv_DestroyDevice(VkDevice _device,
     * freeing their private bos
     */
    v3dv_bo_cache_destroy(device);
+
+   device_close_render_node(device);
 
    cnd_destroy(&device->query_ended);
    mtx_destroy(&device->query_mutex);
@@ -2168,7 +2372,9 @@ device_alloc(struct v3dv_device *device,
    /* Our kernel interface is 32-bit */
    assert(size <= UINT32_MAX);
 
-   mem->bo = v3dv_bo_alloc(device, size, "device_alloc", false);
+   mem->bo = v3dv_bo_alloc(device, size, "device_alloc", false,
+                           VK_OBJECT_TYPE_DEVICE_MEMORY,
+                           vk_object_to_u64_handle(&mem->vk.base));
    if (!mem->bo)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -2200,9 +2406,9 @@ device_free(struct v3dv_device *device, struct v3dv_device_memory *mem)
       device_free_wsi_dumb(device->pdevice->display_fd, mem->bo->dumb_handle);
    }
 
-   p_atomic_add(&device->pdevice->heap_used, -((int64_t)mem->bo->size));
+   p_atomic_add(&process_heap_used, -((int64_t)mem->bo->size));
 
-   v3dv_bo_free(device, mem->bo);
+   v3dv_bo_free(device, mem->bo, vk_object_to_u64_handle(&mem->vk.base));
 }
 
 static void
@@ -2245,7 +2451,9 @@ static VkResult
 device_import_bo(struct v3dv_device *device,
                  const VkAllocationCallbacks *pAllocator,
                  int fd, uint64_t size,
-                 struct v3dv_bo **bo)
+                 struct v3dv_bo **bo,
+                 VkObjectType obj_type,
+                 uint64_t obj_handle)
 {
    *bo = NULL;
 
@@ -2254,7 +2462,7 @@ device_import_bo(struct v3dv_device *device,
    if (real_size < 0 || (uint64_t) real_size < size)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
-   int render_fd = device->pdevice->render_fd;
+   int render_fd = device->fd;
    assert(render_fd >= 0);
 
    int ret;
@@ -2262,6 +2470,14 @@ device_import_bo(struct v3dv_device *device,
    ret = drmPrimeFDToHandle(render_fd, fd, &handle);
    if (ret)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+#if USE_V3D_SIMULATOR
+   /* A handle we haven't imported yet may come from another DRM file, so
+    * the simulator doesn't know about it.
+    */
+   if (v3dv_device_lookup_bo(device, handle)->refcnt == 0)
+      v3d_simulator_open_from_handle(render_fd, handle, real_size);
+#endif
 
    struct drm_v3d_get_bo_offset get_offset = {
       .handle = handle,
@@ -2271,14 +2487,17 @@ device_import_bo(struct v3dv_device *device,
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    assert(get_offset.offset != 0);
 
-   *bo = v3dv_device_lookup_bo(device->pdevice, handle);
+   *bo = v3dv_device_lookup_bo(device, handle);
    assert(*bo);
 
-   if ((*bo)->refcnt == 0)
-      v3dv_bo_init_import(*bo, handle, size, get_offset.offset, false);
-   else
-      p_atomic_inc(&(*bo)->refcnt);
+   v3dv_bo_init_import(*bo, handle, size, get_offset.offset, obj_type, obj_handle, false);
 
+   vk_device_memory_report_emit(&device->vk, VK_SUCCESS,
+                                true, /* is_alloc */
+                                true, /* is_import */
+                                handle, (*bo)->size,
+                                obj_type, obj_handle,
+                                0 /* heap_index */);
    return VK_SUCCESS;
 }
 
@@ -2320,7 +2539,9 @@ device_alloc_for_wsi(struct v3dv_device *device,
    if (err < 0)
       goto fail_export;
 
-   result = device_import_bo(device, pAllocator, fd, size, &mem->bo);
+   result = device_import_bo(device, pAllocator, fd, size, &mem->bo,
+                             VK_OBJECT_TYPE_DEVICE_MEMORY,
+                             vk_object_to_u64_handle(&mem->vk.base));
    close(fd);
    if (result != VK_SUCCESS)
       goto fail_import;
@@ -2404,12 +2625,18 @@ v3dv_AllocateMemory(VkDevice _device,
     * maxMemoryAllocationSize must succeed. Accept one extra page over
     * the limit, which covers any sub-page padding after alignment.
     */
-   if (unlikely(alloc_size > MAX_MEMORY_ALLOCATION_SIZE + 4096u))
+   uint64_t heap_used = p_atomic_read(&process_heap_used);
+   if (unlikely(alloc_size > MAX_MEMORY_ALLOCATION_SIZE + 4096u ||
+      heap_used + alloc_size > pdevice->memory.memoryHeaps[0].size)) {
+      vk_device_memory_report_emit(&device->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                   true, /* is_alloc */
+                                   false, /* is_import */
+                                   0, /* mem_obj_id */
+                                   alloc_size, VK_OBJECT_TYPE_DEVICE_MEMORY,
+                                   0, /* obj_handle */
+                                   0 /* heap_index */);
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-
-   uint64_t heap_used = p_atomic_read(&pdevice->heap_used);
-   if (unlikely(heap_used + alloc_size > pdevice->memory.memoryHeaps[0].size))
-      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
    mem = vk_device_memory_create(&device->vk, pAllocateInfo,
                                  pAllocator, sizeof(*mem));
@@ -2423,16 +2650,16 @@ v3dv_AllocateMemory(VkDevice _device,
    const struct wsi_memory_allocate_info *wsi_info = NULL;
    const VkImportMemoryFdInfoKHR *fd_info = NULL;
    const VkMemoryAllocateFlagsInfo *flags_info = NULL;
-   vk_foreach_struct_const(ext, pAllocateInfo->pNext) {
-      switch ((unsigned)ext->sType) {
+   vk_foreach_struct_const(sType, ext, pAllocateInfo->pNext) {
+      switch ((unsigned)sType) {
       case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
-         wsi_info = (void *)ext;
+         wsi_info = ext;
          break;
       case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR:
-         fd_info = (void *)ext;
+         fd_info = ext;
          break;
       case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO:
-         flags_info = (void *)ext;
+         flags_info = ext;
          break;
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
          /* We don't have particular optimizations associated with memory
@@ -2449,7 +2676,7 @@ v3dv_AllocateMemory(VkDevice _device,
          /* This case is handled in the common code */
          break;
       default:
-         vk_debug_ignored_stype(ext->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -2462,16 +2689,20 @@ v3dv_AllocateMemory(VkDevice _device,
       assert(fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
              fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
       result = device_import_bo(device, pAllocator,
-                                fd_info->fd, pAllocateInfo->allocationSize, &mem->bo);
+                                fd_info->fd, pAllocateInfo->allocationSize, &mem->bo,
+                                VK_OBJECT_TYPE_DEVICE_MEMORY,
+                                vk_object_to_u64_handle(&mem->vk.base));
       if (result == VK_SUCCESS)
          close(fd_info->fd);
    } else if (mem->vk.ahardware_buffer) {
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
       const native_handle_t *handle = AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
       assert(handle->numFds > 0);
       size_t size = lseek(handle->data[0], 0, SEEK_END);
       result = device_import_bo(device, pAllocator,
-                                handle->data[0], size, &mem->bo);
+                                handle->data[0], size, &mem->bo,
+                                VK_OBJECT_TYPE_DEVICE_MEMORY,
+                                vk_object_to_u64_handle(&mem->vk.base));
 #else
       result = VK_ERROR_FEATURE_NOT_PRESENT;
 #endif
@@ -2484,7 +2715,7 @@ v3dv_AllocateMemory(VkDevice _device,
       return vk_error(device, result);
    }
 
-   heap_used = p_atomic_add_return(&pdevice->heap_used, mem->bo->size);
+   heap_used = p_atomic_add_return(&process_heap_used, mem->bo->size);
    if (heap_used > pdevice->memory.memoryHeaps[0].size) {
       free_memory(device, mem, pAllocator);
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -2509,20 +2740,19 @@ v3dv_AllocateMemory(VkDevice _device,
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-v3dv_MapMemory(VkDevice _device,
-               VkDeviceMemory _memory,
-               VkDeviceSize offset,
-               VkDeviceSize size,
-               VkMemoryMapFlags flags,
-               void **ppData)
+v3dv_MapMemory2KHR(VkDevice _device,
+                   const VkMemoryMapInfoKHR *pMemoryMapInfo,
+                   void **ppData)
 {
    V3DV_FROM_HANDLE(v3dv_device, device, _device);
-   V3DV_FROM_HANDLE(v3dv_device_memory, mem, _memory);
+   V3DV_FROM_HANDLE(v3dv_device_memory, mem, pMemoryMapInfo->memory);
 
    if (mem == NULL) {
       *ppData = NULL;
       return VK_SUCCESS;
    }
+
+   const VkDeviceSize offset = pMemoryMapInfo->offset;
 
    assert(offset < mem->bo->size);
 
@@ -2539,17 +2769,18 @@ v3dv_MapMemory(VkDevice _device,
    return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-v3dv_UnmapMemory(VkDevice _device,
-                 VkDeviceMemory _memory)
+VKAPI_ATTR VkResult VKAPI_CALL
+v3dv_UnmapMemory2KHR(VkDevice _device,
+                     const VkMemoryUnmapInfoKHR *pMemoryUnmapInfo)
 {
    V3DV_FROM_HANDLE(v3dv_device, device, _device);
-   V3DV_FROM_HANDLE(v3dv_device_memory, mem, _memory);
+   V3DV_FROM_HANDLE(v3dv_device_memory, mem, pMemoryUnmapInfo->memory);
 
    if (mem == NULL)
-      return;
+      return VK_SUCCESS;
 
    device_unmap(device, mem);
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -2573,18 +2804,14 @@ get_image_memory_requirements(struct v3dv_image *image,
                               VkImageAspectFlagBits planeAspect,
                               VkMemoryRequirements2 *pMemoryRequirements)
 {
-   uint32_t readahead = 0;
    /* The TFU unit has a 64-bytes readahead so we need to add a
     * V3D_TFU_READAHEAD padding to avoid invalid reads done by the TFU after
     * the end of the last allocated memory page causing MMU error.
     */
-   if (image->vk.usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
-           readahead = V3D_TFU_READAHEAD_SIZE;
-
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
       .memoryTypeBits = 0x1,
       .alignment = image->planes[0].alignment,
-      .size = image->non_disjoint_size ? image->non_disjoint_size + readahead : 0
+      .size = image->non_disjoint_size ? image->non_disjoint_size + V3D_TFU_READAHEAD_SIZE : 0
    };
 
    if (planeAspect != VK_IMAGE_ASPECT_NONE) {
@@ -2597,11 +2824,11 @@ get_image_memory_requirements(struct v3dv_image *image,
       VkMemoryRequirements *mem_reqs =
          &pMemoryRequirements->memoryRequirements;
       mem_reqs->alignment = image->planes[plane].alignment;
-      mem_reqs->size = image->planes[plane].size + readahead;
+      mem_reqs->size = image->planes[plane].size + V3D_TFU_READAHEAD_SIZE;
    }
 
-   vk_foreach_struct(ext, pMemoryRequirements->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *req =
             (VkMemoryDedicatedRequirements *) ext;
@@ -2610,7 +2837,7 @@ get_image_memory_requirements(struct v3dv_image *image,
          break;
       }
       default:
-         vk_debug_ignored_stype(ext->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -2624,8 +2851,8 @@ v3dv_GetImageMemoryRequirements2(VkDevice device,
    V3DV_FROM_HANDLE(v3dv_image, image, pInfo->image);
 
    VkImageAspectFlagBits planeAspect = VK_IMAGE_ASPECT_NONE;
-   vk_foreach_struct_const(ext, pInfo->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct_const(sType, ext, pInfo->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO: {
          VkImagePlaneMemoryRequirementsInfo *req =
             (VkImagePlaneMemoryRequirementsInfo *) ext;
@@ -2633,7 +2860,7 @@ v3dv_GetImageMemoryRequirements2(VkDevice device,
          break;
       }
       default:
-         vk_debug_ignored_stype(ext->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -2673,6 +2900,15 @@ v3dv_GetDeviceImageMemoryRequirements(
       pInfo->planeAspect : 0;
 
    get_image_memory_requirements(&image, planeAspect, pMemoryRequirements);
+}
+
+static void
+set_bind_status(const void *pNext, VkResult result)
+{
+   const VkBindMemoryStatusKHR *status =
+      vk_find_struct_const(pNext, BIND_MEMORY_STATUS_KHR);
+   if (status && status->pResult)
+      *status->pResult = result;
 }
 
 static void
@@ -2731,8 +2967,14 @@ v3dv_BindImageMemory2(VkDevice _device,
                       uint32_t bindInfoCount,
                       const VkBindImageMemoryInfo *pBindInfos)
 {
+   /* VK_KHR_maintenance6: we must attempt every bind even if some fail, and
+    * return the result of one of the failed ones.
+    */
+   VkResult ret = VK_SUCCESS;
+
    for (uint32_t i = 0; i < bindInfoCount; i++) {
-#if DETECT_OS_ANDROID
+      set_bind_status(pBindInfos[i].pNext, VK_SUCCESS);
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
       V3DV_FROM_HANDLE(v3dv_image, image, pBindInfos[i].image);
       if (vk_image_is_android_hardware_buffer(&image->vk) ||
           vk_image_is_android_native_buffer_alias(&image->vk)) {
@@ -2761,20 +3003,32 @@ v3dv_BindImageMemory2(VkDevice _device,
                                                V3DV_MAX_PLANE_COUNT);
          }
 
-         if (result != VK_SUCCESS)
-            return result;
+         if (result != VK_SUCCESS) {
+            set_bind_status(pBindInfos[i].pNext, result);
+            if (ret == VK_SUCCESS)
+               ret = result;
+            continue;
+         }
 
          result = v3dv_update_image_layout(device, image,
                                            eci.drmFormatModifier,
                                            /* disjoint = */ false, &eci);
-         if (result != VK_SUCCESS)
-            return result;
+         if (result != VK_SUCCESS) {
+            set_bind_status(pBindInfos[i].pNext, result);
+            if (ret == VK_SUCCESS)
+               ret = result;
+            continue;
+         }
 
          if (vk_image_is_android_native_buffer_alias(&image->vk)) {
             result = vk_android_import_anb_memory(&device->vk, &image->vk, anb,
                                                   &device->vk.alloc);
-            if (result != VK_SUCCESS)
-               return result;
+            if (result != VK_SUCCESS) {
+               set_bind_status(pBindInfos[i].pNext, result);
+               if (ret == VK_SUCCESS)
+                  ret = result;
+               continue;
+            }
 
             VkBindImageMemoryInfo local_bind = pBindInfos[i];
             local_bind.memory = image->vk.anb_memory;
@@ -2789,7 +3043,7 @@ v3dv_BindImageMemory2(VkDevice _device,
          vk_find_struct_const(pBindInfos[i].pNext,
                               BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
       if (swapchain_info && swapchain_info->swapchain) {
-#if !DETECT_OS_ANDROID
+#ifndef VK_USE_PLATFORM_ANDROID_KHR
          VkDeviceMemory wsi_mem_handle = wsi_common_get_memory(
             swapchain_info->swapchain, swapchain_info->imageIndex);
          VkBindImageMemoryInfo swapchain_bind = {
@@ -2806,7 +3060,7 @@ v3dv_BindImageMemory2(VkDevice _device,
       }
    }
 
-   return VK_SUCCESS;
+   return ret;
 }
 
 void
@@ -2824,30 +3078,28 @@ static void
 get_buffer_memory_requirements(struct v3dv_buffer *buffer,
                                VkMemoryRequirements2 *pMemoryRequirements)
 {
-   uint32_t readahead = 0;
    /* UBO and SSBO may be read using ldunifa, which prefetches the next 4
     * bytes after a read. If the buffer's size is exactly a multiple of a page
     * size and the shader reads the last 4 bytes with ldunifa the prefetching
-    * would read out of bounds and cause an MMU error, so we allocate extra
-    * space to avoid kernel error spamming. The TFU unit has also a 64-bytes
-    * readahead so we need to add a V3D_TFU_READAHEAD padding to avoid invalid
-    * reads done by the TFU after the end of the last allocated memory page.
+    * would read out of bounds and cause an MMU error, so we need to allocate
+    * extra space to avoid kernel error spamming.
+    *
+    * On the other side, the TFU unit has also a 64-bytes readahead so we need
+    * to add a V3D_TFU_READAHEAD padding to avoid invalid reads done by the
+    * TFU after the end of the last allocated memory page.
+    *
+    * As the buffers can be exported and be used in a different way than
+    * created, the most conservative approach is to always add the
+    * V3D_TFU_READAHEAD padding.
     */
-   if (buffer->usage & (VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
-           readahead = V3D_TFU_READAHEAD_SIZE;
-   else if (buffer->usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
-           readahead = 4;
-   }
-
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
       .memoryTypeBits = 0x1,
       .alignment = buffer->alignment,
-      .size = align64(buffer->size + readahead, buffer->alignment),
+      .size = align64(buffer->size + V3D_TFU_READAHEAD_SIZE, buffer->alignment),
    };
 
-   vk_foreach_struct(ext, pMemoryRequirements->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *req =
             (VkMemoryDedicatedRequirements *) ext;
@@ -2856,7 +3108,7 @@ get_buffer_memory_requirements(struct v3dv_buffer *buffer,
          break;
       }
       default:
-         vk_debug_ignored_stype(ext->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -2901,6 +3153,7 @@ v3dv_buffer_bind_memory(const VkBindBufferMemoryInfo *info)
 
    buffer->mem = mem;
    buffer->mem_offset = info->memoryOffset;
+   set_bind_status(info->pNext, VK_SUCCESS);
 }
 
 
@@ -3157,8 +3410,7 @@ v3dv_GetMemoryFdKHR(VkDevice _device,
           pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
 
    int fd, ret;
-   ret = drmPrimeHandleToFD(device->pdevice->render_fd,
-                            mem->bo->handle,
+   ret = drmPrimeHandleToFD(device->fd, mem->bo->handle,
                             DRM_CLOEXEC | DRM_RDWR, &fd);
    if (ret)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);

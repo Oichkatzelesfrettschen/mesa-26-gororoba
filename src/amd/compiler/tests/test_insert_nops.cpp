@@ -120,7 +120,6 @@ BEGIN_TEST(insert_nops.nsa_to_vmem_bug)
    create_mimg(true, 6, 4);
    bld.reset(program->create_and_insert_block());
    create_mubuf(4);
-   program->blocks[0].linear_succs.push_back(1);
    program->blocks[1].linear_preds.push_back(0);
 
    finish_insert_nops_test();
@@ -172,7 +171,6 @@ BEGIN_TEST(insert_nops.writelane_to_nsa_bug)
                  Operand(PhysReg(511), v1));
    bld.reset(program->create_and_insert_block());
    create_mimg(true, 2, 3);
-   program->blocks[0].linear_succs.push_back(1);
    program->blocks[1].linear_preds.push_back(0);
 
    finish_insert_nops_test();
@@ -321,7 +319,7 @@ BEGIN_TEST(insert_nops.vmem_to_scalar_write)
 END_TEST
 
 BEGIN_TEST(insert_nops.lds_direct_valu)
-   for (amd_gfx_level gfx : {GFX11, GFX12}) {
+   for (amd_gfx_level gfx : {GFX11, GFX12, GFX13}) {
       if (!setup_cs(NULL, gfx))
          continue;
 
@@ -449,7 +447,7 @@ BEGIN_TEST(insert_nops.lds_direct_valu)
 END_TEST
 
 BEGIN_TEST(insert_nops.lds_direct_vmem)
-   for (amd_gfx_level gfx : {GFX11, GFX12}) {
+   for (amd_gfx_level gfx : {GFX11, GFX12, GFX13}) {
       if (!setup_cs(NULL, gfx))
          continue;
 
@@ -458,7 +456,7 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //! v1: %0:v[1] = buffer_load_dword %0:s[0-3], %0:v[0], 0 offen
       //~gfx11! s_waitcnt_depctr vm_vsrc(0)
       //~gfx11! v1: %0:v[0] = lds_direct_load %0:m0
-      //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+      //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(0));
       create_mubuf(0, PhysReg(257));
       bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
@@ -468,7 +466,7 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //! v1: %0:v[0] = buffer_load_dword %0:s[0-3], %0:v[1], 0 offen
       //~gfx11! s_waitcnt_depctr vm_vsrc(0)
       //~gfx11! v1: %0:v[0] = lds_direct_load %0:m0
-      //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+      //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(1));
       create_mubuf(0, PhysReg(256), PhysReg(257));
       bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
@@ -496,7 +494,7 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //! v1: %0:v[1] = ds_read_b32 %0:v[0]
       //~gfx11! s_waitcnt_depctr vm_vsrc(0)
       //~gfx11! v1: %0:v[0] = lds_direct_load %0:m0
-      //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+      //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(4));
       bld.ds(aco_opcode::ds_read_b32, Definition(PhysReg(257), v1), Operand(PhysReg(256), v1));
       bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
@@ -506,7 +504,7 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //! v1: %0:v[0] = ds_read_b32 %0:v[1]
       //~gfx11! s_waitcnt_depctr vm_vsrc(0)
       //~gfx11! v1: %0:v[0] = lds_direct_load %0:m0
-      //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+      //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(5));
       bld.ds(aco_opcode::ds_read_b32, Definition(PhysReg(256), v1), Operand(PhysReg(257), v1));
       bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
@@ -533,7 +531,7 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //! p_unit_test 8
       //! v1: %0:v[1] = buffer_load_dword %0:s[0-3], %0:v[0], 0 offen
       //~gfx11! s_waitcnt vmcnt(0)
-      //~gfx12! s_wait_loadcnt imm:0
+      //~gfx(12|13)! s_wait_loadcnt imm:0
       //! v1: %0:v[0] = lds_direct_load %0:m0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(8));
       create_mubuf(0, PhysReg(257));
@@ -546,7 +544,7 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //! p_unit_test 9
       //! buffer_store_dword %0:s[0-3], %0:v[0], 0, %0:v[0] offen
       //~gfx11! s_waitcnt_vscnt %0:null imm:0
-      //~gfx12! s_wait_storecnt imm:0
+      //~gfx(12|13)! s_wait_storecnt imm:0
       //! v1: %0:v[0] = lds_direct_load %0:m0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(9));
       create_mubuf_store();
@@ -559,7 +557,7 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //! p_unit_test 10
       //! v1: %0:v[1] = ds_read_b32 %0:v[0]
       //~gfx11! s_waitcnt lgkmcnt(0)
-      //~gfx12! s_wait_dscnt imm:0
+      //~gfx(12|13)! s_wait_dscnt imm:0
       //! v1: %0:v[0] = lds_direct_load %0:m0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(10));
       bld.ds(aco_opcode::ds_read_b32, Definition(PhysReg(257), v1), Operand(PhysReg(256), v1));
@@ -570,10 +568,10 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
 
       if (gfx >= GFX12) {
-         //~gfx12! p_unit_test 11
-         //~gfx12! v1: %0:v[1] = image_load %0:s[0-7], s4: undef, v1: undef, %0:v[0-1] 2d
-         //~gfx12! s_wait_loadcnt imm:0
-         //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0
+         //~gfx(12|13)! p_unit_test 11
+         //~gfx(12|13)! v1: %0:v[1] = image_load %0:s[0-7], s4: undef, v1: undef, %0:v[0-1] 2d
+         //~gfx(12|13)! s_wait_loadcnt imm:0
+         //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0
          bld.pseudo(aco_opcode::p_unit_test, Operand::c32(11));
          Instruction* instr =
             bld.mimg(aco_opcode::image_load, Definition(PhysReg(257), v1), Operand(PhysReg(0), s8),
@@ -584,10 +582,10 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
          bld.sopp(aco_opcode::s_wait_loadcnt, 0);
          bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
 
-         //~gfx12! p_unit_test 12
-         //~gfx12! v1: %0:v[1] = image_sample %0:s[0-7], %0:s[0-3], v1: undef, %0:v[0-1] 2d
-         //~gfx12! s_wait_samplecnt imm:0
-         //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0
+         //~gfx(12|13)! p_unit_test 12
+         //~gfx(12|13)! v1: %0:v[1] = image_sample %0:s[0-7], %0:s[0-3], v1: undef, %0:v[0-1] 2d
+         //~gfx(12|13)! s_wait_samplecnt imm:0
+         //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0
          bld.pseudo(aco_opcode::p_unit_test, Operand::c32(12));
          instr = bld.mimg(aco_opcode::image_sample, Definition(PhysReg(257), v1),
                           Operand(PhysReg(0), s8), Operand(PhysReg(0), s4), Operand(v1),
@@ -598,14 +596,16 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
          bld.sopp(aco_opcode::s_wait_samplecnt, 0);
          bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
 
-         //~gfx12! p_unit_test 13
-         //~gfx12! v4: %0:v[0-3] = image_bvh64_intersect_ray %0:s[0-3], s4: undef, v1: undef, %0:v[0-1], %0:v[2], %0:v[3-5], %0:v[6-8], %0:v[9-11] 1d unrm r128
-         //~gfx12! s_wait_bvhcnt imm:0
-         //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0
-         bld.pseudo(aco_opcode::p_unit_test, Operand::c32(13));
-         create_bvh();
-         bld.sopp(aco_opcode::s_wait_bvhcnt, 0);
-         bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
+         if (gfx < GFX13) {
+            //~gfx12! p_unit_test 13
+            //~gfx12! v4: %0:v[0-3] = image_bvh64_intersect_ray %0:s[0-3], s4: undef, v1: undef, %0:v[0-1], %0:v[2], %0:v[3-5], %0:v[6-8], %0:v[9-11] 1d unrm r128
+            //~gfx12! s_wait_bvhcnt imm:0
+            //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0
+            bld.pseudo(aco_opcode::p_unit_test, Operand::c32(13));
+            create_bvh();
+            bld.sopp(aco_opcode::s_wait_bvhcnt, 0);
+            bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
+         }
       }
 
       /* VMEM/LDS with the wrong waitcnt in-between */
@@ -614,8 +614,8 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //~gfx11! s_waitcnt_vscnt %0:null imm:0
       //~gfx11! s_waitcnt_depctr vm_vsrc(0)
       //~gfx11! v1: %0:v[0] = lds_direct_load %0:m0
-      //~gfx12! s_wait_storecnt imm:0
-      //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+      //~gfx(12|13)! s_wait_storecnt imm:0
+      //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(14));
       create_mubuf(0, PhysReg(257));
       if (gfx >= GFX12)
@@ -629,8 +629,8 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //~gfx11! s_waitcnt lgkmcnt(0)
       //~gfx11! s_waitcnt_depctr vm_vsrc(0)
       //~gfx11! v1: %0:v[0] = lds_direct_load %0:m0
-      //~gfx12! s_wait_dscnt imm:0
-      //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+      //~gfx(12|13)! s_wait_dscnt imm:0
+      //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(15));
       create_mubuf_store();
       if (gfx >= GFX12)
@@ -644,8 +644,8 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //~gfx11! s_waitcnt vmcnt(0)
       //~gfx11! s_waitcnt_depctr vm_vsrc(0)
       //~gfx11! v1: %0:v[0] = lds_direct_load %0:m0
-      //~gfx12! s_wait_loadcnt imm:0
-      //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+      //~gfx(12|13)! s_wait_loadcnt imm:0
+      //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(16));
       bld.ds(aco_opcode::ds_read_b32, Definition(PhysReg(257), v1), Operand(PhysReg(256), v1));
       if (gfx >= GFX12)
@@ -659,8 +659,8 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       //~gfx11! s_waitcnt_vscnt %0:null imm:0
       //~gfx11! s_waitcnt_depctr vm_vsrc(0)
       //~gfx11! v1: %0:v[0] = lds_direct_load %0:m0
-      //~gfx12! s_wait_storecnt imm:0
-      //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+      //~gfx(12|13)! s_wait_storecnt imm:0
+      //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(17));
       create_mubuf(0, PhysReg(256), PhysReg(257));
       if (gfx >= GFX12)
@@ -670,10 +670,10 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
       bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
 
       if (gfx >= GFX12) {
-         //~gfx12! p_unit_test 18
-         //~gfx12! v1: %0:v[1] = image_load %0:s[0-7], s4: undef, v1: undef, %0:v[0-1] 2d
-         //~gfx12! s_wait_samplecnt imm:0
-         //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+         //~gfx(12|13)! p_unit_test 18
+         //~gfx(12|13)! v1: %0:v[1] = image_load %0:s[0-7], s4: undef, v1: undef, %0:v[0-1] 2d
+         //~gfx(12|13)! s_wait_samplecnt imm:0
+         //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
          bld.pseudo(aco_opcode::p_unit_test, Operand::c32(18));
          Instruction* instr =
             bld.mimg(aco_opcode::image_load, Definition(PhysReg(257), v1), Operand(PhysReg(0), s8),
@@ -684,10 +684,10 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
          bld.sopp(aco_opcode::s_wait_samplecnt, 0);
          bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
 
-         //~gfx12! p_unit_test 19
-         //~gfx12! v1: %0:v[1] = image_sample %0:s[0-7], %0:s[0-3], v1: undef, %0:v[0-1] 2d
-         //~gfx12! s_wait_loadcnt imm:0
-         //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+         //~gfx(12|13)! p_unit_test 19
+         //~gfx(12|13)! v1: %0:v[1] = image_sample %0:s[0-7], %0:s[0-3], v1: undef, %0:v[0-1] 2d
+         //~gfx(12|13)! s_wait_loadcnt imm:0
+         //~gfx(12|13)! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
          bld.pseudo(aco_opcode::p_unit_test, Operand::c32(19));
          instr = bld.mimg(aco_opcode::image_sample, Definition(PhysReg(257), v1),
                           Operand(PhysReg(0), s8), Operand(PhysReg(0), s4), Operand(v1),
@@ -698,14 +698,16 @@ BEGIN_TEST(insert_nops.lds_direct_vmem)
          bld.sopp(aco_opcode::s_wait_loadcnt, 0);
          bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
 
-         //~gfx12! p_unit_test 20
-         //~gfx12! v4: %0:v[0-3] = image_bvh64_intersect_ray %0:s[0-3], s4: undef, v1: undef, %0:v[0-1], %0:v[2], %0:v[3-5], %0:v[6-8], %0:v[9-11] 1d unrm r128
-         //~gfx12! s_wait_loadcnt imm:0
-         //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
-         bld.pseudo(aco_opcode::p_unit_test, Operand::c32(20));
-         create_bvh();
-         bld.sopp(aco_opcode::s_wait_loadcnt, 0);
-         bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
+         if (gfx < GFX13) {
+            //~gfx12! p_unit_test 20
+            //~gfx12! v4: %0:v[0-3] = image_bvh64_intersect_ray %0:s[0-3], s4: undef, v1: undef, %0:v[0-1], %0:v[2], %0:v[3-5], %0:v[6-8], %0:v[9-11] 1d unrm r128
+            //~gfx12! s_wait_loadcnt imm:0
+            //~gfx12! v1: %0:v[0] = lds_direct_load %0:m0 wait_vsrc:0
+            bld.pseudo(aco_opcode::p_unit_test, Operand::c32(20));
+            create_bvh();
+            bld.sopp(aco_opcode::s_wait_loadcnt, 0);
+            bld.ldsdir(aco_opcode::lds_direct_load, Definition(PhysReg(256), v1), Operand(m0, s1));
+         }
       }
 
       finish_insert_nops_test();
@@ -935,7 +937,6 @@ BEGIN_TEST(insert_nops.valu_partial_forwarding.control_flow)
    //! v_nop
    //! s_branch block:BB3
    bld.reset(program->create_and_insert_block());
-   program->blocks[0].linear_succs.push_back(1);
    program->blocks[1].linear_preds.push_back(0);
    bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg(256), v1), Operand::zero());
    bld.sop1(aco_opcode::s_mov_b64, Definition(exec, s2), Operand::c64(-1));
@@ -946,7 +947,6 @@ BEGIN_TEST(insert_nops.valu_partial_forwarding.control_flow)
    //! /* logical preds: / linear preds: BB0, / kind: */
    //! v1: %0:v[0] = v_mov_b32 0
    bld.reset(program->create_and_insert_block());
-   program->blocks[0].linear_succs.push_back(2);
    program->blocks[2].linear_preds.push_back(0);
    bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg(256), v1), Operand::zero());
 
@@ -956,8 +956,6 @@ BEGIN_TEST(insert_nops.valu_partial_forwarding.control_flow)
    //! s_waitcnt_depctr va_vdst(0)
    //! v1: %0:v[2] = v_max_f32 %0:v[0], %0:v[1]
    bld.reset(program->create_and_insert_block());
-   program->blocks[1].linear_succs.push_back(3);
-   program->blocks[2].linear_succs.push_back(3);
    program->blocks[3].linear_preds.push_back(1);
    program->blocks[3].linear_preds.push_back(2);
    bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg(257), v1), Operand::c32(1));
@@ -981,7 +979,6 @@ BEGIN_TEST(insert_nops.valu_partial_forwarding.control_flow)
    //! v_nop
    //! s_branch block:BB6
    bld.reset(program->create_and_insert_block());
-   program->blocks[3].linear_succs.push_back(4);
    program->blocks[4].linear_preds.push_back(3);
    bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg(256), v1), Operand::zero());
    bld.sop1(aco_opcode::s_mov_b64, Definition(exec, s2), Operand::c64(-1));
@@ -995,7 +992,6 @@ BEGIN_TEST(insert_nops.valu_partial_forwarding.control_flow)
    //! /* logical preds: / linear preds: BB3, / kind: */
    //! v1: %0:v[1] = v_mov_b32 1
    bld.reset(program->create_and_insert_block());
-   program->blocks[3].linear_succs.push_back(5);
    program->blocks[5].linear_preds.push_back(3);
    bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg(257), v1), Operand::c32(1));
 
@@ -1004,8 +1000,6 @@ BEGIN_TEST(insert_nops.valu_partial_forwarding.control_flow)
    //! s_waitcnt_depctr va_vdst(0)
    //! v1: %0:v[2] = v_max_f32 %0:v[0], %0:v[1]
    bld.reset(program->create_and_insert_block());
-   program->blocks[4].linear_succs.push_back(6);
-   program->blocks[5].linear_succs.push_back(6);
    program->blocks[6].linear_preds.push_back(4);
    program->blocks[6].linear_preds.push_back(5);
    bld.vop2(aco_opcode::v_max_f32, Definition(PhysReg(258), v1), Operand(PhysReg(256), v1),
@@ -1027,7 +1021,6 @@ BEGIN_TEST(insert_nops.valu_partial_forwarding.control_flow)
    //; for i in range(4): insert_pattern('v_nop')
    //! s_branch block:BB9
    bld.reset(program->create_and_insert_block());
-   program->blocks[6].linear_succs.push_back(7);
    program->blocks[7].linear_preds.push_back(6);
    bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg(256), v1), Operand::zero());
    bld.sop1(aco_opcode::s_mov_b64, Definition(exec, s2), Operand::c64(-1));
@@ -1041,7 +1034,6 @@ BEGIN_TEST(insert_nops.valu_partial_forwarding.control_flow)
    //! v1: %0:v[1] = v_mov_b32 1
    //; for i in range(5): insert_pattern('v_nop')
    bld.reset(program->create_and_insert_block());
-   program->blocks[6].linear_succs.push_back(8);
    program->blocks[8].linear_preds.push_back(6);
    bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg(257), v1), Operand::c32(1));
    for (unsigned i = 0; i < 5; i++)
@@ -1052,8 +1044,6 @@ BEGIN_TEST(insert_nops.valu_partial_forwarding.control_flow)
    //! s_waitcnt_depctr va_vdst(0)
    //! v1: %0:v[2] = v_max_f32 %0:v[0], %0:v[1]
    bld.reset(program->create_and_insert_block());
-   program->blocks[7].linear_succs.push_back(9);
-   program->blocks[8].linear_succs.push_back(9);
    program->blocks[9].linear_preds.push_back(7);
    program->blocks[9].linear_preds.push_back(8);
    bld.vop2(aco_opcode::v_max_f32, Definition(PhysReg(258), v1), Operand(PhysReg(256), v1),
@@ -1259,7 +1249,6 @@ BEGIN_TEST(insert_nops.valu_mask_write)
    //! /* logical preds: / linear preds: BB0, / kind: */
    //! v1: %0:v[0] = v_cndmask_b32 0, 0, %0:s[0-1]
    bld.reset(program->create_and_insert_block());
-   program->blocks[0].linear_succs.push_back(1);
    program->blocks[1].linear_preds.push_back(0);
    bld.vop2_e64(aco_opcode::v_cndmask_b32, Definition(PhysReg(256), v1), Operand::zero(),
                 Operand::zero(), Operand(PhysReg(0), s2));
@@ -1268,7 +1257,6 @@ BEGIN_TEST(insert_nops.valu_mask_write)
    //! /* logical preds: / linear preds: BB0, / kind: */
    //! v1: %0:v[0] = v_cndmask_b32 0, 0, %0:s[2-3]
    bld.reset(program->create_and_insert_block());
-   program->blocks[0].linear_succs.push_back(2);
    program->blocks[2].linear_preds.push_back(0);
    bld.vop2_e64(aco_opcode::v_cndmask_b32, Definition(PhysReg(256), v1), Operand::zero(),
                 Operand::zero(), Operand(PhysReg(2), s2));
@@ -1282,8 +1270,6 @@ BEGIN_TEST(insert_nops.valu_mask_write)
    //! s_waitcnt_depctr sa_sdst(0)
    //! s1: %0:s[5] = s_mov_b32 %0:s[2]
    bld.reset(program->create_and_insert_block());
-   program->blocks[1].linear_succs.push_back(3);
-   program->blocks[2].linear_succs.push_back(3);
    program->blocks[3].linear_preds.push_back(1);
    program->blocks[3].linear_preds.push_back(2);
    bld.sop1(aco_opcode::s_mov_b32, Definition(PhysReg(0), s1), Operand::zero());
@@ -1466,8 +1452,6 @@ BEGIN_TEST(insert_nops.export_priority.fallthrough_to_endpgm)
            V_008DFC_SQ_EXP_POS, false);
 
    bld.reset(program->create_and_insert_block());
-   program->blocks[0].linear_succs.push_back(1);
-   program->blocks[0].logical_succs.push_back(1);
    program->blocks[1].linear_preds.push_back(0);
    program->blocks[1].logical_preds.push_back(0);
 
@@ -1837,6 +1821,7 @@ BEGIN_TEST(insert_nops.setpc_gfx6)
    bld.pseudo(aco_opcode::p_unit_test, Operand::c32(2));
    bld.vintrp(aco_opcode::v_interp_mov_f32, Definition(PhysReg(256), v1), Operand::c32(2u),
               Operand(m0, s1), 0, 0);
+   bld.pseudo(aco_opcode::p_end_with_regs);
    finish_insert_nops_test(false);
 END_TEST
 
@@ -1917,6 +1902,7 @@ BEGIN_TEST(insert_nops.setpc_gfx7)
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(7));
       bld.mubuf(aco_opcode::buffer_store_dwordx3, Operand(PhysReg(0), s4),
                 Operand(PhysReg(256), v1), Operand::zero(), Operand(PhysReg(256), v3), 0, true);
+      bld.pseudo(aco_opcode::p_end_with_regs);
       finish_insert_nops_test(false);
 
       //>> p_unit_test 8
@@ -1925,6 +1911,7 @@ BEGIN_TEST(insert_nops.setpc_gfx7)
       create_program(gfx, compute_cs, 64, CHIP_UNKNOWN);
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(8));
       bld.sop1(aco_opcode::s_mov_b32, Definition(PhysReg(m0), s1), Operand::zero());
+      bld.pseudo(aco_opcode::p_end_with_regs);
       finish_insert_nops_test(false);
 
       /* Break up SMEM clauses */
@@ -1934,6 +1921,7 @@ BEGIN_TEST(insert_nops.setpc_gfx7)
       create_program(gfx, compute_cs, 64, CHIP_UNKNOWN);
       bld.pseudo(aco_opcode::p_unit_test, Operand::c32(9));
       bld.smem(aco_opcode::s_load_dword, Definition(PhysReg(0), s1), Operand(PhysReg(0), s2));
+      bld.pseudo(aco_opcode::p_end_with_regs);
       finish_insert_nops_test(false);
    }
 END_TEST
@@ -2021,6 +2009,7 @@ BEGIN_TEST(insert_nops.setpc_gfx10)
    create_program(GFX10, compute_cs, 64, CHIP_UNKNOWN);
    bld.pseudo(aco_opcode::p_unit_test, Operand::c32(7));
    bld.smem(aco_opcode::s_load_dword, Definition(PhysReg(0), s1), Operand(PhysReg(0), s2));
+   bld.pseudo(aco_opcode::p_end_with_regs);
    finish_insert_nops_test(false);
 
    /* NSAToVMEMBug is already resolved indirectly through VMEMtoScalarWriteHazard and
@@ -2032,6 +2021,7 @@ BEGIN_TEST(insert_nops.setpc_gfx10)
    create_program(GFX10, compute_cs, 64, CHIP_UNKNOWN);
    bld.pseudo(aco_opcode::p_unit_test, Operand::c32(8));
    create_mimg(true, 6, 4);
+   bld.pseudo(aco_opcode::p_end_with_regs);
    finish_insert_nops_test(false);
 
    /* waNsaCannotFollowWritelane */
@@ -2042,6 +2032,7 @@ BEGIN_TEST(insert_nops.setpc_gfx10)
    bld.pseudo(aco_opcode::p_unit_test, Operand::c32(9));
    bld.vop3(aco_opcode::v_writelane_b32_e64, Definition(PhysReg(256), v1),
             Operand(PhysReg(257), v1), Operand::zero(4), Operand(PhysReg(256), v1));
+   bld.pseudo(aco_opcode::p_end_with_regs);
    finish_insert_nops_test(false);
 
    /* FPAtomicToDenormModeHazard */
@@ -2053,6 +2044,7 @@ BEGIN_TEST(insert_nops.setpc_gfx10)
    bld.pseudo(aco_opcode::p_unit_test, Operand::c32(10));
    bld.flat(aco_opcode::flat_atomic_fmin, Operand(PhysReg(256), v2), Operand(s1),
             Operand(PhysReg(256), v1));
+   bld.pseudo(aco_opcode::p_end_with_regs);
    finish_insert_nops_test(false);
 END_TEST
 

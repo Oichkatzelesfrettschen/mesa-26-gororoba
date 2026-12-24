@@ -427,7 +427,7 @@ check_u_vbuf_failure_ownership(void)
    memset(&caps, 0, sizeof(caps));
    for (unsigned i = 0; i < PIPE_FORMAT_COUNT; i++)
       caps.format_translation[i] = i;
-   caps.attrib_element_unaligned = true;
+   caps.vertex_input_alignment = PIPE_VERTEX_INPUT_ALIGNMENT_4BYTE;
    caps.user_vertex_buffers = true;
    caps.max_vertex_buffers = 16;
    caps.supported_restart_modes = BITFIELD_MASK(MESA_PRIM_COUNT);

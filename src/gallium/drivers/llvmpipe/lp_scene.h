@@ -36,6 +36,7 @@
 #define LP_SCENE_H
 
 #include "util/u_thread.h"
+#include "util/u_atomic.h"
 #include "lp_rast.h"
 #include "lp_debug.h"
 
@@ -151,6 +152,12 @@ struct lp_scene {
    /* If queries were either active or there were begin/end query commands */
    bool had_queries;
 
+   /* TIMESTAMP queries ended in this scene. Each rasterizer thread records the
+    * time once, after its last bin, instead of an END_QUERY command in every bin.
+    */
+   struct llvmpipe_query *timestamp_queries[LP_MAX_SCENE_TIMESTAMP_QUERIES];
+   unsigned num_timestamp_queries;
+
    /* Framebuffer mappings - valid only between begin_rasterization()
     * and end_rasterization().
     */
@@ -198,6 +205,7 @@ struct lp_scene {
    unsigned tiles_x, tiles_y;
 
    int curr_x, curr_y;  /**< for iterating over bins */
+   int curr_bin;        /**< atomic index for iterating over bins */
    mtx_t mutex;
 
    unsigned num_alloced_tiles;

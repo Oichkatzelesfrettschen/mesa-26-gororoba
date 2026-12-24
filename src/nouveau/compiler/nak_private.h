@@ -8,6 +8,7 @@
 
 #include "nak.h"
 #include "nir.h"
+#include "nir_search.h"
 #include "nv_device_info.h"
 
 #ifdef __cplusplus
@@ -112,9 +113,11 @@ enum ENUM_PACKED nak_sv {
    NAK_SV_LANE_ID          = 0x00,
    NAK_SV_VIRTCFG          = 0x02,
    NAK_SV_VIRTID           = 0x03,
+   NAK_SV_ORDERING_TICKET  = 0x0f,
    NAK_SV_PRIM_TYPE        = 0x10,
    NAK_SV_INVOCATION_ID    = 0x11,
    NAK_SV_THREAD_KILL      = 0x13,
+   NAK_SV_AFFINITY         = 0x1c,
    NAK_SV_INVOCATION_INFO  = 0x1d,
    NAK_SV_COMBINED_TID     = 0x20,
    NAK_SV_TID_X            = 0x21,
@@ -207,6 +210,7 @@ bool nak_nir_lower_algebraic_late(nir_shader *nir, const struct nak_compiler *na
 bool nak_nir_lower_kepler_shared_atomics(nir_shader *shader);
 bool nak_nir_lower_mesh_stages_shared_atomics(nir_shader *nir);
 bool nak_nir_lower_f16vec2_shared_atomics(nir_shader *nir);
+bool nak_nir_opt_int64(nir_shader *nir, const struct nak_compiler *nak);
 
 struct nak_nir_attr_io_flags {
    bool output : 1;
@@ -280,79 +284,10 @@ struct nak_nir_isbe_flags {
    uint32_t pad : 27;
 };
 
-struct lower_mesh_intrinsics_ctx {
-   const struct nak_compiler *nak;
-
-   uint32_t max_vertices_out;
-   uint32_t max_primitives_out;
-   bool has_task_shader;
-
-   BITSET_DECLARE(skew_vert_attr_used, NAK_ATTR_SPH_END);
-   BITSET_DECLARE(skew_prim_attr_used, NAK_ATTR_SPH_END);
-};
-
-#define NAK_MESH_SKEW_GROUP_COUNT 32
-
-static uint32_t
-nak_mesh_skew_attr_used_index(uint32_t base_addr)
-{
-   assert(base_addr < NAK_ATTR_SPH_END);
-
-   return base_addr / 4;
-}
-
-static uint32_t
-nak_mesh_skew_vert_group_size(const struct lower_mesh_intrinsics_ctx *ctx)
-{
-   return BITSET_COUNT(ctx->skew_vert_attr_used) * 4 * NAK_MESH_SKEW_GROUP_COUNT;
-}
-
-static uint32_t
-nak_mesh_skew_vert_total_size(const struct lower_mesh_intrinsics_ctx *ctx)
-{
-   return nak_mesh_skew_vert_group_size(ctx) * DIV_ROUND_UP(ctx->max_vertices_out, NAK_MESH_SKEW_GROUP_COUNT);
-}
-
-static uint32_t
-nak_mesh_skew_prim_group_size(const struct lower_mesh_intrinsics_ctx *ctx)
-{
-   return BITSET_COUNT(ctx->skew_prim_attr_used) * 4 * NAK_MESH_SKEW_GROUP_COUNT;
-}
-
-static uint32_t
-nak_mesh_skew_prim_total_size(const struct lower_mesh_intrinsics_ctx *ctx)
-{
-   return nak_mesh_skew_prim_group_size(ctx) * DIV_ROUND_UP(ctx->max_primitives_out, NAK_MESH_SKEW_GROUP_COUNT);
-}
-
-static uint32_t
-nak_mesh_skew_total_size(const struct lower_mesh_intrinsics_ctx *ctx)
-{
-   return nak_mesh_skew_vert_total_size(ctx) + nak_mesh_skew_prim_total_size(ctx);
-}
-
-static uint32_t
-nak_mesh_skew_offset(const struct lower_mesh_intrinsics_ctx *ctx,
-                     gl_varying_slot slot,
-                     uint32_t base_addr,
-                     bool per_primitive)
-{
-   const uint32_t bit_idx = nak_mesh_skew_attr_used_index(base_addr);
-
-   uint32_t bit_count;
-
-   if (per_primitive)
-      bit_count = BITSET_PREFIX_SUM(ctx->skew_prim_attr_used, bit_idx);
-   else
-      bit_count = BITSET_PREFIX_SUM(ctx->skew_vert_attr_used, bit_idx);
-
-   uint32_t size = bit_count * 4 * NAK_MESH_SKEW_GROUP_COUNT;
-
-   return size;
-}
-
 bool nak_nir_lower_mesh_emulated_attributes(nir_shader *nir);
-bool nak_nir_lower_mesh_intrinsics(nir_shader *nir, struct lower_mesh_intrinsics_ctx *ctx);
+bool nak_nir_lower_mesh_intrinsics(nir_shader *nir,
+                                   const struct nak_compiler *nak,
+                                   const struct nak_mesh_key *mesh_key);
 bool nak_nir_lower_task_intrinsics(nir_shader *nir);
 
 enum nak_interp_mode {
@@ -454,6 +389,42 @@ bool nak_nir_lower_cmat(nir_shader *shader, const struct nak_compiler *nak);
 bool nak_block_is_divergent(const nir_block *block);
 
 void nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak);
+
+/**
+ * Pattern matcher to find fmin/fmax patterns we can optimize to fclamp_nv.
+ *
+ * The selected source is the const value of the outer operation.
+ */
+static inline bool
+fclamp_nv_neg_const(UNUSED const nir_search_state *state, const nir_alu_instr *outer,
+                    unsigned src, unsigned num_components,
+                    const uint8_t *swizzle)
+{
+   assert(nir_src_is_const(outer->src[src].src));
+   assert(outer->op == nir_op_fmax || outer->op == nir_op_fmin);
+
+   nir_alu_src outer_alu_src = outer->src[src ^ 1];
+   nir_alu_instr *inner = nir_def_as_alu(outer_alu_src.src.ssa);
+   assert(inner->op == nir_op_fmax || inner->op == nir_op_fmin);
+   assert(outer->op != inner->op);
+
+   nir_alu_src inner_const_src =
+      nir_src_is_const(inner->src[0].src) ? inner->src[0] : inner->src[1];
+   assert(nir_src_is_const(inner_const_src.src));
+
+   for (unsigned c = 0; c < num_components; c++) {
+      double outer_val = nir_alu_src_comp_as_float(outer->src[src], c);
+      double inner_val = nir_alu_src_comp_as_float(inner_const_src, outer_alu_src.swizzle[c]);
+      if (outer_val != -inner_val)
+         return false;
+
+      /* Shouldn't really happen but let's be safe */
+      if ((outer_val < 0.0) == (outer->op == nir_op_fmin))
+         return false;
+   }
+
+   return true;
+}
 
 #ifdef __cplusplus
 }

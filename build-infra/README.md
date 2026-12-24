@@ -465,7 +465,7 @@ stock-path payloads. Release, debugoptimized, and ordinary O0 packages conflict
 with each other and with the retired installed sanitizer package. The shared
 recipe calls Make; the selected native profile supplies optimization and
 instrumentation, while `packaging/stock-package.meson` supplies r300/zink, R3V,
-anti-lag/device-select, DRI/GBM paths, and registered tests. Release retains
+device-select, DRI/GBM paths, and registered tests. Release retains
 MPEG-1/2 decode; debug profiles retain their additional gated codec selections.
 Explicit Vulkan overlay layers remain owned by the distro layer package.
 

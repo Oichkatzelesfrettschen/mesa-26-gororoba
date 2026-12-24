@@ -24,6 +24,7 @@ elk_type_for_base_type(const struct glsl_type *type)
    case GLSL_TYPE_INT:
    case GLSL_TYPE_BOOL:
    case GLSL_TYPE_SUBROUTINE:
+   case GLSL_TYPE_YUV_CSC_STANDARD_EXT:
       return ELK_REGISTER_TYPE_D;
    case GLSL_TYPE_INT16:
       return ELK_REGISTER_TYPE_W;
@@ -1357,8 +1358,14 @@ elk_compile_tes(const struct elk_compiler *compiler,
                                         nir->info.name));
       }
 
-      g.generate_code(v.cfg, dispatch_width, v.shader_stats,
-                      v.performance_analysis.require(), params->base.stats);
+      if (g.generate_code(v.cfg, dispatch_width, v.shader_stats,
+                          v.performance_analysis.require(),
+                          params->base.stats) < 0) {
+         params->base.error_str =
+            ralloc_strdup(params->base.mem_ctx,
+                          "Shader too large to encode its jumps");
+         return NULL;
+      }
 
       g.add_const_data(nir->constant_data, nir->constant_data_size);
 

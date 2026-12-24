@@ -17,6 +17,10 @@
 #include "ac_pm4.h"
 #include "ac_rgp.h"
 
+#ifdef RADV_SUPPORT_RDP
+#include "ac_devdriver.h"
+#include "ac_rdf_rgp_writer.h"
+#endif
 #include "vk_command_pool.h"
 #include "vk_common_entrypoints.h"
 
@@ -42,13 +46,13 @@ static void
 radv_emit_wait_for_idle(const struct radv_device *device, struct radv_cmd_stream *cs)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
-   enum rgp_flush_bits sqtt_flush_bits = 0;
+   enum ac_rgp_flush_bits rgp_flush_bits = 0;
    radv_cs_emit_cache_flush(
       device->ws, cs, pdev->info.gfx_level, NULL, 0,
-      (cs->hw_ip == AMD_IP_COMPUTE ? RADV_CMD_FLAG_CS_PARTIAL_FLUSH
-                                   : (RADV_CMD_FLAG_CS_PARTIAL_FLUSH | RADV_CMD_FLAG_PS_PARTIAL_FLUSH)) |
-         RADV_CMD_FLAG_INV_ICACHE | RADV_CMD_FLAG_INV_SCACHE | RADV_CMD_FLAG_INV_VCACHE | RADV_CMD_FLAG_INV_L2,
-      &sqtt_flush_bits, 0);
+      (cs->hw_ip == AMD_IP_COMPUTE ? AC_BARRIER_SYNC_CS
+                                   : (AC_BARRIER_SYNC_CS | AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS)) |
+         AC_BARRIER_INV_ICACHE | AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM | AC_BARRIER_INV_L2,
+      &rgp_flush_bits, AC_PWS_ACQUIRE_POINT_PFP, 0);
 }
 
 static void
@@ -285,16 +289,15 @@ radv_sqtt_init_bo(struct radv_device *device)
    const struct radv_physical_device *pdev = radv_device_physical(device);
    unsigned max_se = pdev->info.max_se;
    VkResult result;
-   uint64_t per_se_size, size;
+   uint64_t size;
 
-   /* The buffer size and address need to be aligned in HW regs. Align the
-    * size as early as possible so that we do all the allocation & addressing
-    * correctly. */
-   per_se_size = align64(device->sqtt.buffer_size, 1ull << SQTT_BUFFER_ALIGN_SHIFT);
+   /* The buffer size and address need to be aligned in HW regs. The size is
+    * aligned when it is set. */
+   assert(!(device->sqtt.buffer_size & ((1u << SQTT_BUFFER_ALIGN_SHIFT) - 1)));
 
    /* Compute total size of the thread trace BO for all SEs. */
    size = align64(sizeof(struct ac_sqtt_data_info) * max_se, 1ull << SQTT_BUFFER_ALIGN_SHIFT);
-   size += per_se_size * (uint64_t)max_se;
+   size += device->sqtt.buffer_size * (uint64_t)max_se;
 
    /* Allocate the SQTT buffer (it must be in VRAM). */
    result = radv_backed_buffer_init(
@@ -380,21 +383,23 @@ radv_unregister_queue(struct radv_device *device, struct radv_queue *queue)
 static void
 radv_register_queues(struct radv_device *device, struct ac_sqtt *sqtt)
 {
-   if (device->queue_count[RADV_QUEUE_GENERAL] == 1)
-      radv_register_queue(device, &device->queues[RADV_QUEUE_GENERAL][0]);
+   for (uint32_t i = 0; i < device->queue_count; i++) {
+      struct radv_queue *queue = &device->queues[i];
 
-   for (uint32_t i = 0; i < device->queue_count[RADV_QUEUE_COMPUTE]; i++)
-      radv_register_queue(device, &device->queues[RADV_QUEUE_COMPUTE][i]);
+      /* An emulated queue shares the hardware queue of the real one. */
+      if (vk_queue_is_emulated(&queue->vk))
+         continue;
+
+      if (queue->state.qf == RADV_QUEUE_GENERAL || queue->state.qf == RADV_QUEUE_COMPUTE)
+         radv_register_queue(device, queue);
+   }
 }
 
 static void
 radv_unregister_queues(struct radv_device *device, struct ac_sqtt *sqtt)
 {
-   if (device->queue_count[RADV_QUEUE_GENERAL] == 1)
-      radv_unregister_queue(device, &device->queues[RADV_QUEUE_GENERAL][0]);
-
-   for (uint32_t i = 0; i < device->queue_count[RADV_QUEUE_COMPUTE]; i++)
-      radv_unregister_queue(device, &device->queues[RADV_QUEUE_COMPUTE][i]);
+   for (uint32_t i = 0; i < device->queue_count; i++)
+      radv_unregister_queue(device, &device->queues[i]);
 }
 
 bool
@@ -419,10 +424,13 @@ radv_sqtt_init(struct radv_device *device)
    if (!radv_sqtt_init_queue_event(device))
       return false;
 
-   if (!radv_device_acquire_performance_counters(device))
+   if (radv_device_acquire_performance_counters(device, 1000000000ull /* 1s */) != VK_SUCCESS)
       return false;
 
    ac_sqtt_init(sqtt);
+
+   simple_mtx_init(&device->sqtt_correlations_mtx, mtx_plain);
+   device->sqtt_correlations = _mesa_hash_table_u64_create(NULL);
 
    radv_register_queues(device, sqtt);
 
@@ -447,17 +455,20 @@ radv_sqtt_finish(struct radv_device *device)
 
    radv_unregister_queues(device, sqtt);
 
+   _mesa_hash_table_u64_destroy(device->sqtt_correlations);
+   simple_mtx_destroy(&device->sqtt_correlations_mtx);
+
    ac_sqtt_finish(sqtt);
 }
 
 static bool
 radv_sqtt_resize_bo(struct radv_device *device)
 {
-   /* Destroy the previous thread trace BO. */
-   radv_sqtt_finish_bo(device);
-
    if (!ac_sqtt_update_bo_size(&device->sqtt, "RADV"))
       return false;
+
+   /* Destroy the previous thread trace BO*/
+   radv_sqtt_finish_bo(device);
 
    /* Re-create the thread trace BO. */
    return radv_sqtt_init_bo(device);
@@ -560,7 +571,7 @@ radv_begin_sqtt(struct radv_queue *queue)
       ac_emit_spm_reset(cs->b);
 
       /* Enable all shader stages by default. */
-      radv_perfcounter_emit_shaders(device, cs, ac_sqtt_get_shader_mask(&pdev->info));
+      ac_pc_emit_shaders(pdev->info.gfx_level, cs->b, ac_sqtt_get_shader_mask(&pdev->info));
 
       radv_emit_spm_setup(device, cs);
    }
@@ -682,6 +693,66 @@ radv_end_sqtt(struct radv_queue *queue)
    return true;
 }
 
+/* RDP trace config overrides the env vars when RDP drives the capture. */
+static void
+radv_sqtt_apply_rdp_trace_config(struct radv_device *device)
+{
+#ifdef RADV_SUPPORT_RDP
+   if (ac_devdriver_ubertrace_is_trace_requested(device->devdriver)) {
+      device->sqtt.instruction_timing_enabled =
+         ac_devdriver_ubertrace_get_instruction_tokens_enabled(device->devdriver);
+      device->sqtt.instruction_timing_se_mask =
+         device->sqtt.instruction_timing_enabled ? ac_devdriver_ubertrace_get_se_mask(device->devdriver) : 0;
+   }
+#endif
+}
+
+/* Whether the current capture was requested by RDP. */
+static bool
+radv_sqtt_is_rdp_capture(struct radv_device *device)
+{
+   bool ret = false;
+
+#ifdef RADV_SUPPORT_RDP
+   ret = ac_devdriver_ubertrace_is_trace_requested(device->devdriver);
+#endif
+
+   return ret;
+}
+
+/* Set the data for streaming the capture to RDP. Returns false on failure. */
+static bool
+radv_sqtt_set_rdp_trace_data(struct radv_device *device, const struct ac_sqtt_trace *sqtt_trace,
+                             const struct ac_spm_trace *spm_trace)
+{
+   bool ret = false;
+
+#ifdef RADV_SUPPORT_RDP
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   size_t rdf_buffer_size = 0;
+
+   /* Generate trace in RDF format expected by RDP. */
+   void *rdf_buffer =
+      ac_sqtt_to_rdf(&pdev->info, sqtt_trace, spm_trace, device->sqtt.instruction_timing_enabled,
+                     device->sqtt.buffer_size, ac_devdriver_ubertrace_get_trace_config_json(device->devdriver),
+                     ac_devdriver_ubertrace_get_rdf_chunk_mask(device->devdriver),
+                     ac_devdriver_ubertrace_get_compression_mask(device->devdriver), &rdf_buffer_size);
+
+   if (rdf_buffer && rdf_buffer_size > 0) {
+      /* Pass data to UberTrace service for pull-based transfer. RDP will call CollectTrace RPC
+       * to retrieve it. UberTrace takes ownership of the buffer, don't free it here. */
+      ac_devdriver_ubertrace_set_trace_data(device->devdriver, rdf_buffer, rdf_buffer_size);
+      fprintf(stderr, "radv/rdp: RGP trace captured - ready for transfer (%.2f MB)\n",
+              (double)rdf_buffer_size / (1024.0 * 1024.0));
+      ret = true;
+   } else {
+      fprintf(stderr, "radv/rdp: Failed to prepare RDF data for UberTrace transfer\n");
+   }
+#endif
+
+   return ret;
+}
+
 void
 radv_sqtt_start_capturing(struct radv_queue *queue)
 {
@@ -696,11 +767,15 @@ radv_sqtt_start_capturing(struct radv_queue *queue)
       return;
    }
 
+   device->sqtt.capture_cancelled = false;
+
    /* Reserve a VMID to allow the KMD to update SPM_VMID accordingly. */
    if (device->ws->reserve_vmid(device->ws) < 0) {
       fprintf(stderr, "radv: Failed to reserve VMID for SQTT tracing.\n");
       return;
    }
+
+   radv_sqtt_apply_rdp_trace_config(device);
 
    /* Sample CPU/GPU clocks before starting the trace. */
    if (!radv_sqtt_sample_clocks(device)) {
@@ -731,18 +806,31 @@ radv_sqtt_stop_capturing(struct radv_queue *queue)
 
    device->ws->unreserve_vmid(device->ws);
 
-   if (radv_get_sqtt_trace(queue, &sqtt_trace) && (!device->spm.bo || radv_get_spm_trace(queue, &spm_trace))) {
-      struct ac_rgp_capture_info capture_info = {
-         .mode = instance->vk.trace_per_submit ? AC_RGP_CAPTURE_MODE_SUBMIT : AC_RGP_CAPTURE_MODE_FRAME,
-      };
+   const bool sqtt_ok = radv_get_sqtt_trace(queue, &sqtt_trace);
+   const bool spm_ok = !device->spm.bo || radv_get_spm_trace(queue, &spm_trace);
 
-      if (instance->vk.trace_per_submit) {
-         capture_info.submit_idx = device->rgp_num_submits;
+   if (sqtt_ok && spm_ok) {
+      if (radv_sqtt_is_rdp_capture(device)) {
+         /* If RDP triggered the capture, stream to the tool instead of dumping to .rgp file. */
+         if (!radv_sqtt_set_rdp_trace_data(device, &sqtt_trace, device->spm.bo ? &spm_trace : NULL)) {
+            /* Set 'capture_cancelled' to prevent buffer resizing and trying again next frame. */
+            device->sqtt.capture_cancelled = true;
+            captured = false;
+         }
       } else {
-         capture_info.frame_idx = device->vk.current_frame;
-      }
+         /* Dump to .rgp file. */
+         struct ac_rgp_capture_info capture_info = {
+            .mode = instance->vk.trace_per_submit ? AC_RGP_CAPTURE_MODE_SUBMIT : AC_RGP_CAPTURE_MODE_FRAME,
+         };
 
-      ac_dump_rgp_capture(&pdev->info, &sqtt_trace, device->spm.bo ? &spm_trace : NULL, &capture_info);
+         if (instance->vk.trace_per_submit) {
+            capture_info.submit_idx = device->rgp_num_submits;
+         } else {
+            capture_info.frame_idx = device->vk.current_frame;
+         }
+
+         ac_dump_rgp_capture(&pdev->info, &sqtt_trace, device->spm.bo ? &spm_trace : NULL, &capture_info);
+      }
    } else {
       /* Failed to capture because the buffer was too small. */
       captured = false;
@@ -853,6 +941,13 @@ radv_sqtt_sample_clocks(struct radv_device *device)
 
    if (!ac_sqtt_add_clock_calibration(&device->sqtt, cpu_timestamp, gpu_timestamp))
       return false;
+
+   /* The SMU metrics can return a stale snapshot on the first read after a while, refresh them with
+    * a dummy read and wait for the kernel metrics cache to expire before sampling.
+    */
+   shader_clock_freq = ws->query_value(ws, RADEON_CURRENT_SCLK);
+   memory_clock_freq = ws->query_value(ws, RADEON_CURRENT_MCLK);
+   os_time_sleep(5000); /* 5ms */
 
    shader_clock_freq = ws->query_value(ws, RADEON_CURRENT_SCLK);
    memory_clock_freq = ws->query_value(ws, RADEON_CURRENT_MCLK);

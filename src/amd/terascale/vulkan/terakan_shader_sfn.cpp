@@ -39,7 +39,6 @@
 #include "gallium/drivers/r600/sfn/sfn_assembler.h"
 #include "gallium/drivers/r600/sfn/sfn_memorypool.h"
 #include "gallium/drivers/r600/sfn/sfn_nir.h"
-#include "gallium/include/pipe/p_shader_tokens.h"
 #include "gallium/include/pipe/p_state.h"
 #include "util/u_math.h"
 #include "amd_family.h"
@@ -286,7 +285,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
 
    sfn_shader->get_shader_info(&shader->shader);
    /* Pre-applied during binding lowering. */
-   shader->shader.rat_base = 0;
+   shader->shader.dynamic.rat_base = 0;
 
    /* All Terakan-supported chips (CHIP_CEDAR through CHIP_ARUBA) are EVERGREEN or CAYMAN,
     * both of which have compressed MSAA texturing (mirrors r600_pipe.c line 715-718).
@@ -499,23 +498,23 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
             interpolator_count = MAX2(input.lds_pos + 1, interpolator_count);
             shader->static_state.stage.ps.spi_ps_input_cntl[input.lds_pos] =
                S_028644_SEMANTIC(input.spi_sid) |
-               S_028644_FLAT_SHADE(input.interpolate == TGSI_INTERPOLATE_CONSTANT) |
+               S_028644_FLAT_SHADE(input.interpolate == INTERP_MODE_FLAT) |
                S_028644_PT_SPRITE_TEX(input.varying_slot == VARYING_SLOT_PNTC);
-            bool const interpolator_is_linear = input.interpolate == TGSI_INTERPOLATE_LINEAR;
-            if (interpolator_is_linear || input.interpolate == TGSI_INTERPOLATE_PERSPECTIVE ||
-                input.interpolate == TGSI_INTERPOLATE_COLOR) {
+            bool const interpolator_is_linear = input.interpolate == INTERP_MODE_NOPERSPECTIVE;
+            if (interpolator_is_linear || input.interpolate == INTERP_MODE_NONE ||
+                input.interpolate == INTERP_MODE_SMOOTH) {
                switch (input.interpolate_location) {
-               case TGSI_INTERPOLATE_LOC_CENTER:
+               case R600_INTERP_LOC_CENTER:
                   shader->static_state.stage.ps.spi_baryc_cntl |= interpolator_is_linear
                                                                      ? S_0286E0_LINEAR_CENTER_ENA(1)
                                                                      : S_0286E0_PERSP_CENTER_ENA(1);
                   break;
-               case TGSI_INTERPOLATE_LOC_CENTROID:
+               case R600_INTERP_LOC_CENTROID:
                   shader->static_state.stage.ps.spi_baryc_cntl |=
                      interpolator_is_linear ? S_0286E0_LINEAR_CENTROID_ENA(1)
                                             : S_0286E0_PERSP_CENTROID_ENA(1);
                   break;
-               case TGSI_INTERPOLATE_LOC_SAMPLE:
+               case R600_INTERP_LOC_SAMPLE:
                   shader->static_state.stage.ps.spi_baryc_cntl |= interpolator_is_linear
                                                                      ? S_0286E0_LINEAR_SAMPLE_ENA(1)
                                                                      : S_0286E0_PERSP_SAMPLE_ENA(1);
@@ -544,9 +543,9 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
          shader->static_state.stage.ps.spi_ps_in_control[0] |=
             S_0286CC_POSITION_ENA(1) |
             S_0286CC_POSITION_CENTROID(position_input->interpolate_location ==
-                                       TGSI_INTERPOLATE_LOC_CENTROID) |
+                                       R600_INTERP_LOC_CENTROID) |
             S_0286CC_POSITION_SAMPLE(position_input->interpolate_location ==
-                                     TGSI_INTERPOLATE_LOC_SAMPLE) |
+                                     R600_INTERP_LOC_SAMPLE) |
             S_0286CC_POSITION_ADDR(position_input->gpr);
       }
       shader->static_state.stage.ps.spi_ps_in_control[1] = 0;

@@ -157,6 +157,9 @@ static void r300_split_index_bias(struct r300_context *r300, int index_bias,
          * by the DRM API. */
         max_neg_bias = INT_MAX;
         for (i = 0; i < r300->velems->count; i++) {
+            /* Constant attributes don't constrain the buffer offset. */
+            if (!velem[i].src_stride)
+                continue;
             vb = &vbufs[velem[i].vertex_buffer_index];
             size = (vb->buffer_offset + velem[i].src_offset) / velem[i].src_stride;
             max_neg_bias = MIN2(max_neg_bias, size);
@@ -562,13 +565,13 @@ static void r300_draw_elements_immediate(struct r300_context *r300,
     unsigned i;
 #endif
     unsigned index_size = info->index_size;
-    bool use_32bit_indices = index_size == 4;
-    unsigned count_dwords;
-#if UTIL_ARCH_BIG_ENDIAN
     /* R500 applies draw->index_bias in hardware via R500_VAP_INDEX_OFFSET. */
     int index_bias = draw->index_bias && !r300->screen->caps.is_r500 ?
                      draw->index_bias : 0;
-#endif
+    /* Applying a bias can make 8- and 16-bit indices exceed 65535. */
+    /* TODO: Keep 16-bit packing when all biased indices fit in 16 bits. */
+    bool use_32bit_indices = index_size == 4 || index_bias;
+    unsigned count_dwords;
     CS_LOCALS(r300);
 
 #if UTIL_ARCH_BIG_ENDIAN
@@ -592,11 +595,11 @@ static void r300_draw_elements_immediate(struct r300_context *r300,
 
     BEGIN_CS(2 + count_dwords);
     OUT_CS_PKT3(R300_PACKET3_3D_DRAW_INDX_2, count_dwords);
+    OUT_CS(R300_VAP_VF_CNTL__PRIM_WALK_INDICES | (draw->count << 16) |
+           (use_32bit_indices ? R300_VAP_VF_CNTL__INDEX_SIZE_32bit : 0) |
+           r300_translate_primitive(info->mode));
 
 #if UTIL_ARCH_BIG_ENDIAN
-    OUT_CS(R300_VAP_VF_CNTL__PRIM_WALK_INDICES | (draw->count << 16) |
-           R300_VAP_VF_CNTL__INDEX_SIZE_32bit |
-           r300_translate_primitive(info->mode));
     OUT_CS_TABLE(indices, count_dwords);
 #else
     switch (index_size) {
@@ -604,16 +607,9 @@ static void r300_draw_elements_immediate(struct r300_context *r300,
         ptr1 = (uint8_t*)info->index.user;
         ptr1 += draw->start;
 
-        OUT_CS(R300_VAP_VF_CNTL__PRIM_WALK_INDICES | (draw->count << 16) |
-               r300_translate_primitive(info->mode));
-
-        if (draw->index_bias && !r300->screen->caps.is_r500) {
-            for (i = 0; i < draw->count-1; i += 2)
-                OUT_CS(((ptr1[i+1] + draw->index_bias) << 16) |
-                        (ptr1[i]   + draw->index_bias));
-
-            if (draw->count & 1)
-                OUT_CS(ptr1[i] + draw->index_bias);
+        if (index_bias) {
+            for (i = 0; i < draw->count; i++)
+                OUT_CS(ptr1[i] + (uint32_t)index_bias);
         } else {
             for (i = 0; i < draw->count-1; i += 2)
                 OUT_CS(((ptr1[i+1]) << 16) |
@@ -628,16 +624,9 @@ static void r300_draw_elements_immediate(struct r300_context *r300,
         ptr2 = (uint16_t*)info->index.user;
         ptr2 += draw->start;
 
-        OUT_CS(R300_VAP_VF_CNTL__PRIM_WALK_INDICES | (draw->count << 16) |
-               r300_translate_primitive(info->mode));
-
-        if (draw->index_bias && !r300->screen->caps.is_r500) {
-            for (i = 0; i < draw->count-1; i += 2)
-                OUT_CS(((ptr2[i+1] + draw->index_bias) << 16) |
-                        (ptr2[i]   + draw->index_bias));
-
-            if (draw->count & 1)
-                OUT_CS(ptr2[i] + draw->index_bias);
+        if (index_bias) {
+            for (i = 0; i < draw->count; i++)
+                OUT_CS(ptr2[i] + (uint32_t)index_bias);
         } else {
             /* OUT_CS_TABLE expects full dwords so pack the odd tail manually. */
             if (draw->count & 1) {
@@ -654,13 +643,9 @@ static void r300_draw_elements_immediate(struct r300_context *r300,
         ptr4 = (uint32_t*)info->index.user;
         ptr4 += draw->start;
 
-        OUT_CS(R300_VAP_VF_CNTL__PRIM_WALK_INDICES | (draw->count << 16) |
-               R300_VAP_VF_CNTL__INDEX_SIZE_32bit |
-               r300_translate_primitive(info->mode));
-
-        if (draw->index_bias && !r300->screen->caps.is_r500) {
+        if (index_bias) {
             for (i = 0; i < draw->count; i++)
-                OUT_CS(ptr4[i] + draw->index_bias);
+                OUT_CS(ptr4[i] + (uint32_t)index_bias);
         } else {
             OUT_CS_TABLE(ptr4, count_dwords);
         }
@@ -2046,22 +2031,15 @@ static void r300_swtcl_draw_vbo(struct pipe_context* pipe,
      * block then routes it as a vertex texcoord into the FS face input.
      * Restricted to triangle draws (the only primitives with a meaningful
      * winding) and to non-r500 parts (r500 uses the native HW WRITE_FACE path in
-     * r300_update_rs_block). On by default; R300_FRONTFACE_VIA_DRAW=0 is the
-     * escape hatch. The fragment shader is not picked until
-     * r300_update_derived_state below, so the actual gl_FrontFacing use is gated
-     * downstream: the draw module checks its own FS copy (uses_frontface) before
-     * forcing the stage, and r300_update_rs_block checks the validated FS face
-     * input before routing. */
-    bool frontface_via_draw = false;
-    if (!r300->screen->caps.is_r500 &&
-        u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES) {
-        static int gate = -1;
-        if (gate < 0) {
-            const char *e = getenv("R300_FRONTFACE_VIA_DRAW");
-            gate = (e && strcmp(e, "0") == 0) ? 0 : 1;
-        }
-        frontface_via_draw = gate != 0;
-    }
+     * r300_update_rs_block). On by default; R300_FRONTFACE_VIA_DRAW=0 selects
+     * the COLOR0/BCOLOR0 vertex shader variant. The fragment shader is not
+     * picked until r300_update_derived_state below, so the actual
+     * gl_FrontFacing use is gated downstream: the draw module checks its own FS
+     * copy (uses_frontface) before forcing the stage, and r300_update_rs_block
+     * checks the validated FS face input before routing. */
+    const bool frontface_via_draw =
+        r300_fs_face_via_draw(r300->screen) &&
+        u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES;
     /* draw_enable_frontface_injection flushes the draw module, so only call it on
      * a transition -- otherwise every triangle draw pays an unconditional flush in
      * the SWTCL hot path. */
@@ -2092,6 +2070,10 @@ static void r300_swtcl_draw_vbo(struct pipe_context* pipe,
     r300_update_pstipple_draw(r300, info->mode);
 
     r300_update_derived_state(r300);
+
+    /* A rejected vertex shader variant has no Draw shader to run. */
+    if (r300_vs(r300)->shader->dummy)
+        return;
 
     /* >64-ALU FS multipass: if the picked fragment shader split into two passes,
      * run the 2-pass scratch-RT draw instead of a single draw (gated, default off;
@@ -2666,6 +2648,7 @@ void r300_blitter_draw_rectangle(struct blitter_context *blitter,
     if ((!r300->screen->caps.has_tcl &&
          (type == UTIL_BLITTER_ATTRIB_NONE ||
           (type == UTIL_BLITTER_ATTRIB_TEXCOORD_XY && !swtcl_wedge_texcoord))) ||
+        width > R300_POINTSIZE_MAX || height > R300_POINTSIZE_MAX ||
         type == UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW ||
         num_instances > 1) {
         util_blitter_draw_rectangle(blitter, vertex_elements_cso, get_vs,
@@ -2776,11 +2759,13 @@ void r300_init_render_functions(struct r300_context *r300)
     /* Set draw functions based on presence of HW TCL. */
     if (r300->screen->caps.has_tcl) {
         r300->context.draw_vbo = r300_draw_vbo;
+        r300->context.draw_vbo_buffers = util_draw_vbo_buffers;
     } else {
         /* RS48x IGPs keep the vertex transform in Gallium Draw, but the
          * post-Draw stream still goes through hardware LOAD_VBPNTR/PSC fetch,
          * TCL_BYPASS VAP setup, and the normal raster/fragment/backend path. */
         r300->context.draw_vbo = r300_swtcl_draw_vbo;
+        r300->context.draw_vbo_buffers = util_draw_vbo_buffers;
     }
 
     /* Plug in the two-sided stencil reference value fallback if needed. */

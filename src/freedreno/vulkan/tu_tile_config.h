@@ -20,9 +20,14 @@ struct tu_tile_config {
    uint32_t visible_views;
    
    /* Whether to use subsampled_pos instead of the normal origin in
-    * framebuffer space when storing this tile.
+    * framebuffer space when storing this tile for subsampled images.
     */
    bool subsampled;
+
+   /* If subsampled is true, whether custom resolves store to subsampled
+    * images or not. If false, custom resolves ignore subsampled state.
+    */
+   bool custom_resolve_subsampled;
 
    /* If subsampled is true, whether this is a border tile that may not be
     * aligned.
@@ -59,6 +64,11 @@ struct tu_tile_config {
    VkExtent2D gmem_extent;
 
    VkExtent2D frag_areas[MAX_VIEWS];
+
+   /* Whether the bin is rendered with HW bin scaling (*_BIN_FOVEAT). Only
+    * valid when the tile is rendered.
+    */
+   bool hw_bin_scale;
 };
 
 /* After merging, follow the trail of merged_tile pointers back to the tile
@@ -88,5 +98,12 @@ void
 tu_calc_bin_visibility(struct tu_cmd_buffer *cmd,
                        struct tu_tile_config *tile,
                        const VkOffset2D *offsets);
+
+struct tu_tile_config
+tu_calc_tile(struct tu_cmd_buffer *cmd,
+             uint32_t x, uint32_t y,
+             uint32_t pipe, uint32_t slot_mask,
+             const struct tu_image_view *fdm,
+             const VkOffset2D *fdm_offsets);
 
 #endif

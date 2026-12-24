@@ -3,9 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "compiler/brw/brw_eu_defines.h"
 #include "util/hash_table.h"
 #include "util/lut.h"
 #include "util/macros.h"
+#include "util/ralloc.h"
+#include "util/sparse_bitset.h"
 #include "util/u_math.h"
 #include "jay_builder.h"
 #include "jay_builder_opcodes.h"
@@ -16,12 +19,9 @@
 /**
  * Vectors need to be allocated to contiguous registers. This means that a value
  * cannot appear in multiple channels of an instruction, as register allocation
- * would need to assign the same value to locations <X+i> and <X+j>. Scalars
- * don't have this restriction, except for SENDs because the hardware bans
- * repeated sources.
+ * would need to assign the same value to locations <X+i> and <X+j>.
  *
- * If a value appears in multiple positions, we emit copies so that each
- * can be register allocated in the correct position.
+ * If a value appears in multiple positions, we emit copies to legalize.
  */
 static void
 lower_contiguous_sources(jay_builder *b, jay_inst *I)
@@ -31,6 +31,18 @@ lower_contiguous_sources(jay_builder *b, jay_inst *I)
 
    jay_foreach_src(I, s) {
       if (jay_num_values(I->src[s]) > 1 || I->op == JAY_OPCODE_SEND) {
+         bool duplicate_vector = false;
+         for (unsigned i = 0; i < s; ++i) {
+            duplicate_vector |= jay_defs_equivalent(I->src[s], I->src[i]);
+         }
+
+         /* If the whole vector is reused as-is, there's no RA implication.
+          * However, for SENDs the hardware bans repeated sources.
+          */
+         if (duplicate_vector && I->op != JAY_OPCODE_SEND) {
+            continue;
+         }
+
          jay_foreach_index(I->src[s], c, index) {
             /* Search for the index */
             unsigned i;
@@ -43,10 +55,13 @@ lower_contiguous_sources(jay_builder *b, jay_inst *I)
                seen[nr_seen++] = index;
             } else {
                /* Insert a copy to access a duplicated index */
-               jay_def copy = jay_alloc_def(b, I->src[s].file, 1);
+               jay_def copy =
+                  jay_alloc_def(b, I->src[s].file,
+                                jay_size_to_bits(I->src[s].size), 1);
                jay_def x = jay_extract(I->src[s], c);
                x.negate = x.abs = false; /* XXX: rework modifiers */
-               jay_MOV(b, copy, x);
+               jay_MOV(b, copy, x)->type =
+                  JAY_TYPE_U | jay_size_to_bits(copy.size);
                jay_insert_channel(b, &I->src[s], c, copy);
             }
          }
@@ -56,27 +71,49 @@ lower_contiguous_sources(jay_builder *b, jay_inst *I)
    }
 }
 
+static uint64_t
+imm_key(enum jay_type T, uint32_t imm)
+{
+   /* We have separate keys per bitsize to model zero-extension issues and so on
+    * properly.  We could optimize this but it doesn't really matter.
+    */
+   unsigned bits = jay_type_size_bits(T);
+   return imm | ((uint64_t) bits << 32);
+}
+
 static jay_def
 lower_imm_to_ugpr(jay_builder *b,
                   jay_inst *I,
                   unsigned s,
                   struct hash_table_u64 *constants)
 {
-   /* Although only 32-bit constants are supported, 64-bit constants are
-    * separate in the key since they must be zero-extended. We could optimize
-    * this but it doesn't really matter.
-    */
    uint32_t imm = jay_as_uint(I->src[s]);
-   bool is_64bit = jay_type_size_bits(jay_src_type(I, s)) == 64;
-   uint64_t key = imm | (is_64bit ? BITFIELD64_BIT(32) : 0);
+   enum jay_type T = jay_src_type(I, s);
 
-   jay_inst *mov = _mesa_hash_table_u64_search(constants, key);
+   jay_inst *mov = _mesa_hash_table_u64_search(constants, imm_key(T, imm));
    if (mov)
-      return mov->dst;
+      return jay_extract_range(mov->dst, 0, jay_type_vector_length(T));
+
+   /* Try to use the lower 16-bits of a 32-bit constant we already emitted.
+    *
+    * TODO: It would be better to record constants 16-bits at a time and then
+    * vectorize things as needed. But this is good for now.
+    */
+   if (jay_type_size_bits(T) == 16) {
+      mov = _mesa_hash_table_u64_search(constants, imm_key(JAY_TYPE_U32, imm));
+      if (mov) {
+         b->cursor = jay_after_inst(mov);
+         jay_def halves = jay_alloc_def(b, UGPR, 16, 2);
+         jay_inst *unpack = jay_UNPACK(b, halves, mov->dst);
+         jay_def half = jay_extract(halves, 0);
+         _mesa_hash_table_u64_insert(constants, imm_key(T, imm), unpack);
+         return half;
+      }
+   }
 
    /* Try to use source modifiers to reuse a constant if we can */
-   if (jay_src_type(I, s) == JAY_TYPE_F32 && jay_has_src_mods(I, s)) {
-      mov = _mesa_hash_table_u64_search(constants, fui(-uif(imm)));
+   if (T == JAY_TYPE_F32 && jay_has_src_mods(I, s)) {
+      mov = _mesa_hash_table_u64_search(constants, imm_key(T, fui(-uif(imm))));
       if (mov)
          return jay_negate(mov->dst);
    }
@@ -87,13 +124,16 @@ lower_imm_to_ugpr(jay_builder *b,
     * The spiller should rematerialize constants where necessary to ensure we
     * don't lose the wave, but we could still probably optimize this.
     */
-   jay_def x = jay_alloc_def(b, UGPR, is_64bit ? 2 : 1);
-   _mesa_hash_table_u64_insert(constants, key, jay_MOV(b, x, imm));
+   unsigned bits = jay_type_size_bits(T);
+   jay_def x = jay_alloc_def(b, UGPR, MIN2(bits, 32), bits == 64 ? 2 : 1);
+   mov = jay_MOV(b, x, imm);
+   mov->type = JAY_TYPE_U | bits;
+   _mesa_hash_table_u64_insert(constants, imm_key(T, imm), mov);
    return x;
 }
 
-static bool
-try_swap_src01(jay_inst *I)
+bool
+jay_try_swap_src01(jay_inst *I)
 {
    if (I->op == JAY_OPCODE_SEL) {
       /* sel(a, b, p) = sel(b, a, !p) */
@@ -137,9 +177,14 @@ lower_immediates(jay_builder *b, jay_inst *I, struct hash_table_u64 *constants)
    unsigned nr_srcs = jay_num_isa_srcs(I);
    unsigned other = nr_srcs == 2 ? 0 : 1;
    if ((other < I->num_srcs && jay_is_imm(I->src[other])) &&
-       !_mesa_hash_table_u64_search(constants, jay_as_uint(I->src[other]))) {
-
-      try_swap_src01(I);
+       !_mesa_hash_table_u64_search(constants,
+                                    imm_key(jay_src_type(I, other),
+                                            jay_as_uint(I->src[other])))) {
+      if (I->op == JAY_OPCODE_MAD && jay_type_is_any_float(I->type)) {
+         SWAP(I->src[1], I->src[2]);
+      } else {
+         jay_try_swap_src01(I);
+      }
    }
 
    /* Immediates allowed only in certain cases, lower the rest */
@@ -161,21 +206,31 @@ lower_immediates(jay_builder *b, jay_inst *I, struct hash_table_u64 *constants)
                        I->op == JAY_OPCODE_DP4A_UU ||
                        (ver >= 12 && I->op == JAY_OPCODE_BFE);
 
+            uint32_t imm = jay_as_uint(I->src[s]);
+            bool is_int = !jay_type_is_any_float(I->type);
+
             /* Gen9 does not support 3-src immediates */
             allowed &= ver >= 11 &&
-                       !jay_type_is_any_float(I->type) &&
-                       jay_as_uint(I->src[s]) <= UINT16_MAX;
+                       (is_int || I->type == JAY_TYPE_F16) &&
+                       (imm == (uint16_t) imm ||
+                        (jay_base_type(jay_src_type(I, s)) == JAY_TYPE_S &&
+                         (int16_t) imm == (int32_t) imm));
 
-            /* Some instructions on some platforms can have at most one
-             * immediate source. TODO: Refine.
-             */
-            allowed &= ((s == 0) || !jay_is_imm(I->src[0]));
+            /* MAD/DP4A can have at most one immediate source on Gfx11 */
+            allowed &= (ver >= 12 || s == 0 || !jay_is_imm(I->src[0])) ||
+                       !(I->op == JAY_OPCODE_MAD ||
+                         I->op == JAY_OPCODE_DP4A_SS ||
+                         I->op == JAY_OPCODE_DP4A_SU ||
+                         I->op == JAY_OPCODE_DP4A_UU);
          }
 
          /* SENDs have immediate messages descriptors but not payloads */
          if (I->op == JAY_OPCODE_SEND) {
             allowed = s < 2;
          }
+
+         /* RA expects real register sources for pack */
+         allowed &= (I->op != JAY_OPCODE_PACK);
 
          if (!allowed) {
             I->src[s] = lower_imm_to_ugpr(b, I, s, constants);
@@ -185,7 +240,7 @@ lower_immediates(jay_builder *b, jay_inst *I, struct hash_table_u64 *constants)
 }
 
 static void
-lower_bf16_restrictions(jay_inst *I, jay_function *f)
+lower_bf16_restrictions(jay_builder *b, jay_inst *I)
 {
    /* BSpec 56640 disallows broadcast of bfloat16 scalar.
     * Insert a MOV to eliminate bfloat scalar broadcast.
@@ -194,11 +249,79 @@ lower_bf16_restrictions(jay_inst *I, jay_function *f)
       bool is_bf16 = jay_src_type(I, s) == JAY_TYPE_BF16;
       bool is_broadcast = I->src[s].file == UGPR;
       if (is_bf16 && is_broadcast && I->dst.file != UGPR) {
-         jay_builder b = jay_init_builder(f, jay_before_inst(I));
-         jay_def tmp = jay_alloc_def(&b, GPR, 1);
-         jay_MOV(&b, tmp, I->src[s]);
+         b->cursor = jay_before_inst(I);
+         jay_def tmp = jay_alloc_def(b, GPR, 32, 1);
+         jay_MOV(b, tmp, I->src[s]);
          jay_replace_src(&I->src[s], tmp);
       }
+   }
+}
+
+/*
+ * If multiple phis in a block read the same source, RA will need to insert at
+ * least one copy regardless, but the messy resulting phi webs means RA will end
+ * up inserting many copies (or even swaps). Instead, we lower away repeated
+ * sources pre-RA by inserting that single copy preemptively, allowing RA's phi
+ * web heuristics to do their job.
+ *
+ * This is less heavyhanded than a full CSSA lowering.
+ */
+static void
+lower_repeated_phi_srcs(jay_function *f,
+                        jay_block *block,
+                        struct u_sparse_bitset *seen)
+{
+   jay_foreach_phi_src_in_block(block, phi) {
+      unsigned idx = jay_index(phi->src[0]);
+      if (u_sparse_bitset_test(seen, idx)) {
+         jay_builder b = jay_init_builder(f, jay_after_block_logical(block));
+         jay_def repl = jay_alloc_def(&b, phi->src[0].file,
+                                      jay_size_to_bits(phi->src[0].size), 1);
+         jay_inst *mov = jay_MOV(&b, repl, phi->src[0]);
+         mov->type = JAY_TYPE_U | jay_size_to_bits(repl.size);
+         if (jay_is_flag(phi->src[0])) {
+            mov->type = jay_flag_type(f);
+         }
+
+         jay_replace_src(&phi->src[0], repl);
+      } else {
+         u_sparse_bitset_set(seen, idx);
+      }
+   }
+
+   u_sparse_bitset_clear_all(seen);
+}
+
+static void
+lower_send_desc_address_registers(jay_builder *b, jay_inst *I)
+{
+   if (I->op != JAY_OPCODE_SEND)
+      return;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      if (jay_is_null(I->src[i]))
+         continue;
+
+      /* desc/ex_desc should have been in a UGPR so we could have more easily
+       * performed optimizations with it. It doesn't need to be an address
+       * register yet since we're moving it to one here.
+       */
+      assert(jay_is_uniform(I->src[i]));
+
+      b->cursor = jay_before_inst(I);
+      jay_def tmp = jay_alloc_def(b, J_ADDRESS, 32, 1);
+
+      if (i == 0 || !jay_send_bindless(I)) {
+         jay_PACK_MLEN(b, tmp, I->src[i], jay_null());
+      } else {
+         /* We are using both an address register and the immediate portion of
+          * the SEND instruction. The message length will be packed into the
+          * immediate, so no PACK_MLEN is needed for the address register.
+          */
+         jay_MOV(b, tmp, I->src[i]);
+      }
+
+      jay_replace_src(&I->src[i], tmp);
    }
 }
 
@@ -215,6 +338,9 @@ jay_lower_pre_ra(jay_shader *s)
        */
       _mesa_hash_table_u64_clear(constants);
 
+      struct u_sparse_bitset phi_srcs;
+      u_sparse_bitset_init(&phi_srcs, f->ssa_alloc, NULL);
+
       jay_foreach_block(f, block) {
          if (f->prioritize_pressure) {
             _mesa_hash_table_u64_clear(constants);
@@ -223,16 +349,25 @@ jay_lower_pre_ra(jay_shader *s)
          jay_foreach_inst_in_block(block, I) {
             jay_builder b = { .shader = s, .func = f };
 
-            lower_bf16_restrictions(I, f);
+            lower_send_desc_address_registers(&b, I);
 
-            /* Shuffle(UGPR) can result from copyprop if there's a mismatch
-             * between isel and divergence analysis (e.g. because multipolygon
-             * is disabled). Legalize.
+            lower_bf16_restrictions(&b, I);
+
+            /* We use predicated-default with flags to optimize OR/AND of
+             * booleans. RA forcibly ties the flags for this case, so insert
+             * copies to legalize that. These copies are usually coalesced.
              */
-            if (I->op == JAY_OPCODE_SHUFFLE && I->src[0].file == UGPR) {
-               assert(!I->predication);
-               I->op = JAY_OPCODE_MOV;
-               jay_shrink_sources(I, 1);
+            if (I->predication > 1) {
+               b.cursor = jay_before_inst(I);
+               jay_def copy =
+                  jay_alloc_def(&b, FLAG, jay_type_size_bits(jay_flag_type(f)),
+                                1);
+               jay_MOV(&b, copy, I->src[I->num_srcs - 1])->type =
+                  jay_flag_type(f);
+               assert(jay_defs_equivalent(I->src[I->num_srcs - 1],
+                                          I->src[I->num_srcs - 2]));
+               jay_replace_src(&I->src[I->num_srcs - 1], copy);
+               jay_replace_src(&I->src[I->num_srcs - 2], copy);
             }
 
             /* lower_immediates must be last since it consumes I */
@@ -241,7 +376,11 @@ jay_lower_pre_ra(jay_shader *s)
                                                 jay_before_function(f);
             lower_immediates(&b, I, constants);
          }
+
+         lower_repeated_phi_srcs(f, block, &phi_srcs);
       }
+
+      u_sparse_bitset_free(&phi_srcs);
    }
 
    _mesa_hash_table_u64_destroy(constants);

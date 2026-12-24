@@ -68,6 +68,8 @@ ac_sqtt_init(struct ac_sqtt *data)
 
    list_inithead(&data->rgp_queue_event.record);
    simple_mtx_init(&data->rgp_queue_event.lock, mtx_plain);
+
+   data->capture_cancelled = false;
 }
 
 void
@@ -232,13 +234,6 @@ ac_sqtt_get_next_cmdbuf_id(struct ac_sqtt *data, enum amd_ip_type ip_type)
    return cb_id;
 }
 
-static bool
-ac_sqtt_se_is_disabled(const struct radeon_info *info, unsigned se)
-{
-   /* No active CU on the SE means it is disabled. */
-   return info->cu_mask[se][0] == 0;
-}
-
 static uint32_t
 ac_sqtt_get_active_cu(const struct radeon_info *info, unsigned se)
 {
@@ -275,7 +270,7 @@ ac_sqtt_get_trace(struct ac_sqtt *data, const struct radeon_info *info,
       struct ac_sqtt_data_se data_se = {0};
       int active_cu = ac_sqtt_get_active_cu(info, se);
 
-      if (ac_sqtt_se_is_disabled(info, se))
+      if (ac_se_is_disabled(info, se))
          continue;
 
       if (!ac_is_sqtt_complete(info, data, trace_info))
@@ -372,7 +367,7 @@ ac_sqtt_emit_start(const struct radeon_info *info, struct ac_pm4_state *pm4,
       uint64_t shifted_va = data_va >> SQTT_BUFFER_ALIGN_SHIFT;
       int active_cu = ac_sqtt_get_active_cu(info, se);
 
-      if (ac_sqtt_se_is_disabled(info, se))
+      if (ac_se_is_disabled(info, se))
          continue;
 
       const bool instruction_timing_enabled =
@@ -407,13 +402,13 @@ ac_sqtt_emit_start(const struct radeon_info *info, struct ac_pm4_state *pm4,
                                                          V_0367B8_REG_INCLUDE_GFXUDEC | V_0367B8_REG_INCLUDE_COMP |
                                                          V_0367B8_REG_INCLUDE_CONTEXT | V_0367B8_REG_INCLUDE_CONFIG);
 
-         /* Performance counters with SQTT are considered deprecated. */
-         uint32_t token_exclude = 0;
+         /* These two tokens aren't used by any tooling. */
+         uint32_t token_exclude = V_0367B8_TOKEN_EXCLUDE_VMEMEXEC |
+                                  V_0367B8_TOKEN_EXCLUDE_ALUEXEC;
 
          if (!instruction_timing_enabled) {
             /* Reduce SQTT traffic when instruction timing isn't enabled. */
-            token_exclude |= V_0367B8_TOKEN_EXCLUDE_VMEMEXEC | V_0367B8_TOKEN_EXCLUDE_ALUEXEC |
-                             V_0367B8_TOKEN_EXCLUDE_VALUINST | V_0367B8_TOKEN_EXCLUDE_IMMEDIATE |
+            token_exclude |= V_0367B8_TOKEN_EXCLUDE_VALUINST | V_0367B8_TOKEN_EXCLUDE_IMMEDIATE |
                              V_0367B8_TOKEN_EXCLUDE_INST;
          }
 
@@ -448,13 +443,16 @@ ac_sqtt_emit_start(const struct radeon_info *info, struct ac_pm4_state *pm4,
                                                          V_008D18_REG_INCLUDE_GFXUDEC | V_008D18_REG_INCLUDE_COMP |
                                                          V_008D18_REG_INCLUDE_CONTEXT | V_008D18_REG_INCLUDE_CONFIG);
 
-         /* Performance counters with SQTT are considered deprecated. */
-         uint32_t token_exclude = V_008D18_TOKEN_EXCLUDE_PERF;
+         /* Performance counters with SQTT are considered deprecated and the
+          * two other tokens aren't used by any tooling.
+          */
+         uint32_t token_exclude = V_008D18_TOKEN_EXCLUDE_PERF |
+                                  V_008D18_TOKEN_EXCLUDE_VMEMEXEC |
+                                  V_008D18_TOKEN_EXCLUDE_ALUEXEC;
 
          if (!instruction_timing_enabled) {
             /* Reduce SQTT traffic when instruction timing isn't enabled. */
-            token_exclude |= V_008D18_TOKEN_EXCLUDE_VMEMEXEC | V_008D18_TOKEN_EXCLUDE_ALUEXEC |
-                             V_008D18_TOKEN_EXCLUDE_VALUINST | V_008D18_TOKEN_EXCLUDE_IMMEDIATE |
+            token_exclude |= V_008D18_TOKEN_EXCLUDE_VALUINST | V_008D18_TOKEN_EXCLUDE_IMMEDIATE |
                              V_008D18_TOKEN_EXCLUDE_INST;
          }
          sqtt_token_mask |=
@@ -522,7 +520,10 @@ ac_sqtt_emit_start(const struct radeon_info *info, struct ac_pm4_state *pm4,
 
    /* Start the thread trace with a different event based on the queue. */
    if (is_compute_queue) {
-      ac_pm4_set_reg(pm4, R_00B878_COMPUTE_THREAD_TRACE_ENABLE, S_00B878_THREAD_TRACE_ENABLE(1));
+      if (info->gfx_level >= GFX13)
+         ac_pm4_set_reg(pm4, R_00B868_COMPUTE_THREAD_TRACE_ENABLE, S_00B868_THREAD_TRACE_ENABLE(1));
+      else
+         ac_pm4_set_reg(pm4, R_00B878_COMPUTE_THREAD_TRACE_ENABLE, S_00B878_THREAD_TRACE_ENABLE(1));
    } else {
       ac_pm4_cmd_add(pm4, PKT3(PKT3_EVENT_WRITE, 0, 0));
       ac_pm4_cmd_add(pm4, EVENT_TYPE(V_028A90_THREAD_TRACE_START) | EVENT_INDEX(0));
@@ -615,7 +616,10 @@ ac_sqtt_emit_stop(const struct radeon_info *info, struct ac_pm4_state *pm4,
 {
    /* Stop the thread trace with a different event based on the queue. */
    if (is_compute_queue) {
-      ac_pm4_set_reg(pm4, R_00B878_COMPUTE_THREAD_TRACE_ENABLE, S_00B878_THREAD_TRACE_ENABLE(0));
+      if (info->gfx_level >= GFX13)
+         ac_pm4_set_reg(pm4, R_00B868_COMPUTE_THREAD_TRACE_ENABLE, S_00B868_THREAD_TRACE_ENABLE(0));
+      else
+         ac_pm4_set_reg(pm4, R_00B878_COMPUTE_THREAD_TRACE_ENABLE, S_00B878_THREAD_TRACE_ENABLE(0));
    } else {
       ac_pm4_cmd_add(pm4, PKT3(PKT3_EVENT_WRITE, 0, 0));
       ac_pm4_cmd_add(pm4, EVENT_TYPE(V_028A90_THREAD_TRACE_STOP) | EVENT_INDEX(0));
@@ -632,7 +636,7 @@ ac_sqtt_emit_wait(const struct radeon_info *info, struct ac_pm4_state *pm4,
    const unsigned max_se = info->max_se;
 
    for (unsigned se = 0; se < max_se; se++) {
-      if (ac_sqtt_se_is_disabled(info, se))
+      if (ac_se_is_disabled(info, se))
          continue;
 
       /* Target SEi and SH0. */
@@ -712,18 +716,26 @@ bool ac_sqtt_update_bo_size(struct ac_sqtt *sqtt, const char *env_var_prefix)
 
    if (sqtt->buffer_size == 0) {
       char envvar[sizeof("xxxx_THREAD_TRACE_BUFFER_SIZE")];
+      const uint32_t max_size = UINT32_MAX & ~((1u << SQTT_BUFFER_ALIGN_SHIFT) - 1);
 
       sprintf(envvar, "%s_THREAD_TRACE_BUFFER_SIZE", env_var_prefix);
 
       /* Default buffer size set to 32MB per SE. */
       uint64_t s = debug_get_num_option(envvar, 32 * 1024 * 1024);
-      sqtt->buffer_size = s;
-      if ((uint64_t)sqtt->buffer_size != s) {
+
+      /* Validate before aligning (0-sized buffer hangs the GPU). */
+      if (s == 0 || s > max_size) {
          fprintf(stderr,
-                 "Invalid %s value (must be <= %u).\n",
-                 envvar, UINT32_MAX);
+                 "Invalid %s value (must be > 0 and <= %u).\n",
+                 envvar, max_size);
          return false;
       }
+
+      /* The buffer size needs to be aligned in HW regs, so align it here to
+       * do all the allocation & addressing correctly. Resizing the buffer
+       * doubles it, which preserves the alignment.
+       */
+      sqtt->buffer_size = align64(s, 1ull << SQTT_BUFFER_ALIGN_SHIFT);
 
       return true;
    }
@@ -744,6 +756,7 @@ bool ac_sqtt_update_bo_size(struct ac_sqtt *sqtt, const char *env_var_prefix)
                  "Try again with %s_THREAD_TRACE_INSTRUCTION_TIMING=false"
                  " to reduce the size of the captured data.\n",
                  env_var_prefix);
+      sqtt->capture_cancelled = true;
       return false;
    }
    return true;

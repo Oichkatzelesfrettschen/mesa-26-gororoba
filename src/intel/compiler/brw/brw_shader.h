@@ -52,11 +52,11 @@ enum brw_shader_phase {
 struct brw_shader_params
 {
    const struct brw_compiler *compiler;
-   void *mem_ctx;
+   const struct brw_compile_params *compile_params;
 
+   /* This is the NIR specific to the variant being compiled. */
    const nir_shader *nir;
-   const brw_base_prog_key *key;
-   brw_stage_prog_data *prog_data;
+   struct intel_shader_info info;
    unsigned dispatch_width;
 
    /* Fragment shader. */
@@ -64,10 +64,7 @@ struct brw_shader_params
    const int *per_primitive_offsets;
 
    bool needs_register_pressure;
-   void *log_data;
    bool debug_enabled;
-
-   debug_archiver *archiver;
 };
 
 struct brw_shader
@@ -94,7 +91,11 @@ public:
    void emit_cs_terminate();
 
    const struct brw_compiler *compiler;
-   void *log_data; /* Passed to compiler->*_log functions */
+
+   /* Parameters for the whole compilation, shared by all the variants.
+    * Valid during the lifetime of this shader.
+    */
+   const struct brw_compile_params * const compile_params;
 
    const struct intel_device_info * const devinfo;
    const nir_shader *nir;
@@ -108,6 +109,7 @@ public:
    cfg_t *cfg;
 
    mesa_shader_stage stage;
+   struct intel_shader_info info;
    bool debug_enabled;
 
    /* VGRF allocation. */
@@ -123,7 +125,6 @@ public:
 
    const brw_base_prog_key *const key;
 
-   struct brw_stage_prog_data *prog_data;
    brw_analysis<brw_live_variables, brw_shader> live_analysis;
    brw_analysis<brw_register_pressure, brw_shader> regpressure_analysis;
    brw_analysis<brw_performance, brw_shader> performance_analysis;
@@ -140,11 +141,10 @@ public:
    /** Byte-offset for the next available spot in the scratch space buffer. */
    unsigned last_scratch;
 
-   brw_reg frag_depth;
-   brw_reg frag_stencil;
-   brw_reg sample_mask;
-   brw_reg outputs[VARYING_SLOT_MAX];
-   brw_reg dual_src_output;
+   /** Byte-offset for the next logical, non-reused spill slot. */
+   unsigned last_logical_scratch;
+
+   brw_reg subgroup_barrier_index;
    /* This includes HW thread payload + push constants + URB(after brw_assign_xs_urb_setup()) */
    int first_non_payload_grf;
 
@@ -194,6 +194,9 @@ public:
    brw_reg final_gs_vertex_count;
    brw_reg control_data_bits;
 
+   /* Only used in efficient 64-bit mode */
+   brw_reg scratch64_surface;
+
    struct {
       unsigned control_data_bits_per_vertex;
       unsigned control_data_header_size_bits;
@@ -204,7 +207,8 @@ public:
       int per_primitive_offsets[VARYING_SLOT_MAX];
    } fs;
 
-   unsigned grf_used;
+   /* Whether we've seen an RT write already */
+   bool seen_rt_write;
    bool spilled_any_registers;
    bool needs_register_pressure;
 
@@ -216,14 +220,17 @@ public:
    const unsigned dispatch_width; /**< 8, 16 or 32 */
    const unsigned max_polygons;
 
+   /* Whether the (compute) shader uses BTD stack IDs, delivered in the
+    * thread payload.
+    */
+   const bool uses_btd_stack_ids;
+
    /* The API selected subgroup size */
    unsigned api_subgroup_size; /**< 0, 8, 16, 32 */
 
    unsigned next_address_register_nr;
 
    struct brw_shader_stats shader_stats;
-
-   debug_archiver *archiver;
 
    void debug_optimizer(const nir_shader *nir,
                         const char *pass_name,
@@ -240,7 +247,15 @@ public:
    } inst_arena;
 };
 
-void brw_print_instructions(const brw_shader &s, FILE *file = stderr);
+enum brw_print_flags {
+   BRW_PRINT_DEFS         = 1 << 0,
+   BRW_PRINT_BLOCKS       = 1 << 1,
+   BRW_PRINT_REG_PRESSURE = 1 << 2,
+};
+
+void brw_print_instructions(const brw_shader &s, FILE *file = stderr,
+                            unsigned flags = BRW_PRINT_DEFS | BRW_PRINT_BLOCKS |
+                                             BRW_PRINT_REG_PRESSURE);
 
 void brw_print_instruction(const brw_shader &s, const brw_inst *inst,
                            FILE *file = stderr,
@@ -259,31 +274,23 @@ sample_mask_flag_subreg(const brw_shader &s)
 }
 
 inline brw_reg
-brw_dynamic_fs_config(struct brw_fs_prog_data *fs_prog_data)
+brw_dynamic_fs_config(brw_shader &s)
 {
-   fs_prog_data->uses_fs_config = true;
+   const unsigned config_param =
+      s.compile_params->push_layout.fs_config_param;
+   s.info.fs.uses_fs_config = true;
    return byte_offset(
-      brw_uniform_reg(
-         fs_prog_data->fs_config_param / REG_SIZE, BRW_TYPE_UD),
-      fs_prog_data->fs_config_param % REG_SIZE);
-}
-
-inline brw_reg
-brw_dynamic_per_primitive_remap(const struct brw_fs_prog_data *fs_prog_data)
-{
-   return byte_offset(
-      brw_uniform_reg(
-         fs_prog_data->per_primitive_remap_param / REG_SIZE, BRW_TYPE_UW),
-      fs_prog_data->per_primitive_remap_param % REG_SIZE);
+      brw_uniform_reg(config_param / REG_SIZE, BRW_TYPE_UD),
+      config_param % REG_SIZE);
 }
 
 enum intel_barycentric_mode
 brw_barycentric_mode(nir_intrinsic_instr *intr);
 
 uint32_t brw_fb_write_msg_control(const brw_inst *inst,
-                                  const struct brw_fs_prog_data *prog_data);
+                                  const struct intel_shader_info *info);
 
-void brw_compute_urb_setup_index(struct brw_fs_prog_data *fs_prog_data);
+void brw_compute_urb_setup_index(struct intel_shader_info *info);
 
 void brw_assign_urb_setup(brw_shader &s);
 
@@ -308,6 +315,8 @@ enum brw_instruction_scheduler_mode {
    BRW_SCHEDULE_PRE_LIFO,
    BRW_SCHEDULE_POST,
    BRW_SCHEDULE_NONE,
+   BRW_SCHEDULE_BLENDED_80,
+   BRW_SCHEDULE_BLENDED_95,
 };
 
 class brw_instruction_scheduler;
@@ -342,6 +351,7 @@ bool brw_lower_scalar_fp64_MAD(brw_shader &s);
 bool brw_lower_scoreboard(brw_shader &s);
 bool brw_lower_send_descriptors(brw_shader &s);
 bool brw_lower_send_gather(brw_shader &s);
+bool brw_lower_sendg_ind_desc_to_arf(brw_shader &s);
 bool brw_lower_sends_overlapping_payload(brw_shader &s);
 bool brw_lower_simd_width(brw_shader &s);
 bool brw_lower_src_modifiers(brw_shader &s, brw_inst *inst, unsigned i);
@@ -367,6 +377,7 @@ bool brw_opt_cse_defs(brw_shader &s);
 bool brw_opt_dead_code_eliminate(brw_shader &s);
 bool brw_opt_eliminate_find_live_channel(brw_shader &s);
 bool brw_opt_fill_and_spill(brw_shader &s);
+bool brw_opt_mac(brw_shader &s);
 bool brw_opt_predicate_logic(brw_shader &s);
 bool brw_opt_register_coalesce(brw_shader &s);
 bool brw_opt_remove_extra_rounding_modes(brw_shader &s);
@@ -414,18 +425,16 @@ brw_inst *brw_transform_inst(brw_shader &s, brw_inst *inst, enum opcode new_opco
 /* Maximum number of entries in brw_to_binary_params::shaders.
  *
  * This covers the most demanding caller (brw_compile_fs, which emits up to
- * four variants: vmulti, simd8, simd16, simd32).
+ * three variants: vmulti or simd8, simd16, simd32).
  */
-#define BRW_TO_BINARY_MAX_SHADERS 4
+#define BRW_TO_BINARY_MAX_SHADERS INTEL_SHADER_BIN_MAX_STATS
 
 struct brw_to_binary_params {
    const struct brw_compiler *compiler;
    const struct brw_compile_params *params;
-   struct brw_stage_prog_data *prog_data;
 
    /* Main shaders.  Slots with shader == NULL are skipped.  Non-skipped
-    * slots are processed in array order, each consuming (in turn) one entry
-    * from params->stats if it is non-NULL.
+    * slots are processed in array order.
     *
     * After the call, each emitted shader's start_offset field is set to the
     * offset of its code within the returned binary.
@@ -447,4 +456,6 @@ struct brw_to_binary_params {
    unsigned extra_const_data_size;
 };
 
-const unsigned *brw_to_binary(const brw_to_binary_params *p);
+intel_shader_bin *brw_to_binary(const brw_to_binary_params *p);
+
+brw_reg brw_get_scratch64_surface_state_addr(brw_shader *shader);

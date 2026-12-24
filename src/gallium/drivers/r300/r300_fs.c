@@ -59,41 +59,43 @@ static void allocate_hardware_inputs(
     }
 }
 
-/* Translate a PIPE_TEX_WRAP value to the rc_wrap_mode the compiler needs.
- * Only the modes the r300 hardware cannot perform natively are non-NONE;
- * clamp variants are handled by the sampler HW and need no shader math. */
-static rc_wrap_mode
-r300_pipe_wrap_to_rc(unsigned pipe_wrap)
+static rc_wrap_mode r300_get_npot_wrap_mode(enum pipe_tex_wrap wrap)
 {
-    switch (pipe_wrap) {
+    switch (wrap) {
     case PIPE_TEX_WRAP_REPEAT:
         return RC_WRAP_REPEAT;
+
     case PIPE_TEX_WRAP_MIRROR_REPEAT:
         return RC_WRAP_MIRRORED_REPEAT;
+
     case PIPE_TEX_WRAP_MIRROR_CLAMP:
     case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE:
     case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER:
         return RC_WRAP_MIRRORED_CLAMP;
+
     default:
         return RC_WRAP_NONE;
     }
 }
 
-/* Pick the wrap mode that is most important to emulate correctly when two
- * axes disagree.  Missing REPEAT on a repeating NPOT texture is the most
- * visible failure; MIRRORED_REPEAT second; MIRRORED_CLAMP third.
- * The compiler applies one mode uniformly to all coordinate channels, so
- * this is a best-effort choice for the mixed-axis case. */
-static rc_wrap_mode
-r300_npot_wrap_max(rc_wrap_mode a, rc_wrap_mode b)
+static bool r300_npot_wrap_clamps_to_edge(enum pipe_tex_wrap wrap)
 {
-    if (a == RC_WRAP_REPEAT || b == RC_WRAP_REPEAT)
-        return RC_WRAP_REPEAT;
-    if (a == RC_WRAP_MIRRORED_REPEAT || b == RC_WRAP_MIRRORED_REPEAT)
-        return RC_WRAP_MIRRORED_REPEAT;
-    if (a == RC_WRAP_MIRRORED_CLAMP || b == RC_WRAP_MIRRORED_CLAMP)
-        return RC_WRAP_MIRRORED_CLAMP;
-    return RC_WRAP_NONE;
+    return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
+           wrap == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE;
+}
+
+bool r300_fs_face_via_draw(const struct r300_screen *screen)
+{
+    static int gate = -1;
+
+    if (screen->caps.is_r500 || screen->caps.has_tcl)
+        return false;
+
+    if (gate < 0) {
+        const char *e = getenv("R300_FRONTFACE_VIA_DRAW");
+        gate = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return gate != 0;
 }
 
 void r300_fragment_program_get_external_state(
@@ -118,6 +120,10 @@ void r300_fragment_program_get_external_state(
 
         t = r300_resource(v->base.texture);
 
+        if (s->state.unnormalized_coords &&
+            (r300_fs(r300)->samplers_2d & (1u << i)))
+            state->unnormalized_coords_mask |= 1u << i;
+
         if (s->state.compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE) {
             state->unit[i].compare_mode_enabled = 1;
 
@@ -133,36 +139,37 @@ void r300_fragment_program_get_external_state(
         }
 
         if (t->tex.is_npot) {
-            /* Start with S, which applies to every texture target. */
-            rc_wrap_mode mode = r300_pipe_wrap_to_rc(s->state.wrap_s);
-
-            /* Include T for 2-D and 3-D spatial coordinates; include R for
-             * volume and cube targets.  For 1D_ARRAY the T coord is an array
-             * layer index, not a spatial axis, so skip it there.  Same for
-             * wrap_r on 2D_ARRAY.  The compiler emits one wrap mode for all
-             * channels, so r300_npot_wrap_max picks the most critical one
-             * when the axes disagree. */
-            switch (t->b.target) {
-            case PIPE_TEXTURE_3D:
-            case PIPE_TEXTURE_CUBE:
-            case PIPE_TEXTURE_CUBE_ARRAY:
-                mode = r300_npot_wrap_max(mode,
-                           r300_pipe_wrap_to_rc(s->state.wrap_r));
-                FALLTHROUGH;
-            case PIPE_TEXTURE_2D:
-            case PIPE_TEXTURE_RECT:
-            case PIPE_TEXTURE_2D_ARRAY:
-                mode = r300_npot_wrap_max(mode,
-                           r300_pipe_wrap_to_rc(s->state.wrap_t));
-                break;
-            default:
-                break;
+            if (t->b.target == PIPE_TEXTURE_CUBE) {
+                /* Cube coordinates are directions, so the generic STR wrap
+                 * lowering cannot be applied to them. */
+                state->unit[i].scale_cube_coords_before_fetch = true;
+                state->unit[i].clamp_cube_coords_before_fetch =
+                    s->state.min_img_filter == PIPE_TEX_FILTER_LINEAR ||
+                    s->state.mag_img_filter == PIPE_TEX_FILTER_LINEAR;
+                state->unit[i].bias_cube_lod_at_edge =
+                    s->state.min_img_filter != s->state.mag_img_filter;
+            } else {
+                state->unit[i].wrap_mode_s =
+                    r300_get_npot_wrap_mode(s->state.wrap_s);
+                /* The last coordinate of an array target is a layer index,
+                 * which takes no wrap emulation. */
+                if (t->b.target != PIPE_TEXTURE_1D_ARRAY)
+                    state->unit[i].wrap_mode_t =
+                        r300_get_npot_wrap_mode(s->state.wrap_t);
+                if (t->b.target != PIPE_TEXTURE_2D_ARRAY)
+                    state->unit[i].wrap_mode_r =
+                        r300_get_npot_wrap_mode(s->state.wrap_r);
             }
 
-            state->unit[i].wrap_mode = mode;
-
-            if (t->b.target == PIPE_TEXTURE_3D)
+            if (t->b.target == PIPE_TEXTURE_3D) {
                 state->unit[i].clamp_and_scale_before_fetch = true;
+                state->unit[i].clamp_to_edge_s =
+                    r300_npot_wrap_clamps_to_edge(s->state.wrap_s);
+                state->unit[i].clamp_to_edge_t =
+                    r300_npot_wrap_clamps_to_edge(s->state.wrap_t);
+                state->unit[i].clamp_to_edge_r =
+                    r300_npot_wrap_clamps_to_edge(s->state.wrap_r);
+            }
         }
 
         /* Fractional MIN/MAX LOD clamp: the TX unit only clamps on integer
@@ -1457,7 +1464,8 @@ retry:
      * stipple texture into for stippled draws. */
     if (shader->compare_state.pstipple) {
         unsigned stipple_unit = 0;
-        NIR_PASS(_, clone, nir_lower_pstipple_fs, &stipple_unit, 0, true,
+        NIR_PASS(_, clone, nir_lower_pstipple_fs, &stipple_unit, 0,
+                 true /* fs_pos_is_sysval */, false /* samplers_as_deref */,
                  nir_type_bool1);
         /* The create-time walk on the CSO and this lower pass share one
          * free-unit rule (including sampler arrays). Persist the lowered
@@ -1643,12 +1651,13 @@ retry:
 
     face = shader->inputs.face;
 
-    if (!r300->screen->caps.is_r500 ||
-        compiler.Base.Program.Constants.Count > 200) {
-        compiler.Base.remove_unused_constants = true;
-    }
+    compiler.Base.remove_unused_constants = true;
 
-    if (face != ATTR_UNUSED) {
+    /* R500 rasterizes FACE inverted (1.0 for back-facing), and the Draw
+     * injection delivers the same polarity.  The COLOR0/BCOLOR0 emulation
+     * already provides FACE in the API convention. */
+    if (face != ATTR_UNUSED &&
+        (r300->screen->caps.is_r500 || r300_fs_face_via_draw(r300->screen))) {
         rc_transform_fragment_face(&compiler.Base, face);
     }
 

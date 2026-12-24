@@ -1,31 +1,7 @@
 /*
- Copyright (c) 2009-2011 Apple Inc.
- 
- Permission is hereby granted, free of charge, to any person
- obtaining a copy of this software and associated documentation files
- (the "Software"), to deal in the Software without restriction,
- including without limitation the rights to use, copy, modify, merge,
- publish, distribute, sublicense, and/or sell copies of the Software,
- and to permit persons to whom the Software is furnished to do so,
- subject to the following conditions:
- 
- The above copyright notice and this permission notice shall be
- included in all copies or substantial portions of the Software.
- 
- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
- HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
- WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
- DEALINGS IN THE SOFTWARE.
- 
- Except as contained in this notice, the name(s) of the above
- copyright holders shall not be used in advertising or otherwise to
- promote the sale, use or other dealings in this Software without
- prior written authorization.
-*/
+ * Copyright (c) 2009-2011 Apple Inc.
+ * SPDX-License-Identifier: MIT
+ */
 
 /* This should be removed once stereo hardware bugs are fixed
  * <rdar://problem/6729006>
@@ -49,38 +25,34 @@ extern struct _glapi_table * __ogl_framework_api;
  * These are special functions for stereoscopic support 
  * differences in MacOS X.
  */
+#define MAX_STEREO_DRAW_BUFFERS 32
+
 void
 __applegl_glDrawBuffer(GLenum mode)
 {
    struct glx_context * gc = __glXGetCurrentContext();
 
-   if (gc != &dummyContext && apple_glx_context_uses_stereo(gc->driContext)) {
+   if (gc != &dummyContext && gc->driContext &&
+       apple_glx_context_uses_stereo(gc->driContext)) {
       GLenum buf[2];
-      GLsizei n = 0;
 
       switch (mode) {
       case GL_BACK:
          buf[0] = GL_BACK_LEFT;
          buf[1] = GL_BACK_RIGHT;
-         n = 2;
-         break;
+         CALL_DrawBuffers(__ogl_framework_api, (2, buf));
+         return;
       case GL_FRONT:
          buf[0] = GL_FRONT_LEFT;
          buf[1] = GL_FRONT_RIGHT;
-         n = 2;
-         break;
-
+         CALL_DrawBuffers(__ogl_framework_api, (2, buf));
+         return;
       default:
-         buf[0] = mode;
-         n = 1;
          break;
       }
+   }
 
-      CALL_DrawBuffers(__ogl_framework_api, (n, buf));
-   }
-   else {
-      CALL_DrawBuffer(__ogl_framework_api, (mode));
-   }
+   CALL_DrawBuffer(__ogl_framework_api, (mode));
 }
 
 
@@ -89,8 +61,10 @@ __applegl_glDrawBuffers(GLsizei n, const GLenum * bufs)
 {
    struct glx_context * gc = __glXGetCurrentContext();
 
-   if (gc != &dummyContext && apple_glx_context_uses_stereo(gc->driContext)) {
-      GLenum newbuf[n + 2];
+   if (n > 0 && n <= MAX_STEREO_DRAW_BUFFERS && bufs != NULL &&
+       gc != &dummyContext && gc->driContext &&
+       apple_glx_context_uses_stereo(gc->driContext)) {
+      GLenum newbuf[MAX_STEREO_DRAW_BUFFERS + 2];
       GLsizei i, outi = 0;
       bool have_back = false;
       bool have_front = false;
@@ -100,7 +74,7 @@ __applegl_glDrawBuffers(GLsizei n, const GLenum * bufs)
             have_back = true;
          }
          else if (GL_FRONT == bufs[i]) {
-            have_back = true;
+            have_front = true;
          }
          else {
             newbuf[outi++] = bufs[i];
@@ -118,8 +92,8 @@ __applegl_glDrawBuffers(GLsizei n, const GLenum * bufs)
       }
 
       CALL_DrawBuffers(__ogl_framework_api, (outi, newbuf));
+      return;
    }
-   else {
-      CALL_DrawBuffers(__ogl_framework_api, (n, bufs));
-   }
+
+   CALL_DrawBuffers(__ogl_framework_api, (n, bufs));
 }

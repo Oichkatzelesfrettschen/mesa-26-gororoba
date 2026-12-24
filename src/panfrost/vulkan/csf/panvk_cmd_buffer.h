@@ -39,6 +39,13 @@ struct panvk_sync_scope {
 #else
 #define MAX_LAYERS_PER_TILER_DESC 8
 #endif
+#if PAN_ARCH == 10
+#define PAN_CRC_VALID_OFFSET  0
+#endif
+#if PAN_ARCH >= 11
+#define PAN_CRC_INIT_OFFSET  0
+#define PAN_CRC_INIT_MASK    0xffff
+#endif
 
 struct panvk_cs_sync32 {
    uint32_t seqno;
@@ -106,6 +113,21 @@ get_tiler_oom_handler_idx(bool has_zs_ext, uint32_t rt_count)
 }
 
 static inline uint32_t
+get_fbd_tag(bool has_zs_ext, uint32_t rt_count)
+{
+#if PAN_ARCH >= 14
+   return 0;
+#else
+   struct mali_framebuffer_pointer_packed tag;
+   pan_pack(&tag, FRAMEBUFFER_POINTER, cfg) {
+      cfg.zs_crc_extension_present = has_zs_ext;
+      cfg.render_target_count = rt_count;
+   }
+   return tag.opaque[0];
+#endif
+}
+
+static inline uint32_t
 get_fbd_size(bool has_zs_ext, uint32_t rt_count)
 {
    assert(rt_count >= 1 && rt_count <= MAX_RTS);
@@ -157,19 +179,36 @@ struct panvk_cs_subqueue_context {
       /* Timestamp queries that need to happen after the current rp. */
       struct cs_single_link_list ts_chain;
       struct cs_single_link_list ts_done_chain;
+      /* Fields used to pass layer count information from primary cmdbufs to
+       * secondary cmdbufs. */
+#if PAN_ARCH >= 14
+      uint32_t layer_count;
+#else
+      uint32_t td_count;
+      uint32_t last_td_fullscreen_tiler_flags;
+#endif
    } render;
    struct {
       uint32_t counter;
       /* Base pointer to regular FBD for layer 0 */
       uint64_t layer_fbd_ptr;
-      /* Pointer to scratch FBD used in the event of IR */
+      /* Pointer to scratch FBD used for FIRST|MIDDLE IR. */
       uint64_t ir_scratch_fbd_ptr;
+      /* Base of the LAST pass FBD array. */
+      uint64_t ir_final_fbds;
       /* FBD+DBD+RTDs IR descs to be copied to the scratch FBD when
        * IR is triggered.
        */
       uint64_t ir_descs[PANVK_IR_PASS_COUNT];
       uint32_t td_count;
       uint32_t layer_count;
+
+      /* Spill target and final regular target can differ for
+       * the same RT index and point to two different images. For CRC tracking,
+       * we need to store two CRC header addresses, one for the regular and one
+       * for the spill. */
+      uint32_t crc_header_addr_count;
+      uint64_t crc_header_addrs[PAN_MAX_RTS * 2];
    } tiler_oom_ctx;
    struct {
       struct {
@@ -189,6 +228,22 @@ struct panvk_cache_flush_info {
    enum mali_cs_other_flush_mode others;
 };
 
+/* Execute CRC state updates on a destination subqueue when possible.
+ * Fall back to compute when the destination scope maps to no subqueue.
+ */
+static inline enum panvk_subqueue_id
+panvk_crc_exec_subqueue(uint32_t dst_mask)
+{
+   return dst_mask ? u_bit_scan(&dst_mask) : PANVK_SUBQUEUE_COMPUTE;
+}
+
+struct panvk_cs_crc_deps {
+   const uint64_t *addrs;
+   uint32_t count;
+   uint32_t src_subqueue_mask;
+   uint32_t dst_subqueue_mask;
+};
+
 struct panvk_cs_deps {
    bool needs_fb_barrier;
 
@@ -203,6 +258,8 @@ struct panvk_cs_deps {
       enum mali_cs_condition cond;
       struct cs_index cond_value;
    } dst[PANVK_SUBQUEUE_COUNT];
+
+   struct panvk_cs_crc_deps crc;
 };
 
 enum panvk_sb_ids {
@@ -211,7 +268,7 @@ enum panvk_sb_ids {
    PANVK_SB_DEFERRED_SYNC = 1,
    PANVK_SB_DEFERRED_FLUSH = 2,
    PANVK_SB_ITER_START = 3,
-   PANVK_SB_ITER_COUNT = 5,
+   PANVK_SB_ITER_COUNT = CS_MAX_SB_COUNT - PANVK_SB_ITER_START,
 };
 
 #define SB_IMM_MASK     0
@@ -337,6 +394,21 @@ static inline struct cs_index
 cs_subqueue_ctx_reg(struct cs_builder *b)
 {
    return cs_reg64(b, PANVK_CS_REG_SUBQUEUE_CTX_START);
+}
+
+static inline void PRINTFLIKE(2, 3)
+   cs_debug_string(struct cs_builder *b, const char *format, ...)
+{
+   if (PANVK_DEBUG(DUMP) || PANVK_DEBUG(TRACE)) {
+      char string_buf[CS_DBG_STR_MAX_LEN];
+
+      va_list ap;
+      va_start(ap, format);
+      vsnprintf(string_buf, sizeof(string_buf), format, ap);
+      va_end(ap);
+
+      cs_dbg_str(b, string_buf);
+   }
 }
 
 static inline struct cs_index
@@ -498,7 +570,6 @@ struct panvk_cmd_buffer {
    struct panvk_pool cs_pool;
    struct panvk_pool desc_pool;
    struct panvk_pool tls_pool;
-   struct list_head push_sets;
 
    struct {
       struct u_trace uts[PANVK_SUBQUEUE_COUNT];
@@ -508,9 +579,11 @@ struct panvk_cmd_buffer {
       struct panvk_cmd_graphics_state gfx;
       struct panvk_cmd_compute_state compute;
       struct panvk_push_constant_state push_constants;
+      uint64_t descriptor_buffers[MAX_SETS];
       struct panvk_cs_state cs[PANVK_SUBQUEUE_COUNT];
       struct panvk_tls_state tls;
       bool contains_timestamp_queries;
+      bool uses_poly_heap;
 
       struct panvk_cond_render_state cond_render;
    } state;
@@ -818,8 +891,8 @@ panvk_per_arch(calculate_task_axis_and_increment)(
    /* Pick the task_axis and task_increment to maximize thread
     * utilization. */
    const struct pan_kmod_dev_props *props = &phys_dev->kmod.dev->props;
-   const unsigned max_thread_cnt =
-      pan_compute_max_thread_count(props, shader->info.work_reg_count);
+   const unsigned threads_per_core =
+      pan_compute_max_threads_per_core(props, shader->info.work_reg_count);
    const unsigned threads_per_wg = shader->cs.local_size.x *
                                    shader->cs.local_size.y *
                                    shader->cs.local_size.z;
@@ -842,7 +915,7 @@ panvk_per_arch(calculate_task_axis_and_increment)(
     * smaller threads_per_task such that cores can be more fairly shared among
     * the clients.
     */
-   threads_per_task = DIV_ROUND_UP(max_thread_cnt, props->max_tasks_per_core);
+   threads_per_task = DIV_ROUND_UP(threads_per_core, props->max_tasks_per_core);
 
    wgs_per_task = threads_per_task / threads_per_wg;
    wgs_per_task = CLAMP(wgs_per_task, 1, wgs_per_core);
@@ -869,15 +942,32 @@ void panvk_per_arch(cmd_dispatch_shader)(
    const struct panvk_dispatch_info *info);
 
 static VkPipelineStageFlags2
-panvk_get_subqueue_stages(enum panvk_subqueue_id subqueue)
+panvk_get_subqueue_stages(struct panvk_device *dev,
+                          enum panvk_subqueue_id subqueue)
 {
+   /* If future draws include a compute VS, then the compute subqueue is
+    * used by several stages that would otherwise be VT-only. Including these
+    * results in oversynchronization if compute VS is not used, so we gate
+    * them on whether it is possible for compute VS to be used at all in this
+    * device.
+    *
+    * TODO: We can do better than this, by emitting barriers without the
+    * compute subqueue and then retroactively adding the compute subqueue
+    * synchronization if we emit a compute VS draw later (with cs_maybe, or
+    * with just emitting a VT -> compute barrier). We should consider this
+    * before advertising GS/XFB unconditionally, to avoid performance
+    * regressions.
+    */
+   bool may_compute_vs = dev->vk.enabled_features.geometryShader;
+
    switch (subqueue) {
    case PANVK_SUBQUEUE_VERTEX_TILER:
       return VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
              VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
              VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
              VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-             VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+             VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+             VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT;
    case PANVK_SUBQUEUE_FRAGMENT:
       return VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
@@ -886,10 +976,20 @@ panvk_get_subqueue_stages(enum panvk_subqueue_id subqueue)
              VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
              VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
-   case PANVK_SUBQUEUE_COMPUTE:
-      return VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-             VK_PIPELINE_STAGE_2_COPY_BIT |
-             VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+   case PANVK_SUBQUEUE_COMPUTE: {
+      VkPipelineStageFlags2 stages =
+         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_COPY_BIT |
+         VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
+         VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+         VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT;
+      if (may_compute_vs)
+         stages |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                   VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                   VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                   VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+      return stages;
+   }
    default:
       UNREACHABLE("Invalid subqueue id");
    }
@@ -910,7 +1010,8 @@ enum sync_scope {
 };
 
 static uint32_t
-vk_stages_to_subqueue_mask(VkPipelineStageFlags2 vk_stages,
+vk_stages_to_subqueue_mask(struct panvk_device *dev,
+                           VkPipelineStageFlags2 vk_stages,
                            enum sync_scope scope)
 {
    /* Handle other compound stages by expanding. */
@@ -927,7 +1028,7 @@ vk_stages_to_subqueue_mask(VkPipelineStageFlags2 vk_stages,
 
    VkPipelineStageFlags2 flags[PANVK_SUBQUEUE_COUNT];
    for (uint32_t sq = 0; sq < PANVK_SUBQUEUE_COUNT; ++sq)
-      flags[sq] = panvk_get_subqueue_stages(sq);
+      flags[sq] = panvk_get_subqueue_stages(dev, sq);
 
    uint32_t result = 0;
    if (flags[PANVK_SUBQUEUE_VERTEX_TILER] & vk_stages)
@@ -944,6 +1045,8 @@ vk_stages_to_subqueue_mask(VkPipelineStageFlags2 vk_stages,
 
 void panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
                                   struct panvk_cs_deps deps);
+
+VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf);
 
 #if PAN_ARCH >= 14
 static inline void
@@ -969,5 +1072,12 @@ cs_emit_layer_fragment_state(struct cs_builder *b, struct cs_index fbd_ptr)
                 offsetof(struct panvk_fb_layer_state, dcd_pointer));
 }
 #endif /* PAN_ARCH >= 14 */
+
+void panvk_per_arch(collect_crc_invalidation_deps)(struct panvk_device *dev,
+                                                   const VkDependencyInfo *info,
+                                                   struct panvk_cs_deps *deps,
+                                                   uint64_t *crc_addrs);
+void panvk_per_arch(cmd_invalidate_crc)(struct cs_builder *b,
+                                        uint64_t crc_header_addr);
 
 #endif /* PANVK_CMD_BUFFER_H */

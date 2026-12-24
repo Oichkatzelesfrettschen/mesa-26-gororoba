@@ -51,6 +51,7 @@ struct v3dv_pipeline_key {
    bool sample_alpha_to_one;
    bool software_blend;
    uint8_t cbufs;
+   uint8_t tlb_input_attachment_location[MAX_INPUT_ATTACHMENTS];
    struct {
       enum pipe_format format;
       uint8_t swizzle[4];
@@ -194,6 +195,9 @@ struct v3dv_pipeline_cache {
 
    /* For VK_EXT_pipeline_creation_cache_control. */
    bool externally_synchronized;
+
+   /* For VK_KHR_maintenance8 */
+   bool internally_synchronized_merge;
 };
 
 enum v3dv_ez_state {
@@ -282,7 +286,6 @@ enum v3dv_cmd_dirty_bits {
    V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO        = 1 << 7,
    V3DV_CMD_DIRTY_OCCLUSION_QUERY           = 1 << 8,
    V3DV_CMD_DIRTY_VIEW_INDEX                = 1 << 9,
-   V3DV_CMD_DIRTY_DRAW_ID                   = 1 << 10,
    V3DV_CMD_DIRTY_ALL                       = (1 << 10) - 1,
 };
 
@@ -315,6 +318,14 @@ struct v3dv_pipeline_shared_data {
    struct v3dv_shader_variant *variants[BROADCOM_SHADER_STAGES];
 
    struct v3dv_bo *assembly_bo;
+
+   /* Owning VkPipelineCache, used for VK_EXT_device_memory_report
+    * attribution of assembly_bo. Pipeline cache is the correct owner (rather
+    * than whichever pipeline first populated this entry) since shared_data is
+    * refcounted and shared across any pipeline that hits this blake3_key.
+    */
+   VkObjectType owner_type;
+   uint64_t owner_handle;
 };
 
 struct v3dv_pipeline_executable_data {
@@ -330,9 +341,6 @@ struct v3dv_pipeline {
 
    VkShaderStageFlags active_stages;
    VkPipelineCreateFlagBits2KHR flags;
-
-   struct v3dv_render_pass *pass;
-   struct v3dv_subpass *subpass;
 
    struct v3dv_pipeline_stage *stages[BROADCOM_SHADER_STAGES];
 
@@ -358,11 +366,6 @@ struct v3dv_pipeline {
    struct v3dv_pipeline_layout *layout;
 
    enum v3dv_ez_state ez_state;
-
-   /* If ez_state is V3D_EZ_DISABLED, if the reason for disabling is that the
-    * pipeline selects an incompatible depth test function.
-    */
-   bool incompatible_ez_test;
 
    bool rasterization_enabled;
    bool msaa;
@@ -594,11 +597,13 @@ v3dv_get_aa_line_width(struct v3dv_pipeline *pipeline,
                        struct v3dv_cmd_buffer *buffer);
 
 
+enum v3dv_ez_state
+v3dv_compare_op_ez_direction(VkCompareOp compare_op);
+
 void
 v3dv_compute_ez_state(struct vk_dynamic_graphics_state *dyn,
                       struct v3dv_pipeline *pipeline,
-                      enum v3dv_ez_state *ez_state,
-                      bool *incompatible_ez_test);
+                      enum v3dv_ez_state *ez_state);
 
 uint32_t v3dv_pipeline_primitive(VkPrimitiveTopology vk_prim);
 

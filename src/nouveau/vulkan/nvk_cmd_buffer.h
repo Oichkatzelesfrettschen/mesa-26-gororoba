@@ -224,23 +224,79 @@ struct nvk_compute_state {
    bool active_compute_invocations_query;
 };
 
+struct nvk_video_state {
+   struct nvk_video_session *vid;
+   struct vk_video_session_parameters *params;
+};
+
+enum ENUM_PACKED nvk_cmd_push_type {
+   /** A normal push */
+   NVK_CMD_PUSH_PUSH = 0,
+
+   /** Re-bind the device heaps
+    *
+    * No command data is pushed (addr, range, and map are all zero) but the
+    * queue may implicitly push a re-bind of the device heaps, if needed.
+    */
+   NVK_CMD_PUSH_BIND_DEVICE_HEAPS,
+
+   /** Bind the image heap, using addr and range */
+   NVK_CMD_PUSH_BIND_IMAGE_HEAP,
+
+   /** Bind the sampler heap, using addr and range */
+   NVK_CMD_PUSH_BIND_SAMPLER_HEAP,
+};
+
+enum ENUM_PACKED nvk_cmd_push_bind_types {
+   NVK_CMD_PUSH_BIND_NONE = 0,
+   NVK_CMD_PUSH_BIND_GRAPHICS = BITFIELD_BIT(0),
+   NVK_CMD_PUSH_BIND_COMPUTE = BITFIELD_BIT(1),
+};
+
 struct nvk_cmd_push {
    void *map;
    uint64_t addr;
    uint32_t range;
+   enum nvk_cmd_push_type type;
+   enum nvk_cmd_push_bind_types bind_type;
    bool incomplete;
    bool no_prefetch;
+};
+
+enum ENUM_PACKED nvk_cmd_bound_heap {
+   NVK_CMD_BOUND_HEAP_NONE = 0,
+   NVK_CMD_BOUND_HEAP_DEVICE,
+};
+
+enum ENUM_PACKED nvk_cmd_heap_dirty {
+   NVK_CMD_HEAP_DIRTY_NONE = 0,
+   NVK_CMD_HEAP_DIRTY_GRAPHICS = BITFIELD_BIT(0),
+   NVK_CMD_HEAP_DIRTY_COMPUTE = BITFIELD_BIT(1),
+};
+
+struct nvk_cmd_heap_state {
+   uint64_t addr;
+   uint64_t size;
+   enum nvk_cmd_heap_dirty dirty;
 };
 
 struct nvk_cmd_buffer {
    struct vk_command_buffer vk;
 
    struct nvk_cmd_state {
+      enum nvk_cmd_bound_heap bound_image_heap;
+      enum nvk_cmd_bound_heap bound_sampler_heap;
+      struct nvk_cmd_heap_state resource_heap;
+      struct nvk_cmd_heap_state sampler_heap;
+
       uint64_t descriptor_buffers[NVK_MAX_SETS];
       struct nvk_graphics_state gfx;
       struct nvk_compute_state cs;
       VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
+      struct nvk_video_state video;
    } state;
+
+   uint32_t max_slm_per_warp_size;
 
    /** List of nvk_cmd_mem
     *
@@ -277,6 +333,10 @@ VK_DEFINE_HANDLE_CASTS(nvk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
 
 extern const struct vk_command_buffer_ops nvk_cmd_buffer_ops;
+
+void
+nvk_descriptor_state_fini(struct nvk_cmd_buffer *cmd,
+                          struct nvk_descriptor_state *desc);
 
 static inline struct nvk_device *
 nvk_cmd_buffer_device(struct nvk_cmd_buffer *cmd)
@@ -331,6 +391,8 @@ void nvk_cmd_bind_graphics_shader(struct nvk_cmd_buffer *cmd,
 
 void nvk_cmd_bind_compute_shader(struct nvk_cmd_buffer *cmd,
                                  struct nvk_shader *shader);
+
+void nvk_cmd_bind_device_heaps(struct nvk_cmd_buffer *cmd);
 
 void nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
                                          VkShaderStageFlags stages,
@@ -440,6 +502,11 @@ void nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd);
 void nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd);
 void nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd);
 
+void nvk_cmd_flush_image_heap(struct nvk_cmd_buffer *cmd,
+                              VkPipelineBindPoint bind_point);
+void nvk_cmd_flush_sampler_heap(struct nvk_cmd_buffer *cmd,
+                                VkPipelineBindPoint bind_point);
+
 void nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
                              struct nvk_shader *shader,
                              const void *push_data, size_t push_size,
@@ -459,12 +526,12 @@ void nvk_cmd_fill_memory_ce(struct nvk_cmd_buffer *cmd,
                             uint64_t dst_addr, uint64_t size,
                             uint32_t data);
 
-void nvk_cmd_copy_buffer_ce(struct nvk_cmd_buffer *cmd,
-                            const VkCopyBufferInfo2 *pCopyBufferInfo);
-void nvk_cmd_copy_buffer_to_image_ce(struct nvk_cmd_buffer *cmd,
-                                     const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo);
-void nvk_cmd_copy_image_to_buffer_ce(struct nvk_cmd_buffer *cmd,
-                                     const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo);
+void nvk_cmd_copy_memory_ce(struct nvk_cmd_buffer *cmd,
+                            const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo);
+void nvk_cmd_copy_memory_to_image_ce(struct nvk_cmd_buffer *cmd,
+                                     const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo);
+void nvk_cmd_copy_image_to_memory_ce(struct nvk_cmd_buffer *cmd,
+                                     const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo);
 void nvk_cmd_copy_image_ce(struct nvk_cmd_buffer *cmd,
                            const VkCopyImageInfo2 *pCopyImageInfo);
 

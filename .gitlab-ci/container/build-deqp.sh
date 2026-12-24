@@ -23,10 +23,10 @@ set -x
 # - the GL release produces `glcts`, and
 # - the GLES release produces `deqp-gles*` and `deqp-egl`
 
-DEQP_MAIN_COMMIT=634a3fc62d82c34de68c3b1add25e6b7f5777524
-DEQP_VK_VERSION=1.4.5.3
-DEQP_GL_VERSION=4.6.8.0
-DEQP_GLES_VERSION=3.2.14.0
+DEQP_MAIN_COMMIT=c9056165c920332b4a208142a567b50b7fe3ed51
+DEQP_VK_VERSION=1.4.7.1
+DEQP_GL_VERSION=4.6.8.1
+DEQP_GLES_VERSION=3.2.14.1
 
 # Patches to VulkanCTS may come from commits in their repo (listed in
 # cts_commits_to_backport) or patch files stored in our repo (in the patch
@@ -46,70 +46,39 @@ main_cts_patch_files=(
 
 # shellcheck disable=SC2034
 vk_cts_commits_to_backport=(
-  # Provide non-NULL setup slot for B frame tests
-  ebe05a88f36e3be8e232bfce97812353c396674a
-  # Fix enabling features in wsi incremental_present tests
-  fd8792395803546d03ee096f98fc20b21f22f047
-  # Check requirements in checkSupport, part 4 (draw module)
-  862a7d3c40be651aabc04913977db2cba6001ce9
-  # Check requirements in checkSupport, part 2 (spirv_assembly module)
-  fd3d404c142de4b0f68cb950b1a480c25c87c719
-  # Check requirements in checkSupport, part 1 (renderpass module)
-  3c6d790f5dd52f6e7a1d6a5264d5d4736c740b4c
-  # Check requirements in checkSupport, part 3 (ubo)
-  c2834cc642b55d4ffa3507a3ba3167862acb834b
-  # Add presentTimingSupported check
-  ef67ebbd16f8a5eb240227b172740e497887f057
-  # VulkanDisplayDirectDrm destructor for DRM direct display
-  d00394f5d14564a58d9e9a112ec04b8a38c36867
-  # Enable required extension for Vulkan 1.0
-  7cc6a1ad32e59861cb0a33f8b27646c41730c1b1
-  # Check requirements in checkSupport, part 7 (memory and memory_model modules)
-  59f04c088e30866e84f013a75029540b44d1f965
-  # Match VkImage size and render size for VkBindImageMemorySwapchainInfoKHR
-  1cf4ed5bc0620ea514404609b1a2958c4518b86d
-  # Add feature checks to present timing tests
-  7d783824ba621d9eab664f05e07143d8f88f27d5
-  # Allow VK_NOT_READY as a result of GetSwapchainTimingPropertiesEXT
-  84a468ec510060ff5af91822316562281e2d6d0a
-  # Fix crashing when vkAcquireDrmDisplayEXT fails
-  a3f15b1800d9b4892ad1776690abf5a1ac14efae
-  # accept VK_SUBOPTIMAL_KHR as success from vkAcquireNextImageKHR
-  46cb8b4dc7a45f2ec4aa4afc6dc5216fc24d570a
-  # Speedup sparse residency copies
-  a172173f1087a8c9229f4f16ef91f8ce0d00805b
-  # Add descriptor array/indexing feature checks
-  3f8cb8d341d9aed709a97493afac9c935d5afb81
-  # Fix for KHR_display query
-  ac8dc20073b2af60595615f661005c1f8680f4ee
-  # Delay shader object rendering test case creation to init method
-  e8f74066c15a2f94ec4457d75ab998d315a06bd7
-  # Fix invalid descriptor test
-  589820590126ca860dbbd0db26eb6bcdaa63dea0
-  # Fix validation errors found on qualcomm turnip
-  39ee33cd4be94216a9b657d089283b79767dc372
-  # Wait for sparse memory binds to finish in host image copy tests
-  976d729ae7982a32d117b0132e2bb8d3cd0df4d2
+  # Fix missing depth barrier in early_fragment sample count tests
+  4be0860ba5adbdb6aa06a3921a33d3b89a527f09
+  # Ignore padding bits when verifying packed format copies
+  4c48fad37aaae27bbe25d40ce987575991bc1223
+  # Improve run time of reconvergence tests
+  124a7d9e4417da60f7134c097c151377580ed53e
 )
 
 # shellcheck disable=SC2034
 vk_cts_patch_files=(
-  build-deqp-android-Implement-headless-WSI-fallback-using-AImageR.patch
-  build-deqp-Delay-SPIR-V-assembly-type-test-case-creation-to-ini.patch
 )
 
 # shellcheck disable=SC2034
 gl_cts_commits_to_backport=(
+  # android: Implement headless WSI fallback using AImageReader
+  6368ee8503dd9ca46eabfa2df293075d9034a214
+  # Fix a memory leak with the atomic counter tests
+  e39758bc9262f8593cf0fddf1364179c1fedf756
+  # Fix a memory leak with the direct state access texture tests
+  fe92180156795a641b684722a199bdb64c69bf2a
+  # Fix a memory leak with the sparse buffer storage tests
+  bf307df9e5c6c27499c2c799409d17554d39cafc
+  # Fix a memory leak with the texture image sample tests
+  5d392ccf4fa09d38d06ca66875a2aaac4fde2b11
+  # Update the SHA of gl.xml for GL_map_buffer_client_pointer desktop OpenGL support
+  14906370e647d1a5ad584b800052a46cf4df04ca
+  # Add valid GL_MAP_CLIENT_POINTER_BIT_MESA bit to storageFlags.
+  ae0462f96eb56c295b98372d1780c8608c4970ad
 )
 
 # shellcheck disable=SC2034
 gl_cts_patch_files=(
-  build-deqp-android-Implement-headless-WSI-fallback-using-AImageR.patch  # We're only applying this avoid conflicts in the second patch
   build-deqp-gl_Build-Don-t-build-Vulkan-utilities-for-GL-builds.patch
-  build-deqp-Fix-a-memory-leak-with-the-atomic-counter-tests.patch
-  build-deqp-Fix-a-memory-leak-with-the-direct-state-access-textu.patch
-  build-deqp-Fix-a-memory-leak-with-the-sparse-buffer-storage-tes.patch
-  build-deqp-Fix-a-memory-leak-with-the-texture-image-sample-test.patch
 )
 
 # shellcheck disable=SC2034
@@ -117,18 +86,37 @@ gl_cts_patch_files=(
 gles_cts_commits_to_backport=(
   # Fix EGL render tests for rgba16 and rgb16 unorm fixed point
   b5ed8718f19492781f8e9be3eb9d3346e961efa9
-  # Fix glGetnUniform* error codes when bufSize < 0
-  34259553e0cc77061465ae0c4bcd4c4658a0fb4a
+  # android: Implement headless WSI fallback using AImageReader
+  6368ee8503dd9ca46eabfa2df293075d9034a214
+  # Fix a memory leak with the atomic counter tests
+  e39758bc9262f8593cf0fddf1364179c1fedf756
+  # Fix a memory leak with the direct state access texture tests
+  fe92180156795a641b684722a199bdb64c69bf2a
+  # Fix a memory leak with the sparse buffer storage tests
+  bf307df9e5c6c27499c2c799409d17554d39cafc
+  # Fix a memory leak with the texture image sample tests
+  5d392ccf4fa09d38d06ca66875a2aaac4fde2b11
+  # Fix GLES2 sized depth sampling
+  758d0f50723d3f1ce1dd8141fb2b5f8698c54bd1
+  # Fix GLES2 limited NPOT completeness tests
+  527f723b666547c34b45522ef25a116107b5c540
+  # Fix GLES2 3D filtering without full NPOT support
+  a3918c1dd4f409c28b3a85cc89e9875ff2ca864c
+  # Allow half float R/RG/RGB to be color-renderable for ES2
+  3e98747abfc47130a9f854ab1130b86d494de260
+  #Adjust epsilon for pixel formats with more than 10 bpc
+  7ef40daa36cbab48646f14ef58303f728d026e75
+  #Add support for 16-bit RGB framebuffers
+  ac6b521f2a2cfa86b3ec7f3713d0dd492317a87d
+  # Fix context create not checking if the supplied attributes are not supported.
+  5ed714def7321ee1188c530c77e6d03bf53f009b
 )
 
 # shellcheck disable=SC2034
 gles_cts_patch_files=(
-  build-deqp-android-Implement-headless-WSI-fallback-using-AImageR.patch
   build-deqp-gl_Build-Don-t-build-Vulkan-utilities-for-GL-builds.patch
-  build-deqp-Fix-a-memory-leak-with-the-atomic-counter-tests.patch
-  build-deqp-Fix-a-memory-leak-with-the-direct-state-access-textu.patch
-  build-deqp-Fix-a-memory-leak-with-the-sparse-buffer-storage-tes.patch
-  build-deqp-Fix-a-memory-leak-with-the-texture-image-sample-test.patch
+  # 7a498100 adjusted for the GLES CTS 3.2.14.1 mustpass lists
+  build-deqp-Fix-gles2-internalformat-texture-float-tests.patch
 )
 
 
@@ -218,13 +206,16 @@ done
 # always goes through ssh or https.
 python3 external/fetch_sources.py --insecure
 
-case "${DEQP_API}" in
-  VK-main)
-    # Video tests rely on external files
-    python3 external/fetch_video_decode_samples.py
-    python3 external/fetch_video_encode_samples.py
-    ;;
-esac
+EXTRA_CMAKE_ARGS="${EXTRA_CMAKE_ARGS:-}"
+
+# Only build Vulkan Video tests for x86_64
+if [ "${DEBIAN_ARCH}" = "amd64" ]; then
+  # Video tests rely on external files
+  python3 external/fetch_video_decode_samples.py
+  python3 external/fetch_video_encode_samples.py
+else
+  EXTRA_CMAKE_ARGS+=" -DDEQP_DISABLE_VK_VIDEO_TESTS=ON"
+fi
 
 if [[ "$DEQP_API" = tools ]]; then
   # Save the testlog stylesheets:

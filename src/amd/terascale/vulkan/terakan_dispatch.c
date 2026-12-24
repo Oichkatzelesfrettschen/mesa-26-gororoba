@@ -1370,7 +1370,7 @@ terakan_emit_compute_resources(struct terakan_gfx_command_writer *command_writer
    /* Per-SSBO CB_COLOR{M} state.  Bind in enumeration order so CB_COLOR{M}
     * lines up with the M-th bound SSBO (lowest FS-bank index first).  RAT0
     * (the r600 SFN backend's compute-store target, since
-    * shader.ssbo_image_offset() is a per-shader scalar) thus lands on the
+    * shader.get_dynamic_offset().ssbo_offset is a per-shader scalar) thus lands on the
     * first bound SSBO, matching the CTS convention of placing the
     * writable/result buffer at the lowest binding index (see
     * vktBindingShaderAccessTests.cpp:2510, where the result STORAGE_BUFFER

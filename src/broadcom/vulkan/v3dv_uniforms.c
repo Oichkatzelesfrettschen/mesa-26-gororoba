@@ -63,7 +63,7 @@ push_constants_bo_free(VkDevice _device,
                        VkAllocationCallbacks *alloc)
 {
    V3DV_FROM_HANDLE(v3dv_device, device, _device);
-   v3dv_bo_free(device, (struct v3dv_bo *)(uintptr_t) bo_ptr);
+   v3dv_bo_free(device, (struct v3dv_bo *)(uintptr_t) bo_ptr, 0);
 }
 
 /*
@@ -83,7 +83,9 @@ check_push_constants_ubo(struct v3dv_cmd_buffer *cmd_buffer,
 
    if (cmd_buffer->push_constants_resource.bo == NULL) {
       cmd_buffer->push_constants_resource.bo =
-         v3dv_bo_alloc(cmd_buffer->device, 4096, "push constants", true);
+         v3dv_bo_alloc(cmd_buffer->device, 4096, "push constants", true,
+                       VK_OBJECT_TYPE_COMMAND_BUFFER,
+                       vk_object_to_u64_handle(&cmd_buffer->vk.base));
 
       v3dv_job_add_bo(cmd_buffer->state.job,
                       cmd_buffer->push_constants_resource.bo);
@@ -283,6 +285,19 @@ write_ubo_ssbo_uniforms(struct v3dv_cmd_buffer *cmd_buffer,
       } else {
          index = data;
       }
+
+      /* A buffer pointer that is always null has the null index, which has
+       * no descriptor. A valid shader can't execute an access through it
+       * (i.e. it may only exist in conditional code that is never executed),
+       * but we still need to fill the uniform stream with something, so any
+       * address or size will do.
+       */
+      if (index == V3DV_BUFFER_NULL_INDEX) {
+         cl_aligned_u32(uniforms, 0);
+         return;
+      }
+
+      assert(index < map->num_desc);
 
       struct v3dv_descriptor *descriptor =
          v3dv_descriptor_map_get_descriptor(descriptor_state, map,
@@ -670,7 +685,10 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
          break;
 
       case QUNIFORM_DRAW_ID:
-         cl_aligned_u32(&uniforms, job->cmd_buffer->state.draw_id);
+         /* Shaders can't read Draw ID without shaderDrawParameters, which
+          * we don't expose, so it is always 0.
+          */
+         cl_aligned_u32(&uniforms, 0);
          break;
 
       case QUNIFORM_LINE_WIDTH:

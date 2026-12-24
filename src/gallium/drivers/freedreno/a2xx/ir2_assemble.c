@@ -205,6 +205,8 @@ fill_instr(struct ir2_context *ctx, struct ir2_sched_instr *sched, instr_t *bc,
          tex->use_reg_lod = instr->src_count == 2;
          tex->sample_location = SAMPLE_CENTER;
          tex->tx_coord_denorm = instr->fetch.tex.is_rect;
+         if (instr->fetch.tex.is_3d)
+            tex->dimension = DIMENSION_3D;
       } else if (instr->fetch.opc == TEX_SET_TEX_LOD) {
          instr_fetch_tex_t *tex = &bc->fetch.tex;
 
@@ -316,7 +318,10 @@ static unsigned
 write_cfs(struct ir2_context *ctx, instr_cf_t *cfs, unsigned cf_idx,
           instr_cf_alloc_t *alloc, instr_cf_exec_t *exec)
 {
-   assert(exec->count);
+   /* a shader with no instructions at all still needs its terminating
+    * EXEC_END, and that is the only way to get here with nothing to run
+    */
+   assert(exec->count || exec->opc == EXEC_END);
 
    if (alloc)
       cfs[cf_idx++].alloc = *alloc;

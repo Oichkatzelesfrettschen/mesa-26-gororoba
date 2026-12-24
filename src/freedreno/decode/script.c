@@ -216,7 +216,6 @@ pushfield(lua_State *L, struct rnntypeinfo *info, struct rnn *rnn,
       bitfieldsnum = info->bitfieldsnum;
       break;
    default:
-      printf("invalid register type: %d\n", info->type);
       return 0;
    }
 
@@ -266,8 +265,7 @@ l_rnn_etype(lua_State *L, struct rnn *rnn, struct rnndelem *elem,
       return l_rnn_etype(L, rnn, elem->subelems[0], offset);
    default:
       /* hmm.. */
-      printf("unhandled type: %d\n", elem->type);
-      return 0;
+      return luaL_error(L, "unhandled type: %d\n", elem->type);
    }
 }
 
@@ -293,7 +291,7 @@ l_rnn_struct_meta_index(lua_State *L)
       }
    }
 
-   return 0;
+   return luaL_error(L, "no such member: %s", name);
 }
 
 static const struct luaL_Reg l_meta_rnn_struct[] = {
@@ -339,8 +337,6 @@ l_rnn_array_meta_index(lua_State *L)
    } else {
       return l_rnn_etype_struct(L, rnndoff->rnn, elem, offset);
    }
-
-   return 0;
 }
 
 static const struct luaL_Reg l_meta_rnn_array[] = {
@@ -377,7 +373,7 @@ l_rnn_reg_meta_index(lua_State *L)
    int ret = pushfield(L, info, rnndoff->rnn, rnndoff->offset, name);
 
    if (!ret)
-      printf("invalid member: %s\n", name);
+      return luaL_error(L, "No such member: %s\n", name);
 
    return ret;
 }
@@ -438,7 +434,7 @@ l_rnn_enumtype_meta_index(lua_State *L)
 
    int val = rnn_enumval(et->rnn, et->e->name, name);
    if (val < 0)
-      return 0;
+      return luaL_error(L, "no such member: %s", name);
 
    pushenum(L, et->rnn, val, et->e);
 
@@ -519,7 +515,7 @@ l_rnn_meta_dom_index(lua_State *L)
       }
    }
 
-   return 0;
+   return luaL_error(L, "No such member: %s", lua_tostring(L, 2));
 }
 
 /*
@@ -592,7 +588,7 @@ l_rnn_meta_shaderstat_index(lua_State *L)
    } else if (!strcmp(name, "cs")) {
       stage = MESA_SHADER_COMPUTE;
    } else {
-      return 0;
+      return luaL_error(L, "No such member: %s", name);
    }
 
    struct shader_stats *stats = get_shader_stats(stage);
@@ -642,7 +638,7 @@ l_rnn_meta_index(lua_State *L)
    if (e)
       return l_rnn_etype_enumtype(L, rnn, e);
 
-   return 0;
+   return luaL_error(L, "No such member: %s", name);
 }
 
 static int
@@ -820,7 +816,7 @@ l_bo_write(lua_State *L)
 static int
 l_bo_index(lua_State *L)
 {
-   uint64_t addr = (uint64_t)lua_tonumber(L, 1);
+   uint64_t addr = (uint64_t)lua_tonumber(L, 2);
    uint32_t *ptr = hostptr(addr);
    if (!ptr)
       return 0;
@@ -839,8 +835,25 @@ static const struct luaL_Reg l_bos[] = {
 static void
 openlib(lua_State *state, const char *lib, const luaL_Reg *reg)
 {
+   lua_CFunction index_func = NULL;
+
+   for (int i = 0; reg[i].name; i++) {
+      if (!strcmp(reg[i].name, "__index")) {
+         index_func = reg[i].func;
+         break;
+      }
+   }
+
    lua_newtable(state);
    luaL_setfuncs(state, reg, 0);
+
+   if (index_func) {
+      lua_newtable(state);
+      lua_pushcfunction(state, index_func);
+      lua_setfield(state, -2, "__index");
+      lua_setmetatable(state, -2);
+   }
+
    lua_setglobal(state, lib);
 }
 
@@ -1073,6 +1086,36 @@ script_show_descriptor(const uint32_t *dwords,
 
    /* 5 args, 1 result */
    if (lua_pcall(iL, 5, 1, 0) != 0)
+      error(iL, "error running function `%s'", func_name);
+
+   bool ret = lua_toboolean(iL, -1);
+   lua_pop(iL, 1);
+
+   return ret;
+}
+
+bool
+script_bindless_descs_known(int base, const char *pm4_pkt, struct rnn *rnn)
+{
+   const char *func_name = "bindless_descs_known";
+
+   if (!iL || !pm4_pkt)
+      return false;
+
+   lua_getglobal(iL, func_name);
+   if (!lua_isfunction(iL, -1)) {
+      lua_pop(iL, 1);
+      return false;
+   }
+
+   struct rnnenum *e = rnn_enumelem(rnn, "adreno_pm4_type3_packets");
+   assert(e);
+   pushenum(iL, rnn, rnn_enumval(rnn, "adreno_pm4_type3_packets", pm4_pkt), e);
+
+   lua_pushinteger(iL, base);
+
+   /* 2 args, 1 result */
+   if (lua_pcall(iL, 2, 1, 0) != 0)
       error(iL, "error running function `%s'", func_name);
 
    bool ret = lua_toboolean(iL, -1);

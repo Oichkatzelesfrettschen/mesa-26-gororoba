@@ -38,6 +38,7 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "drm-uapi/drm.h"
 #include <xf86drm.h>
+#include "c11/time.h"
 
 #include "anv_private.h"
 #include "anv_measure.h"
@@ -71,11 +72,6 @@
 
 /* Render engine timestamp register */
 #define TIMESTAMP 0x2358
-
-/* The "RAW" clocks on Linux are called "FAST" on FreeBSD */
-#if !defined(CLOCK_MONOTONIC_RAW) && defined(CLOCK_MONOTONIC_FAST)
-#define CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC_FAST
-#endif
 
 static void
 compiler_debug_log(void *data, UNUSED unsigned *id, const char *fmt, ...)
@@ -111,7 +107,7 @@ compiler_perf_log(UNUSED void *data, UNUSED unsigned *id, const char *fmt, ...)
 #define ANV_USE_WSI_PLATFORM
 #endif
 
-#ifdef ANDROID_STRICT
+#ifdef MESA_ANDROID_STRICT
 #define ANV_API_VERSION VK_MAKE_VERSION(1, 1, VK_HEADER_VERSION)
 #else
 #define ANV_API_VERSION_1_3 VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION)
@@ -271,6 +267,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .EXT_extended_dynamic_state2           = true,
       .EXT_external_memory_dma_buf           = true,
       .EXT_external_memory_host              = device->info.has_userptr_uapi,
+      .EXT_external_semaphore_drm_syncobj    = true,
       .EXT_global_priority                   = device->max_context_priority >=
                                                INTEL_CONTEXT_MEDIUM_PRIORITY,
       .EXT_global_priority_query             = device->max_context_priority >=
@@ -317,7 +314,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .EXT_transform_feedback                = true,
       .EXT_vertex_attribute_divisor          = true,
       .EXT_ycbcr_image_arrays                = true,
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
       .ANDROID_external_memory_android_hardware_buffer = true,
       .ANDROID_native_buffer                 = true,
 #endif
@@ -417,7 +414,7 @@ get_features(const struct anv_physical_device *pdevice,
       .shaderBufferInt64Atomics            = false,
       .shaderSharedInt64Atomics            = false,
       .shaderFloat16                       = pdevice->info.ver >= 8 && !pdevice->instance->drirc.performance.no_16bit,
-      .shaderInt8                          = pdevice->info.ver >= 8 && !pdevice->instance->drirc.performance.no_16bit,
+      .shaderInt8                          = pdevice->info.ver >= 8,
 
       .descriptorIndexing                                 = false,
       .shaderInputAttachmentArrayDynamicIndexing          = false,
@@ -668,6 +665,9 @@ get_features(const struct anv_physical_device *pdevice,
 
       /* VK_KHR_maintenance6 */
       .maintenance6 = true,
+
+      /* VK_EXT_external_semaphore_drm_syncobj */
+      .externalSemaphoreDrmSyncobj = true,
    };
 
    /* We can't do image stores in vec4 shaders */
@@ -973,12 +973,12 @@ get_properties(const struct anv_physical_device *pdevice,
       isl_device_get_sample_counts(&pdevice->isl_dev);
 
    *props = (struct vk_properties) {
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
       .apiVersion = ANV_API_VERSION,
 #else
       .apiVersion = (pdevice->use_softpin || pdevice->instance->drirc.performance.report_vk_1_3_version) ?
          ANV_API_VERSION_1_3 : ANV_API_VERSION_1_2,
-#endif /* DETECT_OS_ANDROID */
+#endif /* VK_USE_PLATFORM_ANDROID_KHR */
       .driverVersion = vk_get_driver_version(),
       .vendorID = 0x8086,
       .deviceID = pdevice->info.pci_device_id,
@@ -1259,11 +1259,11 @@ get_properties(const struct anv_physical_device *pdevice,
    }
 
    /* VK_ANDROID_native_buffer */
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    {
       props->sharedImage = VK_FALSE;
    }
-#endif /* DETECT_OS_ANDROID */
+#endif /* VK_USE_PLATFORM_ANDROID_KHR */
 
    /* VK_KHR_maintenance5 */
    {
@@ -1500,7 +1500,7 @@ anv_override_engine_counts(int *gc_count, int *g_count, int *c_count)
       } else if (strncmp(next, "c=", 2) == 0) {
          c_override = strtol(next + 2, NULL, 0);
       } else {
-         mesa_logw("Ignoring unsupported ANV_QUEUE_OVERRIDE token: %s", next);
+         mesa_logw("Ignoring unsupported HASVK_QUEUE_OVERRIDE token: %s", next);
       }
       next = strtok_r(NULL, ",", &save);
    }
@@ -1510,7 +1510,7 @@ anv_override_engine_counts(int *gc_count, int *g_count, int *c_count)
    if (g_override >= 0)
       *g_count = g_override;
    if (*g_count > 0 && *gc_count <= 0 && (gc_override >= 0 || g_override >= 0))
-      mesa_logw("ANV_QUEUE_OVERRIDE: gc=0 with g > 0 violates the "
+      mesa_logw("HASVK_QUEUE_OVERRIDE: gc=0 with g > 0 violates the "
                 "Vulkan specification");
    if (c_override >= 0)
       *c_count = c_override;
@@ -1808,6 +1808,7 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    device->compiler->constant_buffer_0_is_relative =
       device->info.ver < 8 || !device->info.has_context_isolation;
    device->compiler->supports_shader_constants = true;
+   device->compiler->limit_trig_input_range = true;
 
    isl_device_init(&device->isl_dev, &device->info);
 
@@ -2041,8 +2042,8 @@ void anv_GetPhysicalDeviceQueueFamilyProperties2(
          p->queueFamilyProperties.queueFlags = queue_family->queueFlags;
          p->queueFamilyProperties.queueCount = queue_family->queueCount;
 
-         vk_foreach_struct(ext, p->pNext) {
-            switch (ext->sType) {
+         vk_foreach_struct(sType, ext, p->pNext) {
+            switch (sType) {
             case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR: {
                VkQueueFamilyGlobalPriorityPropertiesKHR *properties =
                   (VkQueueFamilyGlobalPriorityPropertiesKHR *)ext;
@@ -2068,7 +2069,7 @@ void anv_GetPhysicalDeviceQueueFamilyProperties2(
             }
 
             default:
-               vk_debug_ignored_stype(ext->sType);
+               vk_debug_ignored_stype(sType);
             }
          }
       }
@@ -2164,13 +2165,13 @@ void anv_GetPhysicalDeviceMemoryProperties2(
    anv_GetPhysicalDeviceMemoryProperties(physicalDevice,
                                          &pMemoryProperties->memoryProperties);
 
-   vk_foreach_struct(ext, pMemoryProperties->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct(sType, ext, pMemoryProperties->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT:
-         anv_get_memory_budget(physicalDevice, (void*)ext);
+         anv_get_memory_budget(physicalDevice, ext);
          break;
       default:
-         vk_debug_ignored_stype(ext->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -2272,7 +2273,8 @@ get_bo_from_pool(struct intel_batch_decode_bo *ret,
                  uint64_t address)
 {
    anv_block_pool_foreach_bo(bo, pool) {
-      uint64_t bo_address = intel_48b_address(bo->offset);
+      uint64_t bo_address = intel_uncanonical_address(pool->device->info,
+                                                      bo->offset);
       if (address >= bo_address && address < (bo_address + bo->size)) {
          *ret = (struct intel_batch_decode_bo) {
             .addr = bo_address,
@@ -2910,15 +2912,15 @@ anv_vma_alloc(struct anv_device *device,
 done:
    pthread_mutex_unlock(&device->vma_mutex);
 
-   assert(addr == intel_48b_address(addr));
-   return intel_canonical_address(addr);
+   assert(addr == intel_uncanonical_address(device->info, addr));
+   return intel_canonical_address(device->info, addr);
 }
 
 void
 anv_vma_free(struct anv_device *device,
              uint64_t address, uint64_t size)
 {
-   const uint64_t addr_48b = intel_48b_address(address);
+   const uint64_t addr_48b = intel_uncanonical_address(device->info, address);
 
    pthread_mutex_lock(&device->vma_mutex);
 
@@ -2991,32 +2993,32 @@ VkResult anv_AllocateMemory(
    VkMemoryAllocateFlags vk_flags = 0;
    uint64_t client_address = 0;
 
-   vk_foreach_struct_const(ext, pAllocateInfo->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct_const(sType, ext, pAllocateInfo->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
-         export_info = (void *)ext;
+         export_info = ext;
          break;
 
       case VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID:
-         ahw_import_info = (void *)ext;
+         ahw_import_info = ext;
          break;
 
       case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR:
-         fd_info = (void *)ext;
+         fd_info = ext;
          break;
 
       case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT:
-         host_ptr_info = (void *)ext;
+         host_ptr_info = ext;
          break;
 
       case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: {
-         const VkMemoryAllocateFlagsInfo *flags_info = (void *)ext;
+         const VkMemoryAllocateFlagsInfo *flags_info = ext;
          vk_flags = flags_info->flags;
          break;
       }
 
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
-         dedicated_info = (void *)ext;
+         dedicated_info = ext;
          break;
 
       case VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO: {
@@ -3027,11 +3029,11 @@ VkResult anv_AllocateMemory(
       }
 
       default:
-         if (ext->sType != VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA)
+         if (sType != VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA)
             /* this isn't a real enum value,
              * so use conditional to avoid compiler warn
              */
-            vk_debug_ignored_stype(ext->sType);
+            vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -3278,7 +3280,7 @@ void anv_FreeMemory(
 
    anv_device_release_bo(device, mem->bo);
 
-#if DETECT_OS_ANDROID && ANDROID_API_LEVEL >= 26
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
    if (mem->ahw)
       AHardwareBuffer_release(mem->ahw);
 #endif
@@ -3491,7 +3493,7 @@ anv_bind_buffer_memory(const VkBindBufferMemoryInfo *pBindInfo)
    } else {
       buffer->address = ANV_NULL_ADDRESS;
    }
-   
+
    if (bind_status)
       *bind_status->pResult = VK_SUCCESS;
 }
@@ -3636,8 +3638,8 @@ anv_get_buffer_memory_requirements(struct anv_device *device,
 
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
 
-   vk_foreach_struct(ext, pMemoryRequirements->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *requirements = (void *)ext;
          requirements->prefersDedicatedAllocation = false;
@@ -3646,7 +3648,7 @@ anv_get_buffer_memory_requirements(struct anv_device *device,
       }
 
       default:
-         vk_debug_ignored_stype(ext->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -3726,12 +3728,13 @@ VkDeviceAddress anv_GetBufferDeviceAddress(
     VkDevice                                    device,
     const VkBufferDeviceAddressInfo*            pInfo)
 {
+   ANV_FROM_HANDLE(anv_device, anv_device, device);
    ANV_FROM_HANDLE(anv_buffer, buffer, pInfo->buffer);
 
    assert(!anv_address_is_null(buffer->address));
    assert(anv_bo_is_pinned(buffer->address.bo));
 
-   return anv_address_physical(buffer->address);
+   return anv_address_physical(anv_device->info, buffer->address);
 }
 
 uint64_t anv_GetBufferOpaqueCaptureAddress(
@@ -3745,12 +3748,13 @@ uint64_t anv_GetDeviceMemoryOpaqueCaptureAddress(
     VkDevice                                    device,
     const VkDeviceMemoryOpaqueCaptureAddressInfo* pInfo)
 {
+   ANV_FROM_HANDLE(anv_device, anv_device, device);
    ANV_FROM_HANDLE(anv_device_memory, memory, pInfo->memory);
 
    assert(anv_bo_is_pinned(memory->bo));
    assert(memory->bo->has_client_visible_address);
 
-   return intel_48b_address(memory->bo->offset);
+   return intel_uncanonical_address(anv_device->info, memory->bo->offset);
 }
 
 void
@@ -3762,7 +3766,7 @@ anv_fill_buffer_surface_state(struct anv_device *device, struct anv_state state,
                               uint32_t range, uint32_t stride)
 {
    isl_buffer_fill_state(&device->isl_dev, state.map,
-                         .address = anv_address_physical(address),
+                         .address = anv_address_physical(device->info, address),
                          .mocs = isl_mocs(&device->isl_dev, usage,
                                           address.bo && address.bo->is_external),
                          .size_B = range,
@@ -3818,6 +3822,6 @@ void anv_GetPhysicalDeviceMultisamplePropertiesEXT(
    }
    pMultisampleProperties->maxSampleLocationGridSize = grid_size;
 
-   vk_foreach_struct(ext, pMultisampleProperties->pNext)
-      vk_debug_ignored_stype(ext->sType);
+   vk_foreach_struct(sType, ext, pMultisampleProperties->pNext)
+      vk_debug_ignored_stype(sType);
 }

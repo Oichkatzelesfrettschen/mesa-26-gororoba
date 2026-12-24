@@ -3041,8 +3041,8 @@ drm_shim_install_atfork_handlers(void)
 /* Initialization, which will be called from the first general library call
  * that might need to be wrapped with the shim.
  */
-static void
-init_shim(void)
+void
+drm_shim_init(void)
 {
    /* Fast path once init has been completed. */
    if (p_atomic_read(&inited))
@@ -3202,7 +3202,7 @@ file_override_open_at(int dirfd, const char *path, int flags, mode_t mode,
 /* Override libdrm's reading of various sysfs files for device enumeration. */
 PUBLIC FILE *fopen(const char *path, const char *mode)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -3260,7 +3260,7 @@ PUBLIC FILE *fopen64(const char *path, const char *mode)
 PUBLIC FILE *
 freopen(const char *path, const char *mode, FILE *stream)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       path ? copy_path_argument(path) : NULL;
@@ -3711,7 +3711,7 @@ spawn_virtual_replace_cwd(struct spawn_virtual_state *state,
 PUBLIC int
 posix_spawn_file_actions_init(posix_spawn_file_actions_t *actions)
 {
-   init_shim();
+   drm_shim_init();
 
    int result = real_posix_spawn_file_actions_init(actions);
    if (result)
@@ -3737,7 +3737,7 @@ posix_spawn_file_actions_init(posix_spawn_file_actions_t *actions)
 PUBLIC int
 posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *actions)
 {
-   init_shim();
+   drm_shim_init();
 
    struct fd_operation_guard guard;
    fd_operation_guard_acquire(&guard);
@@ -3764,7 +3764,7 @@ posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *actions,
                                  int fd, const char *path, int flags,
                                  mode_t mode)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot = copy_path_argument(path);
    if (!path_snapshot)
@@ -3800,7 +3800,7 @@ PUBLIC int
 posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *actions,
                                   int fd)
 {
-   init_shim();
+   drm_shim_init();
    struct spawn_file_action *action =
       calloc(1, sizeof(*action));
    if (!action)
@@ -3826,7 +3826,7 @@ PUBLIC int
 posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *actions,
                                  int source_fd, int target_fd)
 {
-   init_shim();
+   drm_shim_init();
    struct spawn_file_action *action =
       calloc(1, sizeof(*action));
    if (!action)
@@ -3854,7 +3854,7 @@ PUBLIC int
 posix_spawn_file_actions_addchdir_np(
    posix_spawn_file_actions_t *actions, const char *path)
 {
-   init_shim();
+   drm_shim_init();
    if (!real_posix_spawn_file_actions_addchdir_np)
       return ENOSYS;
 
@@ -3889,7 +3889,7 @@ PUBLIC int
 posix_spawn_file_actions_addfchdir_np(
    posix_spawn_file_actions_t *actions, int fd)
 {
-   init_shim();
+   drm_shim_init();
    if (!real_posix_spawn_file_actions_addfchdir_np)
       return ENOSYS;
    struct spawn_file_action *action =
@@ -3917,7 +3917,7 @@ PUBLIC int
 posix_spawn_file_actions_addclosefrom_np(
    posix_spawn_file_actions_t *actions, int first_fd)
 {
-   init_shim();
+   drm_shim_init();
    if (!real_posix_spawn_file_actions_addclosefrom_np)
       return ENOSYS;
    struct spawn_file_action *action =
@@ -3946,7 +3946,7 @@ PUBLIC int
 posix_spawn_file_actions_addtcsetpgrp_np(
    posix_spawn_file_actions_t *actions, int fd)
 {
-   init_shim();
+   drm_shim_init();
    if (!real_posix_spawn_file_actions_addtcsetpgrp_np)
       return ENOSYS;
    struct spawn_file_action *action =
@@ -4338,7 +4338,7 @@ spawn_compiled_actions_finish(
 PUBLIC int
 fclose(FILE *file)
 {
-   init_shim();
+   drm_shim_init();
 
    struct fd_operation_guard guard;
    fd_operation_guard_acquire(&guard);
@@ -4363,7 +4363,7 @@ fclose(FILE *file)
 /* Intercepts access(render_node_path) to trick drmGetMinorType */
 PUBLIC int access(const char *path, int mode)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -4401,7 +4401,7 @@ PUBLIC int access(const char *path, int mode)
 PUBLIC int
 euidaccess(const char *path, int mode)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -4438,7 +4438,7 @@ PUBLIC int eaccess(const char *, int) __attribute__((alias("euidaccess")));
 PUBLIC int
 faccessat(int dirfd, const char *path, int mode, int flags)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -4469,7 +4469,7 @@ faccessat(int dirfd, const char *path, int mode, int flags)
 /* Intercepts open(render_node_path) to redirect it to the simulator. */
 PUBLIC int open(const char *path, int flags, ...)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -4555,7 +4555,7 @@ PUBLIC int creat64(const char *, mode_t) __attribute__((alias("creat")));
 PUBLIC int
 openat(int dirfd, const char *path, int flags, ...)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -4885,7 +4885,7 @@ PUBLIC int
 drm_shim_openat2(int dirfd, const char *path, const struct open_how *how,
                  size_t how_size)
 {
-   init_shim();
+   drm_shim_init();
 
    struct open_how copied_how;
    if (copy_open_how_argument(how, how_size, &copied_how) < 0)
@@ -5275,7 +5275,7 @@ scm_socket_reap_closed(void)
 PUBLIC int
 socketpair(int domain, int type, int protocol, int sockets[2])
 {
-   init_shim();
+   drm_shim_init();
 
    struct fd_operation_guard guard;
    fd_operation_guard_acquire(&guard);
@@ -5341,7 +5341,7 @@ socketpair(int domain, int type, int protocol, int sockets[2])
 
 PUBLIC int close(int fd)
 {
-   init_shim();
+   drm_shim_init();
 
    if (synthetic_fd_is_internal(fd)) {
       errno = EBUSY;
@@ -5446,7 +5446,7 @@ close_range_apply(unsigned int first_fd, unsigned int last_fd, int flags,
 PUBLIC int
 unshare(int flags)
 {
-   init_shim();
+   drm_shim_init();
 
    struct fd_operation_guard guard;
    fd_operation_guard_acquire(&guard);
@@ -5460,7 +5460,7 @@ unshare(int flags)
 PUBLIC int
 close_range(unsigned int first_fd, unsigned int last_fd, int flags)
 {
-   init_shim();
+   drm_shim_init();
 
    if (first_fd > last_fd ||
        (flags & ~(CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE))) {
@@ -5518,7 +5518,7 @@ closefrom(int first_fd)
 #if HAS_XSTAT
 PUBLIC int __xstat(int ver, const char *path, struct stat *st)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -5556,7 +5556,7 @@ PUBLIC int __xstat(int ver, const char *path, struct stat *st)
 
 PUBLIC int __xstat64(int ver, const char *path, struct stat64 *st)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -5595,7 +5595,7 @@ PUBLIC int __xstat64(int ver, const char *path, struct stat64 *st)
 /* Fakes fstat to return character device stuff for our fake render node. */
 PUBLIC int __fxstat(int ver, int fd, struct stat *st)
 {
-   init_shim();
+   drm_shim_init();
 
    fd_operation_discover_fd(fd);
    struct fd_operation_guard guard;
@@ -5611,7 +5611,7 @@ PUBLIC int __fxstat(int ver, int fd, struct stat *st)
 
 PUBLIC int __fxstat64(int ver, int fd, struct stat64 *st)
 {
-   init_shim();
+   drm_shim_init();
 
    fd_operation_discover_fd(fd);
    struct fd_operation_guard guard;
@@ -5629,7 +5629,7 @@ PUBLIC int __fxstat64(int ver, int fd, struct stat64 *st)
 
 PUBLIC int stat(const char* path, struct stat* stat_buf)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -5668,7 +5668,7 @@ PUBLIC int stat(const char* path, struct stat* stat_buf)
 
 PUBLIC int stat64(const char* path, struct stat64* stat_buf)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -5707,7 +5707,7 @@ PUBLIC int stat64(const char* path, struct stat64* stat_buf)
 
 PUBLIC int fstat(int fd, struct stat* stat_buf)
 {
-   init_shim();
+   drm_shim_init();
 
    fd_operation_discover_fd(fd);
    struct fd_operation_guard guard;
@@ -5723,7 +5723,7 @@ PUBLIC int fstat(int fd, struct stat* stat_buf)
 
 PUBLIC int fstat64(int fd, struct stat64* stat_buf)
 {
-   init_shim();
+   drm_shim_init();
 
    fd_operation_discover_fd(fd);
    struct fd_operation_guard guard;
@@ -5789,7 +5789,7 @@ __lxstat64(int version, const char *path, struct stat64 *stat_buffer)
 PUBLIC int
 lstat(const char *path, struct stat *stat_buf)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -5825,7 +5825,7 @@ lstat(const char *path, struct stat *stat_buf)
 PUBLIC int
 lstat64(const char *path, struct stat64 *stat_buf)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -5861,7 +5861,7 @@ lstat64(const char *path, struct stat64 *stat_buf)
 PUBLIC int
 fstatat(int dirfd, const char *path, struct stat *stat_buf, int flags)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       path ? copy_path_argument(path) : NULL;
@@ -5924,7 +5924,7 @@ fstatat(int dirfd, const char *path, struct stat *stat_buf, int flags)
 PUBLIC int
 fstatat64(int dirfd, const char *path, struct stat64 *stat_buf, int flags)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       path ? copy_path_argument(path) : NULL;
@@ -6025,7 +6025,7 @@ PUBLIC int
 statx(int dirfd, const char *path, int flags, unsigned mask,
       struct statx *statx_buf)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       path ? copy_path_argument(path) : NULL;
@@ -6142,7 +6142,7 @@ scandir(const char *path, struct dirent ***entries,
         int (*compare)(const struct dirent **,
                        const struct dirent **))
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -6186,7 +6186,7 @@ scandir64(const char *path, struct dirent64 ***entries,
           int (*compare)(const struct dirent64 **,
                          const struct dirent64 **))
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -6230,7 +6230,7 @@ scandirat(int dirfd, const char *path, struct dirent ***entries,
           int (*compare)(const struct dirent **,
                          const struct dirent **))
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -6276,7 +6276,7 @@ scandirat64(int dirfd, const char *path, struct dirent64 ***entries,
             int (*compare)(const struct dirent64 **,
                            const struct dirent64 **))
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -6320,7 +6320,7 @@ scandirat64(int dirfd, const char *path, struct dirent64 ***entries,
 PUBLIC DIR *
 opendir(const char *name)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(name);
@@ -6372,7 +6372,7 @@ opendir(const char *name)
 PUBLIC DIR *
 fdopendir(int fd)
 {
-   init_shim();
+   drm_shim_init();
 
    if (synthetic_fd_is_internal(fd)) {
       errno = EBUSY;
@@ -6407,7 +6407,7 @@ directory_is_synthetic_dri(DIR *dir)
 PUBLIC struct dirent *
 readdir(DIR *dir)
 {
-   init_shim();
+   drm_shim_init();
 
    bool synthetic_dri = directory_is_synthetic_dri(dir);
    struct dirent *ent = real_readdir(dir);
@@ -6421,7 +6421,7 @@ PUBLIC int
 readdir_r(DIR *restrict dir, struct dirent *restrict entry,
           struct dirent **restrict result)
 {
-   init_shim();
+   drm_shim_init();
 
    bool synthetic_dri = directory_is_synthetic_dri(dir);
    int ret = real_readdir_r(dir, entry, result);
@@ -6434,7 +6434,7 @@ readdir_r(DIR *restrict dir, struct dirent *restrict entry,
 PUBLIC struct dirent64 *
 readdir64(DIR *dir)
 {
-   init_shim();
+   drm_shim_init();
 
    bool synthetic_dri = directory_is_synthetic_dri(dir);
    struct dirent64 *ent = real_readdir64(dir);
@@ -6448,7 +6448,7 @@ PUBLIC int
 readdir64_r(DIR *restrict dir, struct dirent64 *restrict entry,
             struct dirent64 **restrict result)
 {
-   init_shim();
+   drm_shim_init();
 
    bool synthetic_dri = directory_is_synthetic_dri(dir);
    int ret = real_readdir64_r(dir, entry, result);
@@ -6462,7 +6462,7 @@ readdir64_r(DIR *restrict dir, struct dirent64 *restrict entry,
 PUBLIC int
 closedir(DIR *dir)
 {
-   init_shim();
+   drm_shim_init();
 
    simple_mtx_lock(&shim_lock);
    if (opendir_set)
@@ -6765,7 +6765,7 @@ tracked_fd_readlink_at(int dirfd, const char *path, char *buffer, size_t size)
 PUBLIC ssize_t
 readlink(const char *path, char *buf, size_t size)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -6813,7 +6813,7 @@ __readlink_chk(const char *path, char *buf, size_t size, size_t buflen)
 PUBLIC ssize_t
 readlinkat(int dirfd, const char *path, char *buf, size_t size)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -6855,7 +6855,7 @@ __readlinkat_chk(int dirfd, const char *path, char *buf, size_t size,
 PUBLIC char *
 realpath(const char *path, char *resolved_path)
 {
-   init_shim();
+   drm_shim_init();
 
    char *path_snapshot __attribute__((cleanup(free_path_snapshot))) =
       copy_path_argument(path);
@@ -6934,7 +6934,7 @@ exec_fd_guard_acquire(struct exec_fd_guard *guard)
       guard->vfork_direct = true;
       return true;
    }
-   init_shim();
+   drm_shim_init();
    fd_operation_guard_acquire(&guard->operation);
    int prepare_error =
       drm_shim_fd_prepare_exec(&guard->fds,
@@ -7751,7 +7751,7 @@ scm_real_writev_call(void *data)
 PUBLIC ssize_t
 send(int socket_fd, const void *buffer, size_t length, int flags)
 {
-   init_shim();
+   drm_shim_init();
    struct scm_send_args args = {
       .socket_fd = socket_fd,
       .buffer = buffer,
@@ -7765,7 +7765,7 @@ PUBLIC ssize_t
 sendto(int socket_fd, const void *buffer, size_t length, int flags,
        const struct sockaddr *address, socklen_t address_length)
 {
-   init_shim();
+   drm_shim_init();
    struct scm_send_args args = {
       .socket_fd = socket_fd,
       .buffer = buffer,
@@ -7780,7 +7780,7 @@ sendto(int socket_fd, const void *buffer, size_t length, int flags,
 PUBLIC ssize_t
 write(int fd, const void *buffer, size_t length)
 {
-   init_shim();
+   drm_shim_init();
    struct scm_write_args args = {
       .fd = fd,
       .buffer = buffer,
@@ -7794,7 +7794,7 @@ PUBLIC ssize_t __write(int, const void *, size_t)
 PUBLIC ssize_t
 writev(int fd, const struct iovec *iov, int iov_count)
 {
-   init_shim();
+   drm_shim_init();
    struct scm_writev_args args = {
       .fd = fd,
       .iov = iov,
@@ -7806,7 +7806,7 @@ writev(int fd, const struct iovec *iov, int iov_count)
 PUBLIC ssize_t
 sendmsg(int socket_fd, const struct msghdr *message, int flags)
 {
-   init_shim();
+   drm_shim_init();
 
    struct cancellation_guard cancellation;
    cancellation_guard_acquire(&cancellation);
@@ -7845,7 +7845,7 @@ PUBLIC int
 sendmmsg(int socket_fd, struct mmsghdr *messages, unsigned int count,
          int flags)
 {
-   init_shim();
+   drm_shim_init();
 
    struct scm_shim_slots *message_slots =
       calloc(count, sizeof(*message_slots));
@@ -7930,7 +7930,7 @@ scm_plain_receive(int flags, ssize_t result, bool can_consume,
 PUBLIC ssize_t
 recvmsg(int socket_fd, struct msghdr *message, int flags)
 {
-   init_shim();
+   drm_shim_init();
 
    struct scm_socket_identity identity;
    if (!scm_socket_receive_identity(socket_fd, &identity))
@@ -7970,7 +7970,7 @@ PUBLIC int
 recvmmsg(int socket_fd, struct mmsghdr *messages, unsigned int count,
          int flags, struct timespec *timeout)
 {
-   init_shim();
+   drm_shim_init();
 
    struct scm_socket_identity identity;
    if (!scm_socket_receive_identity(socket_fd, &identity))
@@ -8022,7 +8022,7 @@ recvmmsg(int socket_fd, struct mmsghdr *messages, unsigned int count,
 PUBLIC ssize_t
 recv(int socket_fd, void *buffer, size_t length, int flags)
 {
-   init_shim();
+   drm_shim_init();
    struct scm_socket_identity identity;
    if (!scm_socket_receive_identity(socket_fd, &identity))
       return real_recv(socket_fd, buffer, length, flags);
@@ -8059,7 +8059,7 @@ recvfrom(int socket_fd, void *restrict buffer, size_t length, int flags,
          __SOCKADDR_ARG address,
          socklen_t *restrict address_length)
 {
-   init_shim();
+   drm_shim_init();
    struct scm_socket_identity identity;
    if (!scm_socket_receive_identity(socket_fd, &identity))
       return real_recvfrom(socket_fd, buffer, length, flags,
@@ -8101,7 +8101,7 @@ __recvfrom_chk(int socket_fd, void *restrict buffer, size_t length,
 PUBLIC ssize_t
 read(int fd, void *buffer, size_t length)
 {
-   init_shim();
+   drm_shim_init();
    struct scm_socket_identity identity;
    if (!scm_socket_receive_identity(fd, &identity))
       return real_read(fd, buffer, length);
@@ -8135,7 +8135,7 @@ __read_chk(int fd, void *buffer, size_t length, size_t buffer_length)
 PUBLIC ssize_t
 readv(int fd, const struct iovec *iov, int iov_count)
 {
-   init_shim();
+   drm_shim_init();
    struct scm_socket_identity identity;
    if (!scm_socket_receive_identity(fd, &identity))
       return real_readv(fd, iov, iov_count);
@@ -8173,7 +8173,7 @@ readv(int fd, const struct iovec *iov, int iov_count)
 PUBLIC int
 ioctl(int fd, unsigned long request, ...)
 {
-   init_shim();
+   drm_shim_init();
 
    bool descriptor_flag_ioctl =
       request == FIOCLEX || request == FIONCLEX;
@@ -8220,7 +8220,7 @@ ioctl(int fd, unsigned long request, ...)
 PUBLIC off64_t
 lseek64(int fd, off64_t offset, int whence)
 {
-   init_shim();
+   drm_shim_init();
 
    struct fd_operation_guard guard;
    fd_operation_guard_acquire(&guard);
@@ -8249,7 +8249,7 @@ PUBLIC off64_t __lseek64(int, off64_t, int)
 PUBLIC int
 flock(int fd, int operation)
 {
-   init_shim();
+   drm_shim_init();
 
    struct fd_operation_guard guard;
    fd_operation_guard_acquire(&guard);
@@ -8377,7 +8377,7 @@ fcntl_is_lock_query(int cmd)
 PUBLIC int
 fcntl(int fd, int cmd, ...)
 {
-   init_shim();
+   drm_shim_init();
 
    if (synthetic_fd_is_internal(fd)) {
       errno = EBUSY;
@@ -8575,7 +8575,7 @@ PUBLIC int __fcntl(int, int, ...) __attribute__((alias("fcntl")));
 static int
 drm_shim_lockf64(int fd, int command, off64_t length)
 {
-   init_shim();
+   drm_shim_init();
 
    struct fd_operation_guard guard;
    fd_operation_guard_acquire(&guard);
@@ -8653,7 +8653,7 @@ lockf64(int fd, int command, off64_t length)
 PUBLIC int
 lockf(int fd, int command, off_t length)
 {
-   init_shim();
+   drm_shim_init();
    struct shim_fd *shim_fd = drm_shim_fd_get(fd);
    drm_shim_fd_put(shim_fd);
    if (!shim_fd)
@@ -8667,7 +8667,7 @@ lockf(int fd, int command, off_t length)
 PUBLIC int
 dup(int fd)
 {
-   init_shim();
+   drm_shim_init();
 
    if (synthetic_fd_is_internal(fd)) {
       errno = EBUSY;
@@ -8695,7 +8695,7 @@ dup(int fd)
 PUBLIC int
 dup2(int old_fd, int new_fd)
 {
-   init_shim();
+   drm_shim_init();
 
    if (synthetic_fd_is_internal(old_fd) ||
        synthetic_fd_is_internal(new_fd)) {
@@ -8738,7 +8738,7 @@ PUBLIC int __dup2(int, int) DRM_SHIM_ALIAS_NOTHROW __attribute__((alias("dup2"))
 PUBLIC int
 dup3(int old_fd, int new_fd, int flags)
 {
-   init_shim();
+   drm_shim_init();
 
    if (synthetic_fd_is_internal(old_fd) ||
        synthetic_fd_is_internal(new_fd)) {
@@ -8791,7 +8791,7 @@ dup3(int old_fd, int new_fd, int flags)
 PUBLIC void *
 mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
 {
-   init_shim();
+   drm_shim_init();
 
    struct fd_operation_guard guard;
    fd_operation_guard_acquire(&guard);
@@ -8815,7 +8815,7 @@ mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
 PUBLIC void *
 mmap64(void* addr, size_t length, int prot, int flags, int fd, off64_t offset)
 {
-   init_shim();
+   drm_shim_init();
 
    struct fd_operation_guard guard;
    fd_operation_guard_acquire(&guard);
@@ -9070,4 +9070,54 @@ drm_shim_platform_device_setup(const char *driver_name, const char *fullname, co
                           "/sys/devices/platform/%s/uevent", driver_name);
 
    free(uevent_content);
+}
+
+/* 32-bit glibc with _TIME_BITS=64 redirects callers of stat/fstat/ioctl to
+ * these symbols.  This file is built with _TIME_BITS=64 on such systems, so
+ * struct stat here already has the time64 layout.  The headers rename plain
+ * calls to the time64 names too, so bind the forwarders to the plain shim
+ * entry points explicitly by symbol name.
+ */
+extern int shim_plain_stat(const char *path, struct stat *stat_buf)
+   __asm__("stat");
+extern int shim_plain_fstat(int fd, struct stat *stat_buf) __asm__("fstat");
+extern int shim_plain_ioctl(int fd, unsigned long request, void *arg)
+   __asm__("ioctl");
+
+PUBLIC int __stat64_time64(const char *path, struct stat *stat_buf);
+PUBLIC int
+__stat64_time64(const char *path, struct stat *stat_buf)
+{
+   return shim_plain_stat(path, stat_buf);
+}
+
+PUBLIC int __fstat64_time64(int fd, struct stat *stat_buf);
+PUBLIC int
+__fstat64_time64(int fd, struct stat *stat_buf)
+{
+   return shim_plain_fstat(fd, stat_buf);
+}
+
+PUBLIC int __ioctl_time64(int fd, unsigned long request, ...);
+PUBLIC int
+__ioctl_time64(int fd, unsigned long request, ...)
+{
+   va_list args;
+   va_start(args, request);
+   void *arg = va_arg(args, void *);
+   va_end(args);
+   return shim_plain_ioctl(fd, request, arg);
+}
+
+extern int shim_plain_fcntl64(int fd, int cmd, ...) __asm__("fcntl64");
+
+PUBLIC int __fcntl_time64(int fd, int cmd, ...);
+PUBLIC int
+__fcntl_time64(int fd, int cmd, ...)
+{
+   va_list args;
+   va_start(args, cmd);
+   void *arg = va_arg(args, void *);
+   va_end(args);
+   return shim_plain_fcntl64(fd, cmd, arg);
 }

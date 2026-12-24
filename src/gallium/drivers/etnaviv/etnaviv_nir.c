@@ -26,18 +26,6 @@
 
 #include "etnaviv_nir.h"
 
-static inline int
-color_index_for_location(unsigned location)
-{
-   assert(location != FRAG_RESULT_COLOR &&
-          "gl_FragColor must be lowered before nir_lower_blend");
-
-   if (location < FRAG_RESULT_DATA0)
-      return -1;
-   else
-      return location - FRAG_RESULT_DATA0;
-}
-
 /* io related lowering
  * run after lower_int_to_float because it adds i2f/f2i ops
  */
@@ -45,35 +33,6 @@ bool
 etna_lower_io(nir_shader *shader, struct etna_shader_variant *v)
 {
    bool progress = false;
-
-   /* Phase 1: Widen fragment color output variables to vec4 for R/B swap.
-    *
-    * The R/B channel swap needs to reorder components and adjust the
-    * writemask. NIR store_deref validation requires num_components ==
-    * glsl_get_vector_elements(deref->type) and writemask bits must be
-    * within BITFIELD_MASK(num_components). So for scalar/vec2/vec3
-    * outputs we must widen the variable type to vec4 first.
-    */
-   if (shader->info.stage == MESA_SHADER_FRAGMENT && v->key.frag_rb_swap) {
-      nir_foreach_shader_out_variable(var, shader) {
-         int rt = color_index_for_location(var->data.location);
-         if (rt == -1 || !(v->key.frag_rb_swap & (1 << rt)))
-            continue;
-
-         const glsl_type *type = var->type;
-         if (glsl_type_is_array(type)) {
-            const glsl_type *elem = glsl_get_array_element(type);
-            if (glsl_get_vector_elements(elem) < 4) {
-               var->type = glsl_array_type(
-                  glsl_vector_type(glsl_get_base_type(elem), 4),
-                  glsl_array_size(type), 0);
-            }
-         } else {
-            if (glsl_get_vector_elements(type) < 4)
-               var->type = glsl_vector_type(glsl_get_base_type(type), 4);
-         }
-      }
-   }
 
    nir_foreach_function_impl(impl, shader) {
       nir_builder b = nir_builder_create(impl);
@@ -101,56 +60,6 @@ etna_lower_io(nir_shader *shader, struct etna_shader_variant *v)
 
                   func_progress = true;
                } break;
-               case nir_intrinsic_store_deref: {
-                  nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-                  if (shader->info.stage != MESA_SHADER_FRAGMENT ||
-                      !v->key.frag_rb_swap)
-                     break;
-
-                  nir_variable *var = nir_deref_instr_get_variable(deref);
-                  int rt = color_index_for_location(var->data.location);
-                  if (rt == -1)
-                     break;
-
-                  if (!(v->key.frag_rb_swap & (1 << rt)))
-                     break;
-
-                  /* Phase 2: Update deref type to match widened variable and
-                   * perform R/B channel swap via pad + swizzle + writemask.
-                   */
-                  if (deref->deref_type == nir_deref_type_var) {
-                     deref->type = var->type;
-                  } else {
-                     /* Array deref: update parent deref_var and this element */
-                     nir_deref_instr *parent = nir_deref_instr_parent(deref);
-                     assert(parent->deref_type == nir_deref_type_var);
-                     parent->type = var->type;
-                     deref->type = glsl_get_array_element(var->type);
-                  }
-
-                  b.cursor = nir_before_instr(instr);
-
-                  nir_def *src = intr->src[1].ssa;
-                  unsigned old_wrmask = nir_intrinsic_write_mask(intr);
-
-                  /* Pad source to 4 components (undef for missing) */
-                  nir_def *padded = nir_pad_vec4(&b, src);
-
-                  /* Swap R and B channels */
-                  unsigned swiz[] = {2, 1, 0, 3};
-                  nir_def *swapped = nir_swizzle(&b, padded, swiz, 4);
-
-                  /* Swap bits 0 and 2 in writemask */
-                  unsigned new_wrmask = (old_wrmask & ~5u) |
-                                        ((old_wrmask & 1u) << 2) |
-                                        ((old_wrmask & 4u) >> 2);
-
-                  intr->num_components = 4;
-                  nir_intrinsic_set_write_mask(intr, new_wrmask);
-                  nir_src_rewrite(&intr->src[1], swapped);
-
-                  func_progress = true;
-               } break;
                case nir_intrinsic_load_vertex_id:
                case nir_intrinsic_load_instance_id:
                   /* detect use of vertex_id/instance_id */
@@ -172,42 +81,24 @@ etna_lower_io(nir_shader *shader, struct etna_shader_variant *v)
 }
 
 static bool
-etna_lower_alu_impl(nir_function_impl *impl, bool has_new_transcendentals)
+etna_lower_alu_impl(nir_function_impl *impl)
 {
    nir_shader *shader = impl->function->shader;
    bool progress = false;
 
-   nir_builder b = nir_builder_create(impl);
-
-   /* in a seperate loop so we can apply the multiple-uniform logic to the new fmul */
    nir_foreach_block(block, impl) {
       nir_foreach_instr_safe(instr, block) {
          if (instr->type != nir_instr_type_alu)
             continue;
 
          nir_alu_instr *alu = nir_instr_as_alu(instr);
-         /* multiply sin/cos src by constant
-          * TODO: do this earlier (but it breaks const_prop opt)
-          */
-         if (alu->op == nir_op_fsin || alu->op == nir_op_fcos) {
-            b.cursor = nir_before_instr(instr);
-
-            nir_def *imm = has_new_transcendentals ?
-               nir_imm_float(&b, 1.0 / M_PI) :
-               nir_imm_float(&b, 2.0 / M_PI);
-
-            nir_src_rewrite(&alu->src[0].src,
-                            nir_fmul(&b, alu->src[0].src.ssa, imm));
-
-            progress = true;
-         }
 
          /* change transcendental ops to vec2 and insert vec1 mul for the result
           * TODO: do this earlier (but it breaks with optimizations)
           */
-         if (has_new_transcendentals && (
-             alu->op == nir_op_fdiv || alu->op == nir_op_flog2 ||
-             alu->op == nir_op_fsin || alu->op == nir_op_fcos)) {
+         if (alu->op == nir_op_fdiv || alu->op == nir_op_flog2 ||
+             alu->op == nir_op_fsin_pi_etna ||
+             alu->op == nir_op_fcos_pi_etna) {
             nir_def *ssa = &alu->def;
 
             assert(ssa->num_components == 1);
@@ -233,15 +124,51 @@ etna_lower_alu_impl(nir_function_impl *impl, bool has_new_transcendentals)
 }
 
 bool
-etna_lower_alu(nir_shader *shader, bool has_new_transcendentals)
+etna_lower_alu(nir_shader *shader)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      progress |= etna_lower_alu_impl(impl, has_new_transcendentals);
+      progress |= etna_lower_alu_impl(impl);
    }
 
    return progress;
+}
+
+static bool
+lower_sin_cos(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   const struct etna_core_info *info = data;
+   const bool unit_pi =
+      etna_core_has_feature(info, ETNA_FEATURE_HAS_FAST_TRANSCENDENTALS);
+   nir_op op;
+
+   switch (alu->op) {
+   case nir_op_fsin:
+      op = unit_pi ? nir_op_fsin_pi_etna : nir_op_fsin_half_pi_etna;
+      break;
+   case nir_op_fcos:
+      op = unit_pi ? nir_op_fcos_pi_etna : nir_op_fcos_half_pi_etna;
+      break;
+   default:
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&alu->instr);
+   b->fp_math_ctrl = alu->fp_math_ctrl;
+
+   nir_def *src = nir_fmul_imm(b, nir_ssa_for_alu_src(b, alu, 0),
+                               unit_pi ? 1.0 / M_PI : 2.0 / M_PI);
+   nir_def_replace(&alu->def, nir_build_alu1(b, op, src));
+
+   return true;
+}
+
+bool
+etna_nir_lower_sin_cos(nir_shader *shader, const struct etna_core_info *info)
+{
+   return nir_shader_alu_pass(shader, lower_sin_cos,
+                              nir_metadata_control_flow, (void *)info);
 }
 
 static bool

@@ -2,9 +2,9 @@
  * SPDX-License-Identifier: MIT
  *
  * Q-lane carrier US block for the NoPerspective q-lane cell,
- * baked by r300_tcl_bypass_fs_tool --emit=noperspective-q-lane; the paired
- * --check=noperspective-q-lane meson test proves this file regenerates from
- * source.
+ * baked by r300_tcl_bypass_fs_tool --emit=noperspective-q-lane; the retained
+ * RS485M receipts qualify these words. The compiler emits other words for the
+ * same shader, and --check=noperspective-q-lane pins that output.
  */
 
 #ifndef R300_NOPERSPECTIVE_Q_LANE_FS_BLOCK_H

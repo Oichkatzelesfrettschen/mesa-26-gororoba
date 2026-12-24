@@ -34,7 +34,7 @@ option set, matching configs/alternates/5_terakan_norusticl_release_x86_64v1-cla
 - `gallium-drivers=[r600, zink, softpipe, llvmpipe]`
 - `vulkan-drivers=[amd_terascale]`
 - `gallium-rusticl=false`
-- `amd-use-llvm=true`
+- `amd-options=['use-llvm']`
 - `gallium-extra-hud=true`
 - `glx=dri`
 - `buildtype=release`

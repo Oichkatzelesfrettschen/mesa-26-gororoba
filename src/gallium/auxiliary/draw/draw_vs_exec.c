@@ -50,43 +50,24 @@
 DEBUG_GET_ONCE_BOOL_OPTION(draw_nir_force_bridge,
                            "DRAW_NIR_FORCE_BRIDGE", false)
 
-struct exec_vertex_shader {
-   struct draw_vertex_shader base;
-   struct tgsi_exec_machine *machine;
-};
-
-
-static struct exec_vertex_shader *
-exec_vertex_shader(struct draw_vertex_shader *vs)
-{
-   return (struct exec_vertex_shader *)vs;
-}
-
-
 /* Not required for run_linear.
  */
 static void
-vs_exec_prepare(struct draw_vertex_shader *shader,
+vs_exec_prepare(struct draw_vertex_shader *vs,
                 struct draw_context *draw)
 {
-   struct exec_vertex_shader *evs = exec_vertex_shader(shader);
+   struct tgsi_exec_machine *machine = draw->vs.tgsi.machine;
 
    assert(!draw->llvm);
-   /* draw_create_vs_exec assigns every exec_vertex_shader the SAME shared
-    * draw->vs.tgsi.machine, so evs->machine->Tokens holds whichever shader's
-    * tokens last bound it -- possibly a since-destroyed shader's token buffer
-    * whose allocation a later shader's tokens then reused at the same
-    * address.  Comparing that pointer against shader->state.tokens ("avoid
-    * rebinding when possible") reads as a match on that address coincidence
-    * and skips the rebind, leaving mach->SysSemanticToIndex built for the
-    * freed shader's declarations while the current shader's info (e.g.
-    * uses_vertexid) expects its own.  A shader whose system-value read the
-    * stale table never declared reads the -1 sentinel and asserts (or, absent
-    * an assert, silently reads UB).  Always rebind: tgsi_exec_machine_bind_shader
-    * re-parses shader->state.tokens into the shared machine every prepare,
-    * so no stale declaration table can survive a shader that never bound it. */
-   tgsi_exec_machine_bind_shader(evs->machine,
-                                 shader->state.tokens,
+   /* draw_create_vs_exec gives every shader the same draw->vs.tgsi.machine,
+    * so machine->Tokens names whichever shader last bound it, possibly a
+    * destroyed one whose token allocation a later shader reuses at the same
+    * address.  A pointer comparison would then skip the rebind and leave
+    * SysSemanticToIndex built for the freed shader's declarations, so a
+    * system-value read reaches the -1 sentinel.  Rebind on every prepare.
+    */
+   tgsi_exec_machine_bind_shader(machine,
+                                 vs->state.tokens,
                                  draw->vs.tgsi.sampler,
                                  draw->vs.tgsi.image,
                                  draw->vs.tgsi.buffer);
@@ -101,7 +82,7 @@ vs_exec_prepare(struct draw_vertex_shader *shader,
  */
 static void
 vs_exec_run_linear(struct draw_context *draw,
-                   struct draw_vertex_shader *shader,
+                   struct draw_vertex_shader *vs,
                    const float (*input)[4],
                    float (*output)[4],
                    const struct draw_buffer_info *constants,
@@ -110,8 +91,7 @@ vs_exec_run_linear(struct draw_context *draw,
                    unsigned output_stride,
                    const unsigned *fetch_elts)
 {
-   struct exec_vertex_shader *evs = exec_vertex_shader(shader);
-   struct tgsi_exec_machine *machine = evs->machine;
+   struct tgsi_exec_machine *machine = draw->vs.tgsi.machine;
    unsigned int i, j;
    unsigned slot;
    bool clamp_vertex_color = draw->rasterizer->clamp_vertex_color;
@@ -120,7 +100,7 @@ vs_exec_run_linear(struct draw_context *draw,
    tgsi_exec_set_constant_buffers(machine, PIPE_MAX_CONSTANT_BUFFERS,
                                   (const struct tgsi_exec_consts_info *)constants);
 
-   if (shader->info.uses_instanceid) {
+   if (vs->info.uses_instanceid) {
       unsigned i = machine->SysSemanticToIndex[TGSI_SEMANTIC_INSTANCEID];
       assert(i < ARRAY_SIZE(machine->SystemValue));
       for (j = 0; j < TGSI_QUAD_SIZE; j++)
@@ -133,14 +113,14 @@ vs_exec_run_linear(struct draw_context *draw,
     * gl_InstanceIndex (InstanceID + firstInstance) adds this system value to
     * it at the NIR level; supply the addend here the same way vertex_id
     * already gets its basevertex addend from the fetch/start_index path. */
-   if (shader->info.uses_baseinstance) {
+   if (vs->info.uses_baseinstance) {
       unsigned i = machine->SysSemanticToIndex[TGSI_SEMANTIC_BASEINSTANCE];
       assert(i < ARRAY_SIZE(machine->SystemValue));
       for (j = 0; j < TGSI_QUAD_SIZE; j++)
          machine->SystemValue[i].xyzw[0].i[j] = draw->start_instance;
    }
 
-   if (shader->info.uses_drawid) {
+   if (vs->info.uses_drawid) {
       unsigned i = machine->SysSemanticToIndex[TGSI_SEMANTIC_DRAWID];
       assert(i < ARRAY_SIZE(machine->SystemValue));
       for (j = 0; j < TGSI_QUAD_SIZE; j++)
@@ -155,7 +135,7 @@ vs_exec_run_linear(struct draw_context *draw,
       for (j = 0; j < max_vertices; j++) {
 #if 0
          debug_printf("%d) Input vert:\n", i + j);
-         for (slot = 0; slot < shader->info.num_inputs; slot++) {
+         for (slot = 0; slot < vs->info.num_inputs; slot++) {
             debug_printf("\t%d: %f %f %f %f\n", slot,
                          input[slot][0],
                          input[slot][1],
@@ -165,23 +145,23 @@ vs_exec_run_linear(struct draw_context *draw,
 #endif
 	 int basevertex = draw->pt.user.eltSize ? draw->pt.user.eltBias : draw->start_index;
 
-         if (shader->info.uses_vertexid) {
+         if (vs->info.uses_vertexid) {
             unsigned vid = machine->SysSemanticToIndex[TGSI_SEMANTIC_VERTEXID];
             assert(vid < ARRAY_SIZE(machine->SystemValue));
             machine->SystemValue[vid].xyzw[0].i[j] = fetch_elts ? fetch_elts[i + j] : (i + j + basevertex);
          }
-         if (shader->info.uses_basevertex) {
+         if (vs->info.uses_basevertex) {
             unsigned vid = machine->SysSemanticToIndex[TGSI_SEMANTIC_BASEVERTEX];
             assert(vid < ARRAY_SIZE(machine->SystemValue));
             machine->SystemValue[vid].xyzw[0].i[j] = basevertex;
          }
-         if (shader->info.uses_vertexid_nobase) {
+         if (vs->info.uses_vertexid_nobase) {
             unsigned vid = machine->SysSemanticToIndex[TGSI_SEMANTIC_VERTEXID_NOBASE];
             assert(vid < ARRAY_SIZE(machine->SystemValue));
             machine->SystemValue[vid].xyzw[0].i[j] = fetch_elts ? (fetch_elts[i + j] - basevertex) : (i + j);
          }
 
-         for (slot = 0; slot < shader->info.num_inputs; slot++) {
+         for (slot = 0; slot < vs->info.num_inputs; slot++) {
 #if 0
             assert(!util_is_inf_or_nan(input[slot][0]));
             assert(!util_is_inf_or_nan(input[slot][1]));
@@ -204,8 +184,8 @@ vs_exec_run_linear(struct draw_context *draw,
       /* Unswizzle all output results.
        */
       for (j = 0; j < max_vertices; j++) {
-         for (slot = 0; slot < shader->info.num_outputs; slot++) {
-            enum tgsi_semantic name = shader->info.output_semantic_name[slot];
+         for (slot = 0; slot < vs->info.num_outputs; slot++) {
+            enum tgsi_semantic name = vs->info.output_semantic_name[slot];
             if (clamp_vertex_color &&
                 (name == TGSI_SEMANTIC_COLOR || name == TGSI_SEMANTIC_BCOLOR)) {
                output[slot][0] = SATURATE(machine->Outputs[slot].xyzw[0].f[j]);
@@ -222,7 +202,7 @@ vs_exec_run_linear(struct draw_context *draw,
 
 #if 0
          debug_printf("%d) Post xform vert:\n", i + j);
-         for (slot = 0; slot < shader->info.num_outputs; slot++) {
+         for (slot = 0; slot < vs->info.num_outputs; slot++) {
             debug_printf("\t%d: %f %f %f %f\n", slot,
                          output[slot][0],
                          output[slot][1],
@@ -269,7 +249,7 @@ draw_create_vs_exec(struct draw_context *draw,
          return draw_create_vs_nir(draw, state);
    }
 
-   struct exec_vertex_shader *vs = CALLOC_STRUCT(exec_vertex_shader);
+   struct draw_vertex_shader *vs = CALLOC_STRUCT(draw_vertex_shader);
 
    if (!vs)
       return NULL;
@@ -279,28 +259,27 @@ draw_create_vs_exec(struct draw_context *draw,
          fprintf(stderr, "draw_vs_bridge nir_to_tgsi shader=%s\n",
                  ((nir_shader *)state->ir.nir)->info.name
                     ? ((nir_shader *)state->ir.nir)->info.name : "-");
-      vs->base.state.type = PIPE_SHADER_IR_TGSI;
-      vs->base.state.tokens = nir_to_tgsi(state->ir.nir, draw->pipe->screen);
+      vs->state.type = PIPE_SHADER_IR_TGSI;
+      vs->state.tokens = nir_to_tgsi(state->ir.nir, draw->pipe->screen);
    } else {
       assert(state->type == PIPE_SHADER_IR_TGSI);
-      vs->base.state.type = state->type;
+      vs->state.type = state->type;
 
       /* we need to keep a local copy of the tokens */
-      vs->base.state.tokens = tgsi_dup_tokens(state->tokens);
-      if (!vs->base.state.tokens) {
+      vs->state.tokens = tgsi_dup_tokens(state->tokens);
+      if (!vs->state.tokens) {
          FREE(vs);
          return NULL;
       }
    }
 
-   tgsi_scan_shader(vs->base.state.tokens, &vs->base.info);
+   tgsi_scan_shader(vs->state.tokens, &vs->info);
 
-   vs->base.state.stream_output = state->stream_output;
-   vs->base.prepare = vs_exec_prepare;
-   vs->base.run_linear = vs_exec_run_linear;
-   vs->base.delete = vs_exec_delete;
-   vs->base.create_variant = draw_vs_create_variant_generic;
-   vs->machine = draw->vs.tgsi.machine;
+   vs->state.stream_output = state->stream_output;
+   vs->prepare = vs_exec_prepare;
+   vs->run_linear = vs_exec_run_linear;
+   vs->delete = vs_exec_delete;
+   vs->create_variant = draw_vs_create_variant_generic;
 
-   return &vs->base;
+   return vs;
 }

@@ -35,6 +35,7 @@
 
 struct radv_image_view;
 struct radv_cmd_stream;
+struct ac_devdriver_server;
 
 enum radv_dispatch_table {
    RADV_DEVICE_DISPATCH_TABLE,
@@ -84,9 +85,10 @@ struct radv_meta_state {
     */
    mtx_t mtx;
 
+   /* Memory of MSRTSS transient images shared by suspended render passes, protected by mtx. */
+   struct util_dynarray msrtss_transient_memory;
+
    struct {
-      struct radix_sort_vk *radix_sort_64;
-      struct radix_sort_vk *radix_sort_96;
       struct vk_acceleration_structure_build_ops build_ops;
       struct vk_acceleration_structure_build_args build_args;
    } accel_struct_build;
@@ -151,10 +153,8 @@ struct radv_device {
 
    struct radv_meta_state meta_state;
 
-   struct radv_queue *queues[RADV_MAX_QUEUE_FAMILIES];
-   struct radv_queue *queues_protected[RADV_MAX_QUEUE_FAMILIES];
-   int queue_count[RADV_MAX_QUEUE_FAMILIES];
-   int queue_count_protected[RADV_MAX_QUEUE_FAMILIES];
+   struct radv_queue *queues;
+   uint32_t queue_count;
 
    bool pbb_allowed;
    uint32_t scratch_waves;
@@ -180,25 +180,14 @@ struct radv_device {
    /* Whether to keep shader debug info, for debugging. */
    bool keep_shader_info;
 
+   bool debug_after_draw;
+
    /* Backup in-memory cache to be used if the app doesn't provide one */
    struct vk_pipeline_cache *mem_cache;
 
-   struct list_head shader_arenas;
-   struct hash_table_u64 *capture_replay_arena_vas;
-   unsigned shader_arena_shift;
-   uint8_t shader_free_list_mask;
-   struct radv_shader_free_list shader_free_list;
-   struct radv_shader_free_list capture_replay_free_list;
-   struct list_head shader_block_obj_pool;
-   mtx_t shader_arena_mutex;
+   struct radv_shader_arenas shader_arenas;
 
-   mtx_t shader_upload_hw_ctx_mutex;
-   struct radeon_winsys_ctx *shader_upload_hw_ctx;
-   VkSemaphore shader_upload_sem;
-   uint64_t shader_upload_seq;
-   struct list_head shader_dma_submissions;
-   mtx_t shader_dma_submission_list_mutex;
-   cnd_t shader_dma_submission_list_cond;
+   struct radv_shader_upload shader_upload;
 
    /* Whether to DMA shaders to invisible VRAM or to upload directly through BAR. */
    bool shader_use_invisible_vram;
@@ -215,6 +204,9 @@ struct radv_device {
    struct ac_sqtt sqtt;
    bool sqtt_enabled;
    bool sqtt_triggered;
+
+   simple_mtx_t sqtt_correlations_mtx;
+   struct hash_table_u64 *sqtt_correlations; /* API PSO hash -> set of correlated code objects */
 
    VkCommandBuffer sqtt_start_cmdbuf[2];
    VkCommandBuffer sqtt_stop_cmdbuf[2];
@@ -288,7 +280,9 @@ struct radv_device {
    /* Whether per-vertex VRS is forced. */
    bool force_vrs_enabled;
 
-   simple_mtx_t pstate_mtx;
+   mtx_t pstate_mtx;
+   cnd_t pstate_cond;
+   bool pstate_pending;
    unsigned pstate_cnt;
 
    /* BO to contain some performance counter helpers:
@@ -329,6 +323,18 @@ struct radv_device {
       struct u_trace_context *context;
       simple_mtx_t lock;
    } utrace;
+
+   struct {
+      simple_mtx_t mtx;
+      bool fault_addr_reported;
+      bool shader_abort_reported;
+      bool device_lost_reported;
+   } fault;
+
+   uint32_t memory_types_allowed;
+
+   /* DevDriver server for RDP/RGP integration */
+   struct ac_devdriver_server *devdriver;
 };
 
 VK_DEFINE_HANDLE_CASTS(radv_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -366,16 +372,18 @@ void radv_emit_default_sample_locations(const struct radv_physical_device *pdev,
 void radv_gfx11_set_db_render_control(const struct radv_device *device, unsigned num_samples,
                                       unsigned *db_render_control);
 
-bool radv_device_set_pstate(struct radv_device *device, bool enable);
+VkResult radv_device_set_pstate(struct radv_device *device, bool enable, uint64_t timeout);
 
-bool radv_device_acquire_performance_counters(struct radv_device *device);
+VkResult radv_device_acquire_performance_counters(struct radv_device *device, uint64_t timeout);
 
 void radv_device_release_performance_counters(struct radv_device *device);
-
-bool radv_device_should_clear_vram(const struct radv_device *device);
 
 VkResult radv_device_init_utrace(struct radv_device *device);
 
 void radv_device_finish_utrace(struct radv_device *device);
+
+VkResult radv_device_init_anti_lag(struct radv_device *device);
+
+void radv_device_finish_anti_lag(struct radv_device *device);
 
 #endif /* RADV_DEVICE_H */

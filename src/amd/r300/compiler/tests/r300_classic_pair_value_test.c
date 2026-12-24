@@ -786,6 +786,11 @@ eval_normal_program(struct normal_eval *e, struct radeon_compiler *c)
       case RC_OPCODE_MAD:
          for (unsigned ch = 0; ch < 4; ch++) r[ch] = s[0][ch] * s[1][ch] + s[2][ch];
          break;
+      case RC_OPCODE_DP2A: {
+         const float d = s[0][0] * s[1][0] + s[0][1] * s[1][1] + s[2][2];
+         for (unsigned ch = 0; ch < 4; ch++) r[ch] = d;
+         break;
+      }
       case RC_OPCODE_DP3: {
          const float d = s[0][0] * s[1][0] + s[0][1] * s[1][1] + s[0][2] * s[1][2];
          for (unsigned ch = 0; ch < 4; ch++) r[ch] = d;

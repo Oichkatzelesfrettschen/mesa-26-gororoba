@@ -16,6 +16,7 @@
 
 #include "ac_vcn_enc.h"
 #include "radv_constants.h"
+#include "radv_drirc.h"
 #include "radv_instance.h"
 #include "radv_queue.h"
 #include "radv_radeon_winsys.h"
@@ -60,11 +61,15 @@ enum radv_video_enc_hw_ver {
  *
  * - full: Disable HiZ/HiS at draw time when required to prevent the issue to happen. This solution
  *   should be completely safe but it might decrease performance in some cases.
+ *
+ * - full_rez: Disable HiZ/HiS like full and force the fragment Z-order to early-Z-then-ReZ to recover
+ *   some of the early-Z rejection lost by disabling HiZ.
  */
 enum radv_gfx12_hiz_wa {
    RADV_GFX12_HIZ_WA_DISABLED,
    RADV_GFX12_HIZ_WA_PARTIAL,
    RADV_GFX12_HIZ_WA_FULL,
+   RADV_GFX12_HIZ_WA_FULL_REZ,
 };
 
 enum radv_drm_device_type {
@@ -122,6 +127,9 @@ struct radv_physical_device {
    /* Whether to inline the compute dispatch size in user sgprs. */
    bool load_grid_size_from_user_sgpr;
 
+   /* Whether DGC can use PKT3_EXECUTE_INDIRECT_V2 instead of the compute shader path. */
+   bool use_dgc_eiv2;
+
    /* Number of threads per wave. */
    uint8_t ps_wave_size;
    uint8_t cs_wave_size;
@@ -150,6 +158,9 @@ struct radv_physical_device {
 
    /* Bitmask of memory types that are protected. */
    uint32_t memory_types_protected;
+
+   /* Bitmask of memory types that are device coherent. */
+   uint32_t memory_types_device_coherent;
 
 #ifndef _WIN32
    int available_nodes;
@@ -206,11 +217,15 @@ struct radv_physical_device {
    /* Cached device used to query heap info. */
    simple_mtx_t drm_device_mtx;
    ac_drm_device *drm_device;
+
+   struct radv_drirc drirc;
 };
 
 VK_DEFINE_HANDLE_CASTS(radv_physical_device, vk.base, VkPhysicalDevice, VK_OBJECT_TYPE_PHYSICAL_DEVICE)
 
 bool radv_sparse_enabled(const struct radv_physical_device *pdev);
+
+bool radv_msrtss_enabled(const struct radv_physical_device *pdev);
 
 static inline struct radv_instance *
 radv_physical_device_instance(const struct radv_physical_device *pdev)
@@ -223,15 +238,24 @@ radv_dedicated_sparse_queue_enabled(const struct radv_physical_device *pdev)
 {
    /* Dedicated sparse queue requires VK_QUEUE_SUBMIT_MODE_THREADED, which is incompatible with
     * VK_DEVICE_TIMELINE_MODE_EMULATED. */
-   return pdev->info.has_timeline_syncobj &&
-          radv_sparse_enabled(pdev);
+   return pdev->info.has_timeline_syncobj && radv_sparse_enabled(pdev);
 }
 
 static inline bool
 radv_has_shader_buffer_float_minmax(const struct radv_physical_device *pdev, unsigned bitsize)
 {
    return (pdev->info.gfx_level <= GFX7 && !pdev->use_llvm) || pdev->info.gfx_level == GFX10 ||
-          pdev->info.gfx_level == GFX10_3 || (pdev->info.gfx_level >= GFX11 && bitsize == 32);
+          pdev->info.gfx_level == GFX10_3 || (pdev->info.gfx_level >= GFX11 && bitsize == 32) ||
+          pdev->info.gfx_level >= GFX13;
+}
+
+static inline bool
+radv_use_vm_pad_1page(const struct radv_physical_device *pdev)
+{
+   const struct radv_instance *instance = radv_physical_device_instance(pdev);
+
+   return (pdev->info.compiler_info.has_smem_oob_access_bug && !RADV_DEBUG(instance, NO_SMEM_MITIGATION)) ||
+          pdev->info.has_smem_partial_oob_access_bug;
 }
 
 static inline bool
@@ -268,14 +292,14 @@ bool radv_use_bvh8(const struct radv_physical_device *pdev);
 
 bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
 
-bool radv_are_dcc_stores_disabled(const struct radv_physical_device *pdev);
-
-bool radv_are_dcc_mips_disabled(const struct radv_physical_device *pdev);
-
 VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device,
                                     struct vk_physical_device **out);
 
 void radv_physical_device_destroy(struct vk_physical_device *vk_pdev);
+
+bool radv_graphics_queue_enabled(const struct radv_physical_device *pdev);
+
+bool radv_emulated_graphics_queue_enabled(const struct radv_physical_device *pdev);
 
 bool radv_transfer_queue_enabled(const struct radv_physical_device *pdev);
 
@@ -285,11 +309,19 @@ bool radv_spm_trace_enabled(const struct radv_physical_device *pdev);
 
 bool radv_tmz_enabled(const struct radv_physical_device *pdev);
 
+bool radv_is_rt_wave64_enabled(const struct radv_physical_device *pdev);
+
 static inline uint32_t
 radv_get_sampled_image_desc_size(const struct radv_physical_device *pdev)
 {
    /* Main descriptor + FMASK desccriptor if needed. */
    return 32 + (pdev->use_fmask || pdev->force_64_byte_sampled_image ? 32 : 0);
+}
+
+static inline uint32_t
+radv_get_texel_buffer_desc_size(const struct radv_physical_device *pdev)
+{
+   return pdev->info.gfx_level >= GFX13 ? RADV_TEXEL_BUFFER_DESC_SIZE_GFX13 : RADV_BUFFER_DESC_SIZE;
 }
 
 static inline uint32_t

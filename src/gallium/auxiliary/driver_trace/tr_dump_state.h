@@ -29,7 +29,6 @@
 #define TR_DUMP_STATE_H_
 
 #include "pipe/p_state.h"
-#include "pipe/p_shader_tokens.h"
 #include "pipe/p_video_codec.h"
 
 struct winsys_handle;
@@ -59,8 +58,6 @@ void trace_dump_viewport_state(const struct pipe_viewport_state *state);
 void trace_dump_scissor_state(const struct pipe_scissor_state *state);
 
 void trace_dump_clip_state(const struct pipe_clip_state *state);
-
-void trace_dump_token(const struct tgsi_token *token);
 
 void trace_dump_shader_state(const struct pipe_shader_state *state);
 

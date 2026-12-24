@@ -177,8 +177,6 @@ BEGIN_TEST(optimize.output_modifiers)
    program->next_fp_mode.denorm32 = fp_denorm_keep;
    program->next_fp_mode.denorm16_64 = fp_denorm_flush;
    bld.reset(program->create_and_insert_block());
-   program->blocks[0].linear_succs.push_back(1);
-   program->blocks[0].logical_succs.push_back(1);
    program->blocks[1].linear_preds.push_back(0);
    program->blocks[1].logical_preds.push_back(0);
 
@@ -199,8 +197,6 @@ BEGIN_TEST(optimize.output_modifiers)
    program->next_fp_mode.denorm32 = fp_denorm_flush;
    program->next_fp_mode.denorm16_64 = fp_denorm_keep;
    bld.reset(program->create_and_insert_block());
-   program->blocks[1].linear_succs.push_back(2);
-   program->blocks[1].logical_succs.push_back(2);
    program->blocks[2].linear_preds.push_back(1);
    program->blocks[2].logical_preds.push_back(1);
 
@@ -224,8 +220,6 @@ BEGIN_TEST(optimize.output_modifiers)
    program->next_fp_mode.denorm16_64 = fp_denorm_flush;
    bld.reset(program->create_and_insert_block());
    bld.is_sz_preserve = true;
-   program->blocks[2].linear_succs.push_back(3);
-   program->blocks[2].logical_succs.push_back(3);
    program->blocks[3].linear_preds.push_back(2);
    program->blocks[3].logical_preds.push_back(2);
 
@@ -1727,8 +1721,6 @@ BEGIN_TEST(optimize.fmamix_two_literals)
       //! /* logical preds: BB0, / linear preds: BB0, / kind: uniform, */
       program->next_fp_mode.denorm16_64 = fp_denorm_flush;
       bld.reset(program->create_and_insert_block());
-      program->blocks[0].linear_succs.push_back(1);
-      program->blocks[0].logical_succs.push_back(1);
       program->blocks[1].linear_preds.push_back(0);
       program->blocks[1].logical_preds.push_back(0);
 
@@ -1999,66 +1991,109 @@ BEGIN_TEST(optimize.s_pack)
    finish_opt_test();
 END_TEST
 
+BEGIN_TEST(optimize.s_pack_shift_const)
+   for (unsigned i = GFX9; i <= GFX11; i++) {
+      //>> s1: %a:s[0], s1: %b:s[1] = p_startpgm
+      if (!setup_cs("s1 s1", (amd_gfx_level)i))
+         continue;
+
+      Temp hi = bld.pseudo(aco_opcode::p_extract, bld.def(s1), bld.def(s1, scc), inputs[1],
+                           Operand::c32(1), Operand::c32(16u), Operand::c32(false));
+
+      /* Before GFX11 there is no s_pack_hl, but a constant second operand can be
+       * shifted into the high half in order to use s_pack_hh instead.
+       */
+      //~gfx(9|10_3|10)! s1: %res0 = s_pack_hh_b32_b16 %b, 0x12340000
+      //~gfx11! s1: %res0 = s_pack_hl_b32_b16 %b, 0x1234
+      //! p_unit_test 0, %res0
+      writeout(0, bld.sop2(aco_opcode::s_pack_ll_b32_b16, bld.def(s1), hi, Operand::c32(0x1234u)));
+
+      hi = bld.pseudo(aco_opcode::p_extract, bld.def(s1), bld.def(s1, scc), inputs[1],
+                      Operand::c32(1), Operand::c32(16u), Operand::c32(false));
+
+      /* A non-constant second operand can't be shifted. */
+      //~gfx(9|10_3|10)! s1: %hi1, s1: %_:scc = p_extract %b, 1, 16, 0
+      //~gfx(9|10_3|10)! s1: %res1 = s_pack_ll_b32_b16 %hi1, %a
+      //~gfx11! s1: %res1 = s_pack_hl_b32_b16 %b, %a
+      //! p_unit_test 1, %res1
+      writeout(1, bld.sop2(aco_opcode::s_pack_ll_b32_b16, bld.def(s1), hi, inputs[0]));
+
+      finish_opt_test();
+   }
+END_TEST
+
 BEGIN_TEST(optimizer.trans_inline_constant)
-   if (!setup_cs("", GFX12))
-      return;
+   for (amd_gfx_level gfx : {GFX12, GFX13}) {
+      if (!setup_cs("", gfx))
+         continue;
 
-   //>> s1: %res0 = v_s_rcp_f32 1.0
-   //! p_unit_test 0, %res0
-   writeout(0, bld.vop3(aco_opcode::v_s_rcp_f32, bld.def(s1), bld.copy(bld.def(s1), Operand::c32(0x3f800000))));
+      //>> s1: %res0 = v_s_rcp_f32 1.0
+      //! p_unit_test 0, %res0
+      writeout(0, bld.vop3(aco_opcode::v_s_rcp_f32, bld.def(s1),
+                           bld.copy(bld.def(s1), Operand::c32(0x3f800000))));
 
-   //! s1: %res1 = v_s_rcp_f32 0x3c00
-   //! p_unit_test 1, %res1
-   writeout(1, bld.vop3(aco_opcode::v_s_rcp_f32, bld.def(s1), bld.copy(bld.def(s1), Operand::c32(0x3c00))));
+      //! s1: %res1 = v_s_rcp_f32 0x3c00
+      //! p_unit_test 1, %res1
+      writeout(1, bld.vop3(aco_opcode::v_s_rcp_f32, bld.def(s1),
+                           bld.copy(bld.def(s1), Operand::c32(0x3c00))));
 
-   //! s1: %tmp2 = p_parallelcopy 1.0
-   //! s1: %res2 = v_s_rcp_f16 %tmp2
-   //! p_unit_test 2, %res2
-   writeout(2, bld.vop3(aco_opcode::v_s_rcp_f16, bld.def(s1), bld.copy(bld.def(s1), Operand::c32(0x3f800000))));
+      //! s1: %tmp2 = p_parallelcopy 1.0
+      //! s1: %res2 = v_s_rcp_f16 %tmp2
+      //! p_unit_test 2, %res2
+      writeout(2, bld.vop3(aco_opcode::v_s_rcp_f16, bld.def(s1),
+                           bld.copy(bld.def(s1), Operand::c32(0x3f800000))));
 
-   //! s1: %tmp3 = p_parallelcopy 0x3c00
-   //! s1: %res3 = v_s_rcp_f16 %tmp3
-   //! p_unit_test 3, %res3
-   writeout(3, bld.vop3(aco_opcode::v_s_rcp_f16, bld.def(s1), bld.copy(bld.def(s1), Operand::c32(0x3c00))));
+      //! s1: %tmp3 = p_parallelcopy 0x3c00
+      //! s1: %res3 = v_s_rcp_f16 %tmp3
+      //! p_unit_test 3, %res3
+      writeout(3, bld.vop3(aco_opcode::v_s_rcp_f16, bld.def(s1),
+                           bld.copy(bld.def(s1), Operand::c32(0x3c00))));
 
-   //! v1: %res4 = v_rcp_f32 1.0
-   //! p_unit_test 4, %res4
-   writeout(4, bld.vop1(aco_opcode::v_rcp_f32, bld.def(v1), bld.copy(bld.def(s1), Operand::c32(0x3f800000))));
+      //! v1: %res4 = v_rcp_f32 1.0
+      //! p_unit_test 4, %res4
+      writeout(4, bld.vop1(aco_opcode::v_rcp_f32, bld.def(v1),
+                           bld.copy(bld.def(s1), Operand::c32(0x3f800000))));
 
-   //! v1: %res5 = v_rcp_f32 0x3c00
-   //! p_unit_test 5, %res5
-   writeout(5, bld.vop1(aco_opcode::v_rcp_f32, bld.def(v1), bld.copy(bld.def(s1), Operand::c32(0x3c00))));
+      //! v1: %res5 = v_rcp_f32 0x3c00
+      //! p_unit_test 5, %res5
+      writeout(5, bld.vop1(aco_opcode::v_rcp_f32, bld.def(v1),
+                           bld.copy(bld.def(s1), Operand::c32(0x3c00))));
 
-   //! v2b: %res6 = v_rcp_f16 0
-   //! p_unit_test 6, %res6
-   writeout(6, bld.vop1(aco_opcode::v_rcp_f16, bld.def(v2b), bld.copy(bld.def(s1), Operand::c32(0x3f800000))));
+      //! v2b: %res6 = v_rcp_f16 0
+      //! p_unit_test 6, %res6
+      writeout(6, bld.vop1(aco_opcode::v_rcp_f16, bld.def(v2b),
+                           bld.copy(bld.def(s1), Operand::c32(0x3f800000))));
 
-   //! v2b: %res7 = v_rcp_f16 1.0
-   //! p_unit_test 7, %res7
-   writeout(7, bld.vop1(aco_opcode::v_rcp_f16, bld.def(v2b), bld.copy(bld.def(s1), Operand::c32(0x3c00))));
+      //! v2b: %res7 = v_rcp_f16 1.0
+      //! p_unit_test 7, %res7
+      writeout(7, bld.vop1(aco_opcode::v_rcp_f16, bld.def(v2b),
+                           bld.copy(bld.def(s1), Operand::c32(0x3c00))));
 
-   finish_opt_test();
+      finish_opt_test();
+   }
 END_TEST
 
 BEGIN_TEST(optimizer.trans_omod)
-   //>> s1: %a:s[0] = p_startpgm
-   if (!setup_cs("s1", GFX12))
-      return;
+   for (amd_gfx_level gfx : {GFX12, GFX13}) {
+      //>> s1: %a:s[0] = p_startpgm
+      if (!setup_cs("s1", gfx))
+         continue;
 
-   //! s1: %tmp0 = v_s_log_f32 %a
-   //! v1: %res = v_mul_legacy_f32 %tmp0, 0.5
-   //! p_unit_test 0, %res
-   Temp dst = bld.vop3(aco_opcode::v_s_log_f32, bld.def(s1), inputs[0]);
-   writeout(0, bld.vop2(aco_opcode::v_mul_legacy_f32, bld.def(v1), dst,
-                        bld.copy(bld.def(v1), Operand::c32(0x3f000000))));
+      //! s1: %tmp0 = v_s_log_f32 %a
+      //! v1: %res = v_mul_legacy_f32 %tmp0, 0.5
+      //! p_unit_test 0, %res
+      Temp dst = bld.vop3(aco_opcode::v_s_log_f32, bld.def(s1), inputs[0]);
+      writeout(0, bld.vop2(aco_opcode::v_mul_legacy_f32, bld.def(v1), dst,
+                           bld.copy(bld.def(v1), Operand::c32(0x3f000000))));
 
-   //! s1: %res1 = v_s_rcp_f32 -%a *0.5
-   //! p_unit_test 1, %res1
-   dst = bld.vop3(aco_opcode::v_s_rcp_f32, bld.def(s1), inputs[0]);
-   writeout(1, bld.sop2(aco_opcode::s_mul_f32, bld.def(s1), dst,
-                        bld.copy(bld.def(s1), Operand::c32(0xbf000000))));
+      //! s1: %res1 = v_s_rcp_f32 -%a *0.5
+      //! p_unit_test 1, %res1
+      dst = bld.vop3(aco_opcode::v_s_rcp_f32, bld.def(s1), inputs[0]);
+      writeout(1, bld.sop2(aco_opcode::s_mul_f32, bld.def(s1), dst,
+                           bld.copy(bld.def(s1), Operand::c32(0xbf000000))));
 
-   finish_opt_test();
+      finish_opt_test();
+   }
 END_TEST
 
 BEGIN_TEST(optimizer.pk_clamp_fma_mix)
@@ -2332,6 +2367,30 @@ cvt_pk_rtz(Definition def, Builder::Op op1, Builder::Op op2)
       return bld.vop2(aco_opcode::v_cvt_pkrtz_f16_f32, def, op1, op2);
 }
 
+BEGIN_TEST(optimize.vinterp_inreg_pkrtz)
+   //>> v1: %a:v[0], v1: %b:v[1], v1: %c:v[2] = p_startpgm
+   if (!setup_cs("v1 v1 v1", GFX11))
+      return;
+
+   //! v2b: %res0 = p_v_fma_mixlo_f16_rtz %a, %b, %c quad_perm:[2,2,2,2] fi
+   //! p_unit_test 0, %res0
+   Temp tmp = bld.vinterp_inreg(aco_opcode::v_interp_p2_f32_inreg, bld.def(v1), inputs[0],
+                              inputs[1], inputs[2]);
+   writeout(0, cvt_pk_rtz(bld.def(v2b), tmp, tmp));
+
+   //! v2b: %lo = p_v_fma_mixlo_f16_rtz %a, %b, %c quad_perm:[2,2,2,2] fi
+   //! v2b: %hi = p_v_fma_mixlo_f16_rtz %b, %c, %a quad_perm:[2,2,2,2] fi
+   //! v1: %res1 = p_create_vector %lo, %hi
+   //! p_unit_test 1, %res1
+   Temp lo = bld.vinterp_inreg(aco_opcode::v_interp_p2_f32_inreg, bld.def(v1), inputs[0],
+                             inputs[1], inputs[2]);
+   Temp hi = bld.vinterp_inreg(aco_opcode::v_interp_p2_f32_inreg, bld.def(v1), inputs[1],
+                             inputs[2], inputs[0]);
+   writeout(1, cvt_pk_rtz(bld.def(v1), lo, hi));
+
+   finish_opt_test();
+END_TEST
+
 BEGIN_TEST(optimizer.pk_mul_pk_cvt)
    for (unsigned i = GFX9; i <= GFX10; i++) {
       //>> v1: %a:v[0],  v1: %b:v[1] = p_startpgm
@@ -2398,6 +2457,84 @@ BEGIN_TEST(optimizer.dotc_dpp)
    dpp = bld.vop1_dpp(aco_opcode::v_mov_b32, bld.def(v1), a, dpp_row_mirror);
    Temp dot4 = bld.vop3p(aco_opcode::v_dot4_i32_i8, bld.def(v1), dpp, b, d, 0x0, 0x7);
    writeout(1, dot4);
+
+   finish_opt_test();
+END_TEST
+
+BEGIN_TEST(optimizer.smem_buffer_align)
+   //>>  s4: %a:s[0-3],  s1: %b:s[4] = p_startpgm
+   if (!setup_cs("s4 s1", GFX10_3))
+      return;
+
+   Temp a = inputs[0];
+   Temp b = inputs[1];
+
+   //! s1: %load0 = s_buffer_load_dword %a, %b
+   //! p_unit_test 0, %load0
+   Temp address0 =
+      bld.sop2(aco_opcode::s_and_b32, bld.def(s1), bld.def(s1, scc), b, Operand::c32(-4));
+   Temp load0 = bld.smem(aco_opcode::s_buffer_load_dword, bld.def(s1), a, address0);
+   writeout(0, load0);
+
+   //! s1: %address1,  s1: %_:scc = s_and_b32 %b, -8
+   //! s1: %load1 = s_buffer_load_dword %a, %address1
+   //! p_unit_test 1, %load1
+   Temp address1 =
+      bld.sop2(aco_opcode::s_and_b32, bld.def(s1), bld.def(s1, scc), b, Operand::c32(-8));
+   Temp load1 = bld.smem(aco_opcode::s_buffer_load_dword, bld.def(s1), a, address1);
+   writeout(1, load1);
+
+   finish_opt_test();
+END_TEST
+
+BEGIN_TEST(optimizer.cndmask_invert_cond)
+   //>>  v1: %a:v[0],  v1: %b:v[1],  v1: %c:v[2],  v1: %d:v[3] = p_startpgm
+   if (!setup_cs("v1 v1 v1 v1", GFX10_3))
+      return;
+
+   Temp a = inputs[0];
+   Temp b = inputs[1];
+   Temp c = inputs[2];
+   Temp d = inputs[3];
+
+   //! s2: %cond0 = v_cmp_lg_i32 %a, %b
+   //! v1: %bcsel0 = v_cndmask_b32 %d, %c, %cond0:vcc row_mirror bound_ctrl:1 fi
+   //! v1: %bcsel1 = v_cndmask_b32 %d, 0, %cond0
+   //! p_unit_test 0, %bcsel0
+   //! p_unit_test 1, %bcsel1
+   Temp cond0 = bld.vopc(aco_opcode::v_cmp_eq_i32, bld.def(bld.lm), a, b);
+   Temp dpp0 = bld.vop1_dpp(aco_opcode::v_mov_b32, bld.def(v1), d, dpp_row_mirror);
+   Temp bcsel0 = bld.vop2(aco_opcode::v_cndmask_b32, bld.def(v1), c, dpp0, cond0);
+   Temp bcsel1 = bld.vop2(aco_opcode::v_cndmask_b32, bld.def(v1), Operand::c32(0), d, cond0);
+   writeout(0, bcsel0);
+   writeout(1, bcsel1);
+
+   //! s2: %cond1 = v_cmp_lt_i32 %a, %b
+   //! v1: %bcsel2 = v_cndmask_b32 %d, %c, %cond1:vcc row_mirror bound_ctrl:1 fi
+   //! v1: %bcsel3 = v_cndmask_b32 %d, 0, %cond1
+   //! p_unit_test 2, %bcsel2
+   //! p_unit_test 3, %bcsel3
+   Temp cond1 = bld.vopc(aco_opcode::v_cmp_lt_i32, bld.def(bld.lm), a, b);
+   Temp dpp1 = bld.vop1_dpp(aco_opcode::v_mov_b32, bld.def(v1), d, dpp_row_mirror);
+   Temp bcsel2 = bld.vop2(aco_opcode::v_cndmask_b32, bld.def(v1), dpp1, c, cond1);
+   Temp bcsel3 = bld.vop2_e64(aco_opcode::v_cndmask_b32, bld.def(v1), d, Operand::c32(0), cond1);
+   writeout(2, bcsel2);
+   writeout(3, bcsel3);
+
+   //! s2: %cond2 = v_cmp_neq_f32 %a, %b
+   //! v1: %bcsel4 = v_cndmask_b32 0, %d, %cond2
+   //! p_unit_test 4, %bcsel4
+   Temp cond2 = bld.vopc(aco_opcode::v_cmp_eq_f32, bld.def(bld.lm), a, b);
+   Temp bcsel4 = bld.vop2_e64(aco_opcode::v_cndmask_b32, bld.def(v1), d, Operand::c32(0), cond2);
+   writeout(4, bcsel4);
+
+   //! s2: %cond3 = v_cmp_neq_f16 %a, %b
+   //! v1: %bcsel5 = v_cndmask_b32 0x70ad, %d, %cond3
+   //! p_unit_test 5, %bcsel5
+   Temp cond3 = bld.vopc(aco_opcode::v_cmp_eq_f16, bld.def(bld.lm), a, b);
+   Temp literal = bld.copy(bld.def(v1), Operand::c32(0x70AD));
+   Temp bcsel5 = bld.vop2(aco_opcode::v_cndmask_b32, bld.def(v1), d, literal, cond3);
+   writeout(5, bcsel5);
 
    finish_opt_test();
 END_TEST

@@ -27,14 +27,15 @@ import pathlib
 import re
 import subprocess
 import typing
+from dataclasses import asdict, dataclass
+from functools import cached_property
 
-import attr
 from packaging.version import Version
 
 if typing.TYPE_CHECKING:
-    from .ui import UI
-
     import typing_extensions
+
+    from .ui import UI
 
     class CommitDict(typing_extensions.TypedDict):
 
@@ -42,16 +43,15 @@ if typing.TYPE_CHECKING:
         description: str
         nominated: bool
         nomination_type: int
-        resolution: typing.Optional[int]
-        main_sha: typing.Optional[str]
-        because_sha: typing.Optional[str]
-        notes: typing.Optional[str] = attr.ib(None)
+        resolution: int | None
+        main_sha: str | None
+        because_sha: str | None
+        notes: str | None
 
 IS_FIX = re.compile(r'^\s*fixes:\s*([a-f0-9]{6,40})', flags=re.MULTILINE | re.IGNORECASE)
 # FIXME: I dislike the duplication in this regex, but I couldn't get it to work otherwise
 IS_CC = re.compile(r'^\s*cc:\s*["\']?([0-9]{2}\.[0-9])?["\']?\s*["\']?([0-9]{2}\.[0-9])?["\']?\s*\<?mesa-stable',
                    flags=re.MULTILINE | re.IGNORECASE)
-IS_REVERT = re.compile(r'This reverts commit ([0-9a-f]{40})')
 IS_BACKPORT = re.compile(r'^\s*backport-to:\s*(?:(\d{2}\.\d),?\s*(\d{2}\.\d)?|(\*))',
                          flags=re.MULTILINE | re.IGNORECASE)
 
@@ -75,7 +75,7 @@ class NominationType(enum.Enum):
     NONE = 0
     CC = 1
     FIXES = 2
-    REVERT = 3
+    # REVERT = 3
     BACKPORT = 4
 
 
@@ -116,20 +116,20 @@ async def commit_state(*, amend: bool = False, message: str = 'Update') -> bool:
     return True
 
 
-@attr.s(slots=True)
+@dataclass
 class Commit:
 
-    sha: str = attr.ib()
-    description: str = attr.ib()
-    nominated: bool = attr.ib(False)
-    nomination_type: NominationType = attr.ib(NominationType.NONE)
-    resolution: Resolution = attr.ib(Resolution.UNRESOLVED)
-    main_sha: typing.Optional[str] = attr.ib(None)
-    because_sha: typing.Optional[str] = attr.ib(None)
-    notes: typing.Optional[str] = attr.ib(None)
+    sha: str
+    description: str
+    nominated: bool = False
+    nomination_type: NominationType = NominationType.NONE
+    resolution: Resolution = Resolution.UNRESOLVED
+    main_sha: str | None = None
+    because_sha: str | None = None
+    notes: str | None = None
 
     def to_json(self) -> 'CommitDict':
-        d: typing.Dict[str, typing.Any] = attr.asdict(self)
+        d: dict[str, typing.Any] = asdict(self)
         d['nomination_type'] = self.nomination_type.value
         if self.resolution is not None:
             d['resolution'] = self.resolution.value
@@ -144,6 +144,7 @@ class Commit:
             c.resolution = Resolution(data['resolution'])
         return c
 
+    @cached_property
     def date(self) -> str:
         # Show commit date, ie. when the commit actually landed
         # (as opposed to when it was first written)
@@ -152,7 +153,27 @@ class Commit:
             stderr=subprocess.DEVNULL
         ).decode("ascii").strip()
 
-    async def apply(self, ui: 'UI') -> typing.Tuple[bool, str]:
+    @cached_property
+    def body(self) -> str:
+        return subprocess.check_output(
+            ['git', 'show', '--no-patch', '--format=%b', self.sha],
+            stderr=subprocess.DEVNULL
+        ).decode()
+
+    @cached_property
+    def mr_url(self) -> str | None:
+        for line in self.body.splitlines():
+            if match := re.fullmatch(r'Part-of: <(?P<url>https://.*/merge_requests/\d+)/?>', line):
+                return match.group('url')
+        return None
+
+    @cached_property
+    def mr_number(self) -> str | None:
+        if url := self.mr_url:
+            return url.rsplit('/', maxsplit=1)[1]
+        return None
+
+    async def apply(self, ui: 'UI') -> tuple[bool, str]:
         # FIXME: This isn't really enough if we fail to cherry-pick because the
         # git tree will still be dirty
         async with COMMIT_LOCK:
@@ -208,7 +229,7 @@ class Commit:
         assert v
         await ui.feedback(f'{self.sha} ({self.description}) committed successfully')
 
-    async def update_notes(self, ui: 'UI', notes: typing.Optional[str]) -> None:
+    async def update_notes(self, ui: 'UI', notes: str | None) -> None:
         self.notes = notes
         async with ui.git_lock:
             ui.save()
@@ -217,7 +238,7 @@ class Commit:
         await ui.feedback(f'{self.sha} ({self.description}) notes updated successfully')
 
 
-async def get_new_commits(sha: str) -> typing.List[typing.Tuple[str, str]]:
+async def get_new_commits(sha: str) -> list[tuple[str, str]]:
     # Try to get the authoritative upstream main
     p = await asyncio.create_subprocess_exec(
         'git', 'for-each-ref', '--format=%(upstream)', 'refs/heads/main',
@@ -235,13 +256,13 @@ async def get_new_commits(sha: str) -> typing.List[typing.Tuple[str, str]]:
     return list(split_commit_list(out.decode().strip()))
 
 
-def split_commit_list(commits: str) -> typing.Generator[typing.Tuple[str, str], None, None]:
+def split_commit_list(commits: str) -> typing.Generator[tuple[str, str], None, None]:
     if not commits:
         return
     for line in commits.split('\n'):
         v = tuple(line.split(' ', 1))
         assert len(v) == 2, 'this is really just for mypy'
-        yield typing.cast(typing.Tuple[str, str], v)
+        yield typing.cast(tuple[str, str], v)
 
 
 async def is_commit_in_branch(sha: str) -> bool:
@@ -279,7 +300,6 @@ async def resolve_nomination(commit: 'Commit', version: str) -> 'Commit':
         assert p.returncode == 0, f'git log for {commit.sha} failed'
         commit_message = _out.decode()
 
-    # We give precedence to fixes and cc tags over revert tags.
     if fix_for_commit := IS_FIX.search(commit_message):
         # We set the nomination_type and because_sha here so that we can later
         # check to see if this fixes another staged commit.
@@ -293,6 +313,11 @@ async def resolve_nomination(commit: 'Commit', version: str) -> 'Commit':
                 commit.nominated = True
                 return commit
 
+        # If `Fixes:` is declared and doesn't match a commit in this release
+        # branch, ignore any other backport tags as they can only incorrectly
+        # match by this point.
+        return commit
+
     if backport_to := IS_BACKPORT.findall(commit_message):
         for match in backport_to:
             if any(backport_version == '*' or Version(version) >= Version(backport_version)
@@ -301,29 +326,22 @@ async def resolve_nomination(commit: 'Commit', version: str) -> 'Commit':
                 commit.nomination_type = NominationType.BACKPORT
                 return commit
 
+        # If `Backport-to:` is declared and doesn't match this release branch,
+        # ignore any other backport tags as they can only incorrectly match by
+        # this point.
+        return commit
+
     if cc_to := IS_CC.search(commit_message):
         if cc_to.groups() == (None, None) or version in cc_to.groups():
             commit.nominated = True
             commit.nomination_type = NominationType.CC
             return commit
 
-    if revert_of := IS_REVERT.search(commit_message):
-        # See comment for IS_FIX path
-        try:
-            commit.because_sha = reverted = await full_sha(revert_of.group(1))
-        except PickUIException:
-            pass
-        else:
-            commit.nomination_type = NominationType.REVERT
-            if await is_commit_in_branch(reverted):
-                commit.nominated = True
-                return commit
-
     return commit
 
 
-async def resolve_fixes(commits: typing.List['Commit'], previous: typing.List['Commit']) -> None:
-    """Determine if any of the undecided commits fix/revert a staged commit.
+async def resolve_fixes(commits: list['Commit'], previous: list['Commit']) -> None:
+    """Determine if any of the undecided commits fix a staged commit.
 
     The are still needed if they apply to a commit that is staged for
     inclusion, but not yet included.
@@ -331,7 +349,7 @@ async def resolve_fixes(commits: typing.List['Commit'], previous: typing.List['C
     This must be done in order, because a commit 3 might fix commit 2 which
     fixes commit 1.
     """
-    shas: typing.Set[str] = set(c.sha for c in previous if c.nominated)
+    shas: set[str] = {c.sha for c in previous if c.nominated}
     assert None not in shas, 'None in shas'
 
     for commit in reversed(commits):
@@ -341,33 +359,19 @@ async def resolve_fixes(commits: typing.List['Commit'], previous: typing.List['C
         if commit.nominated:
             shas.add(commit.sha)
 
-    for commit in commits:
-        if (commit.nomination_type is NominationType.REVERT and
-                commit.because_sha in shas):
-            for oldc in reversed(commits):
-                if oldc.sha == commit.because_sha:
-                    # In this case a commit that hasn't yet been applied is
-                    # reverted, we don't want to apply that commit at all
-                    oldc.nominated = False
-                    oldc.resolution = Resolution.DENOMINATED
-                    commit.nominated = False
-                    commit.resolution = Resolution.DENOMINATED
-                    shas.remove(commit.because_sha)
-                    break
 
-
-async def gather_commits(version: str, previous: typing.List['Commit'],
-                         new: typing.List[typing.Tuple[str, str]], cb) -> typing.List['Commit']:
+async def gather_commits(version: str, previous: list['Commit'],
+                         new: list[tuple[str, str]], cb) -> list['Commit']:
     # We create an array of the final size up front, then we pass that array
     # to the "inner" co-routine, which is turned into a list of tasks and
     # collected by asyncio.gather. We do this to allow the tasks to be
     # asynchronously gathered, but to also ensure that the commits list remains
     # in order.
-    m_commits: typing.List[typing.Optional['Commit']] = [None] * len(new)
+    m_commits: list[Commit | None] = [None] * len(new)
     tasks = []
 
     async def inner(commit: 'Commit', version: str,
-                    commits: typing.List[typing.Optional['Commit']],
+                    commits: list[typing.Optional['Commit']],
                     index: int, cb) -> None:
         commits[index] = await resolve_nomination(commit, version)
         cb()
@@ -378,7 +382,7 @@ async def gather_commits(version: str, previous: typing.List['Commit'],
 
     await asyncio.gather(*tasks)
     assert None not in m_commits
-    commits = typing.cast(typing.List[Commit], m_commits)
+    commits = typing.cast(list[Commit], m_commits)
 
     await resolve_fixes(commits, previous)
 
@@ -389,7 +393,7 @@ async def gather_commits(version: str, previous: typing.List['Commit'],
     return commits
 
 
-def load() -> typing.List['Commit']:
+def load() -> list['Commit']:
     if not pick_status_json.exists():
         return []
     with pick_status_json.open('r') as f:

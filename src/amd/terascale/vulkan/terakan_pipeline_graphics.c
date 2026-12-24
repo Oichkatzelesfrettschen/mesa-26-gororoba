@@ -40,7 +40,6 @@
 
 #include "amd/terascale/common/terascale_evergreend.h"
 #include "gallium/drivers/r600/r600_shader_common.h"
-#include "pipe/p_shader_tokens.h"
 #include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
@@ -1252,14 +1251,13 @@ static char const *
 terakan_pipeline_graphics_interp_mode_name(unsigned const mode)
 {
    switch (mode) {
-   case TGSI_INTERPOLATE_CONSTANT:
+   case INTERP_MODE_FLAT:
       return "flat";
-   case TGSI_INTERPOLATE_LINEAR:
+   case INTERP_MODE_NOPERSPECTIVE:
       return "noperspective";
-   case TGSI_INTERPOLATE_PERSPECTIVE:
+   case INTERP_MODE_NONE:
+   case INTERP_MODE_SMOOTH:
       return "smooth";
-   case TGSI_INTERPOLATE_COLOR:
-      return "color";
    default:
       return "unknown";
    }
@@ -1269,11 +1267,11 @@ static char const *
 terakan_pipeline_graphics_interp_loc_name(unsigned const location)
 {
    switch (location) {
-   case TGSI_INTERPOLATE_LOC_CENTER:
+   case R600_INTERP_LOC_CENTER:
       return "center";
-   case TGSI_INTERPOLATE_LOC_CENTROID:
+   case R600_INTERP_LOC_CENTROID:
       return "centroid";
-   case TGSI_INTERPOLATE_LOC_SAMPLE:
+   case R600_INTERP_LOC_SAMPLE:
       return "sample";
    default:
       return "unknown";
@@ -1286,13 +1284,13 @@ terakan_pipeline_graphics_spi_baryc_enabled(uint32_t const spi_baryc_cntl,
                                              unsigned const location)
 {
    switch (location) {
-   case TGSI_INTERPOLATE_LOC_CENTER:
+   case R600_INTERP_LOC_CENTER:
       return noperspective ? G_0286E0_LINEAR_CENTER_ENA(spi_baryc_cntl) != 0
                            : G_0286E0_PERSP_CENTER_ENA(spi_baryc_cntl) != 0;
-   case TGSI_INTERPOLATE_LOC_CENTROID:
+   case R600_INTERP_LOC_CENTROID:
       return noperspective ? G_0286E0_LINEAR_CENTROID_ENA(spi_baryc_cntl) != 0
                            : G_0286E0_PERSP_CENTROID_ENA(spi_baryc_cntl) != 0;
-   case TGSI_INTERPOLATE_LOC_SAMPLE:
+   case R600_INTERP_LOC_SAMPLE:
       return noperspective ? G_0286E0_LINEAR_SAMPLE_ENA(spi_baryc_cntl) != 0
                            : G_0286E0_PERSP_SAMPLE_ENA(spi_baryc_cntl) != 0;
    default:
@@ -1478,11 +1476,11 @@ terakan_pipeline_graphics_validate_vs_fs_spi_routing(
                           input_index, sid);
       }
 
-      bool const expected_flat = input->interpolate == TGSI_INTERPOLATE_CONSTANT;
-      bool const expected_noperspective = input->interpolate == TGSI_INTERPOLATE_LINEAR;
+      bool const expected_flat = input->interpolate == INTERP_MODE_FLAT;
+      bool const expected_noperspective = input->interpolate == INTERP_MODE_NOPERSPECTIVE;
       bool const expected_perspective =
-         input->interpolate == TGSI_INTERPOLATE_PERSPECTIVE ||
-         input->interpolate == TGSI_INTERPOLATE_COLOR;
+         input->interpolate == INTERP_MODE_NONE ||
+         input->interpolate == INTERP_MODE_SMOOTH;
 
       bool const reg_flat = G_028644_FLAT_SHADE(spi_input_cntl) != 0;
       bool const reg_noperspective = G_028644_SEL_LINEAR(spi_input_cntl) != 0;
@@ -1524,15 +1522,15 @@ terakan_pipeline_graphics_validate_vs_fs_spi_routing(
       bool expected_centroid;
       bool expected_sample;
       switch (input->interpolate_location) {
-      case TGSI_INTERPOLATE_LOC_CENTER:
+      case R600_INTERP_LOC_CENTER:
          expected_centroid = false;
          expected_sample = false;
          break;
-      case TGSI_INTERPOLATE_LOC_CENTROID:
+      case R600_INTERP_LOC_CENTROID:
          expected_centroid = true;
          expected_sample = false;
          break;
-      case TGSI_INTERPOLATE_LOC_SAMPLE:
+      case R600_INTERP_LOC_SAMPLE:
          expected_centroid = false;
          expected_sample = true;
          break;
@@ -1635,9 +1633,9 @@ terakan_pipeline_graphics_validate_vs_fs_spi_routing(
       bool const position_sample =
          G_0286CC_POSITION_SAMPLE(fs->static_state.stage.ps.spi_ps_in_control[0]) != 0;
       bool const expected_position_centroid =
-         position_input->interpolate_location == TGSI_INTERPOLATE_LOC_CENTROID;
+         position_input->interpolate_location == R600_INTERP_LOC_CENTROID;
       bool const expected_position_sample =
-         position_input->interpolate_location == TGSI_INTERPOLATE_LOC_SAMPLE;
+         position_input->interpolate_location == R600_INTERP_LOC_SAMPLE;
       if (unlikely(position_centroid != expected_position_centroid ||
                    position_sample != expected_position_sample)) {
          return vk_errorf(device, VK_ERROR_VALIDATION_FAILED_EXT,

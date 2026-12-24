@@ -29,6 +29,7 @@
 #include "util/u_inlines.h"
 #include "util/u_resource.h"
 #include "util/u_surface.h"
+#include "util/u_transfer.h"
 #include "util/u_transfer_helper.h"
 #include "util/u_upload_mgr.h"
 #include "util/format/u_format_zs.h"
@@ -100,17 +101,21 @@ v3d_resource_bo_alloc(struct v3d_resource *rsc)
         struct pipe_screen *pscreen = prsc->screen;
         struct v3d_bo *bo;
 
-        /* Buffers may be read using ldunifa, which prefetches the next 4
+        /* UBO and SSBO may be read using ldunifa, which prefetches the next 4
          * bytes after a read. If the buffer's size is exactly a multiple of a
          * page size and the shader reads the last 4 bytes with ldunifa the
          * prefetching would read out of bounds and cause an MMU error, so we
-         * allocate extra space to avoid kernel error spamming. We also need
-         * to add a V3D_TFU_READAHEAD padding to avoid invalid reads done by
-         * the TFU unit after the end of the last page allocated.
+         * need to allocate extra space to avoid kernel error spamming.
+         *
+         * On the other side, the TFU unit has also a 64-bytes readahead so we
+         * need to add a V3D_TFU_READAHEAD padding to avoid invalid reads done
+         * by the TFU after the end of the last allocated memory page.
+         *
+         * As the buffers can be exported and be used in a different way than
+         * created, the most conservative approach is to always add the
+         * V3D_TFU_READAHEAD padding.
          */
-        uint32_t padding =
-                rsc->base.target == PIPE_BUFFER ? 4 : V3D_TFU_READAHEAD_SIZE;
-        bo = v3d_bo_alloc(v3d_screen(pscreen), rsc->size + padding,
+        bo = v3d_bo_alloc(v3d_screen(pscreen), rsc->size + V3D_TFU_READAHEAD_SIZE,
                           "resource");
         if (bo) {
                 v3d_bo_unreference(&rsc->bo);
@@ -1196,6 +1201,25 @@ v3d_resource_screen_init(struct pipe_screen *pscreen)
                                                             U_TRANSFER_HELPER_MSAA_MAP);
 }
 
+static void
+v3d_clear_buffer(struct pipe_context *pctx,
+                 struct pipe_resource *prsc,
+                 unsigned offset,
+                 unsigned size,
+                 const void *clear_value,
+                 int clear_value_size)
+{
+        struct v3d_context *v3d = v3d_context(pctx);
+        struct v3d_device_info *devinfo = &v3d->screen->devinfo;
+
+        if (v3d_X(devinfo, tfu_clear_buffer)(pctx, prsc, offset, size,
+                                             clear_value, clear_value_size))
+                return;
+
+        u_default_clear_buffer(pctx, prsc, offset, size, clear_value,
+                               clear_value_size);
+}
+
 void
 v3d_resource_context_init(struct pipe_context *pctx)
 {
@@ -1207,6 +1231,7 @@ v3d_resource_context_init(struct pipe_context *pctx)
         pctx->buffer_subdata = u_default_buffer_subdata;
         pctx->texture_subdata = v3d_texture_subdata;
         pctx->resource_copy_region = util_resource_copy_region;
+        pctx->clear_buffer = v3d_clear_buffer;
         pctx->blit = v3d_blit;
         pctx->generate_mipmap = v3d_generate_mipmap;
         pctx->flush_resource = v3d_flush_resource;

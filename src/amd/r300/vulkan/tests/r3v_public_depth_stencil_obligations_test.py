@@ -10,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[5]
 MATRIX = ROOT / 'docs/hardware/r3v-public-depth-stencil-obligations.json'
 REVISION = '57692834480e19201bb9efe9a67f7a65876b7a32'
-REGISTRY_SHA256 = '80e7394d0e787d6ec78b67aa324add6f96129fdd042ba640cc336a5481a208ee'
+REGISTRY_SHA256 = 'c063bcdbd06e9df7285044913bee4ac1588246141ababe7dec7028e89aa68b09'
 REQUIRED = set('''format-minimums limits image-create memory-binding aspect-views
     depth-state stencil-state dynamic-state depth-bounds depth-load-store
     stencil-load-store attachment-clear image-clear image-copy buffer-copy-depth
@@ -52,7 +52,7 @@ def validate(document):
                      'extent':[64,64],'samples':1}, 'capability_advertisement':True},
             'bounded core API scope')
     registry = document['authority']['registry']
-    require(registry == {'path':'src/vulkan/registry/vk.xml','header_version':354,
+    require(registry == {'path':'src/vulkan/registry/vk.xml','header_version':370,
                          'sha256':REGISTRY_SHA256}, 'registry pin')
     registry_bytes = (ROOT / registry['path']).read_bytes()
     require(hashlib.sha256(registry_bytes).hexdigest() == REGISTRY_SHA256,

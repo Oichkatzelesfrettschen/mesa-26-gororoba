@@ -505,8 +505,8 @@ terakan_GetPhysicalDeviceImageFormatProperties2(
 
    pImageFormatProperties->imageFormatProperties = image_format_properties;
 
-   vk_foreach_struct (ext, pImageFormatProperties->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct (stype, ext, pImageFormatProperties->pNext) {
+      switch (stype) {
       case VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES: {
          /* From the VkPhysicalDeviceExternalImageFormatInfo specification:
           *

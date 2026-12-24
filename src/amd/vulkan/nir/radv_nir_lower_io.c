@@ -35,9 +35,15 @@ radv_nir_lower_io(nir_shader *nir)
 
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out, type_size_vec4,
             nir_lower_io_lower_64bit_to_32 | nir_lower_io_use_interpolated_input_intrinsics);
+   nir->info.io_lowered = true;
 
    /* Fold constant offset srcs for IO. */
    NIR_PASS(_, nir, nir_opt_constant_folding);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(_, nir, nir_lower_io_indirect_loads, nir_var_shader_in,
+               nir_io_indirect_loads_lower_vertex_index | nir_io_indirect_loads_lower_divergent_offset_only);
+   }
 
    if (nir->xfb_info)
       NIR_PASS(_, nir, nir_io_add_intrinsic_xfb_info);
@@ -127,10 +133,10 @@ radv_nir_lower_io_to_mem(const struct radv_compiler_info *compiler_info, struct 
       NIR_PASS(_, nir, ac_nir_lower_gs_inputs_to_mem, map_input, compiler_info->ac->gfx_level, false);
       return true;
    } else if (nir->info.stage == MESA_SHADER_TASK) {
-      ac_nir_lower_task_outputs_to_mem(nir, info->cs.has_query);
+      ac_nir_lower_task_outputs_to_mem(nir, info->cs.has_query, compiler_info->ac->gfx_level);
       return true;
    } else if (nir->info.stage == MESA_SHADER_MESH) {
-      ac_nir_lower_mesh_inputs_to_mem(nir, stage->info.ms.has_task);
+      ac_nir_lower_mesh_inputs_to_mem(nir, stage->info.ms.has_task, compiler_info->ac->gfx_level);
       return true;
    }
 

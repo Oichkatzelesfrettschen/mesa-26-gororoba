@@ -29,7 +29,6 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_serialize.h"
 #include "main/uniforms.h"
-#include "pipe/p_shader_tokens.h"
 #include "util/u_memory.h"
 #include "util/perf/cpu_trace.h"
 
@@ -72,6 +71,12 @@ write_nir_to_cache(struct blob *blob, struct gl_program *prog)
    blob_write_intptr(blob, prog->base_serialized_nir_size);
    blob_write_bytes(blob, prog->base_serialized_nir, prog->base_serialized_nir_size);
 
+   if (prog->info.stage == MESA_SHADER_VERTEX) {
+      blob_write_intptr(blob, prog->raster_pos_serialized_nir_size);
+      blob_write_bytes(blob, prog->raster_pos_serialized_nir,
+                       prog->raster_pos_serialized_nir_size);
+   }
+
    copy_blob_to_driver_cache_blob(blob, prog);
 }
 
@@ -89,6 +94,7 @@ st_serialise_nir_program(struct gl_context *ctx, struct gl_program *prog)
 
       blob_write_uint32(&blob, vp->num_inputs);
       blob_write_uint32(&blob, vp->vert_attrib_mask);
+      blob_write_uint32(&blob, vp->raster_pos_attrib_mask);
       blob_write_bytes(&blob, vp->result_to_output,
                        sizeof(vp->result_to_output));
    }
@@ -152,7 +158,7 @@ st_deserialise_nir_program(struct gl_context *ctx,
 
    MESA_TRACE_FUNC();
 
-   st_set_prog_affected_state_flags(prog);
+   st_set_prog_affected_state_flags(st, prog);
 
    /* Avoid reallocation of the program parameter list, because the uniform
     * storage is only associated with the original parameter list.
@@ -171,6 +177,7 @@ st_deserialise_nir_program(struct gl_context *ctx,
       struct gl_vertex_program *vp = (struct gl_vertex_program *)prog;
       vp->num_inputs = blob_read_uint32(&blob_reader);
       vp->vert_attrib_mask = blob_read_uint32(&blob_reader);
+      vp->raster_pos_attrib_mask = blob_read_uint32(&blob_reader);
       blob_copy_bytes(&blob_reader, (uint8_t *) vp->result_to_output,
                       sizeof(vp->result_to_output));
    }
@@ -190,6 +197,16 @@ st_deserialise_nir_program(struct gl_context *ctx,
    prog->base_serialized_nir_size = blob_read_intptr(&blob_reader);
    prog->base_serialized_nir = malloc(prog->base_serialized_nir_size);
    blob_copy_bytes(&blob_reader, prog->base_serialized_nir, prog->base_serialized_nir_size);
+
+   if (prog->info.stage == MESA_SHADER_VERTEX) {
+      prog->raster_pos_serialized_nir_size = blob_read_intptr(&blob_reader);
+      if (prog->raster_pos_serialized_nir_size) {
+         prog->raster_pos_serialized_nir =
+            malloc(prog->raster_pos_serialized_nir_size);
+         blob_copy_bytes(&blob_reader, prog->raster_pos_serialized_nir,
+                         prog->raster_pos_serialized_nir_size);
+      }
+   }
    prog->shader_program = shProg;
 
    /* Make sure we don't try to read more data than we wrote. This should
@@ -240,12 +257,4 @@ st_load_nir_from_disk_cache(struct gl_context *ctx,
    }
 
    return true;
-}
-
-void
-st_serialise_nir_program_binary(struct gl_context *ctx,
-                                struct gl_shader_program *shProg,
-                                struct gl_program *prog)
-{
-   st_serialise_nir_program(ctx, prog);
 }

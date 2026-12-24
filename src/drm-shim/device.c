@@ -3361,6 +3361,8 @@ void
 drm_shim_bo_put(struct shim_bo *bo)
 {
    mtx_lock(&shim_device.lock);
+   assert(p_atomic_read(&bo->refcount) > 0);
+
    if (p_atomic_dec_return(&bo->refcount) != 0 ||
        bo->owner_pid != getpid()) {
       mtx_unlock(&shim_device.lock);

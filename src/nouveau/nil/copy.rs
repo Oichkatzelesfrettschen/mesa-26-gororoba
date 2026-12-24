@@ -1,7 +1,7 @@
 // Copyright © 2024 Valve Corp. and Collabora, Ltd.
 // SPDX-License-Identifier: MIT
 
-use crate::extent::{units, Extent4D, Offset4D};
+use crate::extent::{Extent4D, Offset4D, units};
 use crate::tiling::{GOBType, Tiling};
 
 use std::ffi::c_void;
@@ -670,7 +670,7 @@ impl CopyBytes for RawCopyToLinear {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nil_copy_linear_to_tiled(
     tiled_dst: *mut c_void,
     level_extent_B: Extent4D<units::Bytes>,
@@ -749,7 +749,7 @@ pub unsafe extern "C" fn nil_copy_linear_to_tiled(
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nil_copy_tiled_to_linear(
     linear_dst: *mut c_void,
     linear_row_stride_B: usize,

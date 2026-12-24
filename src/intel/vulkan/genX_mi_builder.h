@@ -5,12 +5,13 @@
 #pragma once
 
 /* We reserve :
+ *    - GPR 11 for performance query trigger IDs
  *    - GPR 12 for 3DSTATE_BINDING_TABLE_POOL_ALLOC  address
  *    - GPR 13 for STATE_BASE_ADDRESS bindless surface base address
  *    - GPR 14 for perf queries
  *    - GPR 15 for conditional rendering
  */
-#define MI_BUILDER_NUM_ALLOC_GPRS 12
+#define MI_BUILDER_NUM_ALLOC_GPRS 11
 #ifndef MI_BUILDER_CAN_WRITE_BATCH
 #define MI_BUILDER_CAN_WRITE_BATCH true
 #endif
@@ -34,6 +35,11 @@
  */
 #define ANV_PERF_QUERY_OFFSET_REG 0x2670 /* MI_ALU_REG14 */
 
+/* Pass-specific OAG trigger ID offset selected by
+ * VkPerformanceQuerySubmitInfoKHR::counterPassIndex.
+ */
+#define ANV_PERF_QUERY_ID_OFFSET_REG 0x2658 /* MI_ALU_REG11 */
+
 /* We reserve this MI ALU register to hold the last programmed bindless
  * surface state base address so that we can predicate STATE_BASE_ADDRESS
  * emissions if the address doesn't change.
@@ -44,4 +50,10 @@
  * 3DSTATE_BINDING_TABLE_POOL_ALLOC address so that we can predicate
  * 3DSTATE_BINDING_TABLE_POOL_ALLOC emissions if the address doesn't change.
  */
-#define ANV_BTP_ADDR_REG 0x2660 /* MI_ALU_REG12 */
+#define ANV_BTP_ADDR_REG32 0x2660 /* MI_ALU_REG14 LDW */
+
+/* We reserve this MI ALU register to hold a bitfield of programmed pointers.
+ * bit0 : 3DSTATE_SO_BUFFER instructions
+ */
+#define ANV_EMITTED_POINTERS_REG32 0x2664 /* MI_ALU_REG14 UDW */
+#define ANV_EMITTED_POINTERS_REG32_SO_BUFFER BITFIELD_BIT(0)

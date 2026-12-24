@@ -201,9 +201,16 @@ typedef enum {
  * Descriptor types.
  */
 typedef enum {
-   nir_descriptor_type_uniform_buffer = 0,
-   nir_descriptor_type_storage_buffer = 1,
-   nir_descriptor_type_acceleration_structure = 2,
+   nir_descriptor_type_invalid = 0,
+   nir_descriptor_type_uniform_buffer = 1,
+   nir_descriptor_type_storage_buffer = 2,
+   nir_descriptor_type_acceleration_structure = 3,
+   nir_descriptor_type_sampler = 4,
+   nir_descriptor_type_storage_texel_buffer = 5,
+   nir_descriptor_type_uniform_texel_buffer = 6,
+   nir_descriptor_type_input_attachment = 7,
+   nir_descriptor_type_storage_image = 8,
+   nir_descriptor_type_sampled_image = 9,
 } nir_descriptor_type;
 
 /**
@@ -291,6 +298,52 @@ typedef enum {
    NIR_CMAT_REDUCE_COLUMN = 1u << 1,
    NIR_CMAT_REDUCE_2X2 = 1u << 2,
 } nir_cmat_reduce;
+
+typedef enum {
+   NIR_TENSOR_CLAMP_UNDEFINED = 0,
+   NIR_TENSOR_CLAMP_CONSTANT = 1,
+   NIR_TENSOR_CLAMP_EDGE = 2,
+   NIR_TENSOR_CLAMP_REPEAT = 3,
+   NIR_TENSOR_CLAMP_REPEAT_MIRRORED = 4,
+} nir_tensor_clamp_mode;
+
+typedef enum {
+   NIR_TENSOR_LAYOUT_BLOCKSIZE,
+   NIR_TENSOR_LAYOUT_LAYOUT_DIM,
+   NIR_TENSOR_LAYOUT_STRIDE,
+   NIR_TENSOR_LAYOUT_OFFSET,
+   NIR_TENSOR_LAYOUT_SPAN,
+   NIR_TENSOR_LAYOUT_CLAMP_VALUE,
+} nir_tensor_layout_fields;
+
+typedef enum {
+   NIR_TENSOR_VIEW_DIM,
+   NIR_TENSOR_VIEW_STRIDE,
+   NIR_TENSOR_VIEW_CLIP_ROW_OFFSET,
+   NIR_TENSOR_VIEW_CLIP_ROW_SPAN,
+   NIR_TENSOR_VIEW_CLIP_COL_OFFSET,
+   NIR_TENSOR_VIEW_CLIP_COL_SPAN,
+} nir_tensor_view_fields;
+
+#define NIR_TENSOR_VIEW_MAX_PERMUTATIONS 5
+/* maximum value of V in the tensor decode vector spec */
+#define NIR_CMAT_VECTOR_DECODE_MAX_V 8
+
+/**
+ * tensor load cmat call information.
+ * view denotes if a tensor view is present
+ * the split row/col indexes are which group
+ * of rows or columns this operation is referring
+ * to.
+ */
+struct nir_cmat_tensor_load {
+   uint32_t tensor_view:1;
+   uint32_t split_row_index:15;
+   uint32_t view_has_dims:1;
+   uint32_t split_col_index:15;
+   uint8_t view_permutations[NIR_TENSOR_VIEW_MAX_PERMUTATIONS];
+   uint8_t layout_clamp_mode; /* nir_tensor_clamp_mode */
+};
 
 #define nir_const_value_to_array(arr, c, components, m) \
    do {                                                 \
@@ -485,7 +538,7 @@ typedef struct nir_variable {
        *
        * :c:struct:`nir_variable_mode`
        */
-      unsigned mode : 26;
+      unsigned mode : 22;
 
       /* A temporary for passes to store information. Used, for example, to
        * replace an unordered set with an ordered util_dynarray.
@@ -735,6 +788,11 @@ typedef struct nir_variable {
        * variable is ``gl_FragDepth`` and a layout qualifier is specified.
        */
       unsigned depth_layout : 3;
+
+      /**
+       * Whether the variable is a YUV color-output.
+       */
+      unsigned yuv : 1;
 
       /**
        * Vertex stream output identifier.
@@ -1194,6 +1252,17 @@ nir_def_only_used_by_if(const nir_def *def)
    return true;
 }
 
+static inline bool
+nir_def_only_used_by_instr(const nir_def *def, const nir_instr *instr)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src) != instr)
+         return false;
+   }
+
+   return true;
+}
+
 static inline nir_src
 nir_src_for_ssa(nir_def *def)
 {
@@ -1216,12 +1285,12 @@ nir_src_num_components(nir_src src)
    return src.ssa->num_components;
 }
 
-nir_block *nir_src_get_block(nir_src *src);
+nir_block *nir_src_get_block(const nir_src *src);
 
-bool nir_def_is_divergent_at_use_block(nir_def *def, nir_block *block);
+bool nir_def_is_divergent_at_use_block(const nir_def *def, const nir_block *block);
 
 static inline bool
-nir_src_is_divergent(nir_src *src)
+nir_src_is_divergent(const nir_src *src)
 {
    return nir_def_is_divergent_at_use_block(src->ssa, nir_src_get_block(src));
 }
@@ -1983,7 +2052,9 @@ typedef struct nir_call_instr {
    nir_src params[];
 } nir_call_instr;
 
-#define NIR_CMAT_CALL_MAX_CONST_INDEX 1
+#define NIR_CMAT_CALL_MAX_CONST_INDEX 5
+#define NIR_CMAT_CALL_LAYOUT_OFFSET 0
+#define NIR_CMAT_CALL_DESC_OFFSET 3
 
 typedef enum {
    /*
@@ -2007,6 +2078,11 @@ typedef enum {
     * per-element dst, row offset, col offset, src
     */
    nir_cmat_call_op_per_element_op,
+   /*
+    * Cooperative matrix tensor load store
+    */
+   nir_cmat_call_op_tensor_load,
+   nir_cmat_call_op_tensor_store,
 } nir_cmat_call_op;
 
 typedef struct nir_cmat_call_instr {
@@ -2015,6 +2091,8 @@ typedef struct nir_cmat_call_instr {
    nir_cmat_call_op op;
 
    nir_function *callee;
+   nir_function *decode_vec_fn;
+
    int const_index[NIR_CMAT_CALL_MAX_CONST_INDEX];
 
    unsigned num_params;
@@ -2024,6 +2102,40 @@ typedef struct nir_cmat_call_instr {
 static inline nir_cmat_reduce nir_cmat_call_reduce_flags(nir_cmat_call_instr *call)
 {
    return (nir_cmat_reduce)call->const_index[0];
+}
+
+static inline struct nir_cmat_tensor_load nir_cmat_call_tensor_load_info(nir_cmat_call_instr *call)
+{
+   struct nir_cmat_tensor_load tl;
+   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET]) * 3 >= sizeof(tl));
+   memcpy(&tl, &call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET], sizeof(tl));
+   return tl;
+}
+
+static inline void nir_cmat_call_set_tensor_load_info(nir_cmat_call_instr *call, struct nir_cmat_tensor_load tl)
+{
+   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET]) * 3 >= sizeof(tl));
+   memcpy(&call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET], &tl, sizeof(tl));
+}
+
+static inline struct glsl_cmat_description nir_cmat_call_cmat_desc(nir_cmat_call_instr *call)
+{
+   struct glsl_cmat_description desc;
+   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_DESC_OFFSET]) * 2 == sizeof(desc));
+   memcpy(&desc, &call->const_index[NIR_CMAT_CALL_DESC_OFFSET], sizeof(desc));
+   return desc;
+}
+
+static inline void nir_cmat_call_set_cmat_desc(nir_cmat_call_instr *call, struct glsl_cmat_description desc)
+{
+   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_DESC_OFFSET]) * 2 == sizeof(desc));
+   memcpy(&call->const_index[NIR_CMAT_CALL_DESC_OFFSET], &desc, sizeof(desc));
+}
+
+static inline void nir_cmat_call_dup_cmat_desc(nir_cmat_call_instr *dest, nir_cmat_call_instr *src)
+{
+   STATIC_ASSERT(sizeof(src->const_index[NIR_CMAT_CALL_DESC_OFFSET]) * 2 == sizeof(struct glsl_cmat_description));
+   memcpy(&dest->const_index[NIR_CMAT_CALL_DESC_OFFSET], &src->const_index[NIR_CMAT_CALL_DESC_OFFSET], sizeof(struct glsl_cmat_description));
 }
 
 #include "nir_intrinsics.h"
@@ -2127,6 +2239,10 @@ typedef enum {
    /**
     * Identifies any subgroup-like operation whose behaviour depends on other
     * logical threads. This is incompatible with CAN_REORDER.
+    *
+    * It also indicates that the intrinsic can be CSE'ed if:
+    * - the active invocations don't change
+    * - the intrinsic has no access index or ACCESS_CAN_REORDER is set
     */
    NIR_INTRINSIC_SUBGROUP = BITFIELD_BIT(2),
 
@@ -2187,6 +2303,14 @@ typedef struct nir_io_xfb {
                                      max (1K - 4) bytes */
    } out[4];
 } nir_io_xfb;
+
+typedef struct nir_ps_input_info_amd {
+   unsigned slot : 5;         /* The index into SPI_PS_INPUT_CNTL_[0-31]. */
+   unsigned component : 2;
+   unsigned high_16bits : 1;  /* Only for load_interpolated_input_amd. */
+   unsigned vertex_index : 2; /* Only for load_input_vertex_amd (selects P0, P1, P2). */
+   unsigned padding : 22;
+} nir_ps_input_info_amd;
 
 unsigned
 nir_instr_xfb_write_mask(nir_intrinsic_instr *instr);
@@ -2325,6 +2449,8 @@ void nir_rewrite_image_intrinsic(nir_intrinsic_instr *instr,
 bool nir_intrinsic_can_reorder(nir_intrinsic_instr *instr);
 bool nir_instr_can_speculate(nir_instr *instr);
 bool nir_intrinsic_writes_external_memory(const nir_intrinsic_instr *instr);
+
+bool nir_instr_can_change_active_invocations(nir_instr *instr);
 
 static inline bool
 nir_intrinsic_has_semantic(const nir_intrinsic_instr *intr,
@@ -2514,17 +2640,26 @@ typedef enum nir_tex_src_type {
    /** Second backend-specific vec4 tex src argument, see nir_tex_src_backend1. */
    nir_tex_src_backend2,
 
+   /** Used for panfrost VAR_* texturing forms */
+   nir_tex_src_var_handle_pan,
+   nir_tex_src_var_buf_offset_pan,
+
    /** VK_QCOM_image_processing sources */
    nir_tex_src_ref_coord,
    nir_tex_src_texture_2_deref,
    nir_tex_src_sampler_2_deref,
    nir_tex_src_texture_2_handle,
    nir_tex_src_sampler_2_handle,
+   nir_tex_src_texture_2_heap_offset,
+   nir_tex_src_sampler_2_heap_offset,
    nir_tex_src_block_size,
    nir_tex_src_box_size,
 
    nir_num_tex_src_types
 } nir_tex_src_type;
+
+const char *nir_tex_src_type_name(nir_tex_src_type t);
+nir_tex_src_type nir_tex_src_type_from_name(const char *name);
 
 /** A texture instruction source */
 typedef struct nir_tex_src {
@@ -2589,6 +2724,8 @@ typedef enum nir_texop {
    nir_texop_tex_type_nv,
    /** Maps to TXQ.SAMPLER_POS */
    nir_texop_sample_pos_nv,
+   /** Maps to TEX_DUAL */
+   nir_texop_dual_pan,
    /** Maps to TEX_GRADIENT */
    nir_texop_gradient_pan,
    /**
@@ -2611,6 +2748,11 @@ typedef enum nir_texop {
    */
    nir_texop_block_match_sad_qcom,
    nir_texop_block_match_ssd_qcom,
+   /** txs at LOD0 in .xyz
+    *
+    * This avoids undefined behavior related to min LOD clamping HW behavior.
+    */
+   nir_texop_txs_lod0_intel,
    /** txs in .xyz and query_levels in .w */
    nir_texop_resinfo_intel,
 
@@ -2618,7 +2760,12 @@ typedef enum nir_texop {
    nir_texop_sparse_residency_intel,
    /** Returns red data and a sparse residency code for texel fetches */
    nir_texop_sparse_residency_txf_intel,
+
+   nir_texop_count
 } nir_texop;
+
+const char *nir_texop_name(nir_texop op);
+nir_texop nir_texop_from_name(const char *name);
 
 /** Represents a texture instruction */
 typedef struct nir_tex_instr {
@@ -2727,19 +2874,41 @@ typedef struct nir_tex_instr {
     */
    bool sampler_non_uniform;
 
+   /** Similar to texture_non_uniform but for the second texture. */
+   bool texture_2_non_uniform;
+   /** Similar to texture_non_uniform but for the second sampler. */
+   bool sampler_2_non_uniform;
+
    /** True if this texture instruction uses an embedded sampler.
     *
     * In this case, sampler_index is the index in embedded sampler table.
     */
    bool embedded_sampler;
 
-   /** True if the offset is not dynamically uniform */
-   bool offset_non_uniform;
+   /** True if this texture instruction uses an embedded sampler for the
+    * second sampler.
+    *
+    * In this case, sampler_2_index is the index in embedded sampler table.
+    */
+   bool embedded_sampler_2;
 
    /** True whether this returns the same result anywhere in the shader and
     *  doesn't cause page faults.
     */
    bool can_speculate;
+
+   /** True if this instruction is fetching from an input attachment with an
+    * index. If true, texture_index is the base input attachment offset,
+    * texture_offset is the offset in the array if any, and texture_array_size
+    * is the bound for texture_offset.
+    */
+   bool input_attachment_index;
+
+   /** True if this instruction is fetching from a depth input attachment. */
+   bool input_attachment_depth;
+
+   /** True if this instruction is fetching from a stencil input attachment. */
+   bool input_attachment_stencil;
 
    /** The texture index
     *
@@ -2747,6 +2916,15 @@ typedef struct nir_tex_instr {
     * then the texture index is given by texture_index + texture_offset.
     */
    unsigned texture_index;
+
+   /** The size of the texture array.
+    *
+    * If there is a texture_offset source, this is maximum value it can have,
+    * plus one. Otherwise 0.
+    *
+    * Currently only used for input attachments.
+    */
+   unsigned texture_array_size;
 
    /** The sampler index
     *
@@ -2765,6 +2943,17 @@ typedef struct nir_tex_instr {
     */
    unsigned sampler_index;
 
+   /** The second sampler index
+    *
+    * Only used for these opcodes, currently just to give the index of the
+    * embedded sampler:
+    *
+    *    - nir_texop_sample_weighted_qcom
+    *    - nir_texop_block_match_sad_qcom
+    *    - nir_texop_block_match_ssd_qcom
+    */
+   unsigned sampler_2_index;
+
    /* Back-end specific flags, intended to be used in combination with
     * nir_tex_src_backend1/2 to provide additional hw-specific information
     * to the back-end compiler.
@@ -2781,6 +2970,12 @@ typedef struct nir_tex_instr {
  * See also :c:member:`nir_tex_instr.sampler_index`.
  */
 bool nir_tex_instr_need_sampler(const nir_tex_instr *instr);
+
+/**
+ * Returns true if the texture operation requires a texture_2/sampler_2.
+ */
+bool
+nir_tex_instr_need_texture_2(const nir_tex_instr *instr);
 
 /** Returns the number of components returned by this nir_tex_instr
  *
@@ -3039,7 +3234,12 @@ nir_def_instr_nonconst(nir_def *def)
                  "nir_load_const_instr: nir_def always has to be at the same offset relative to nir_instr.");
    static_assert(offsetof(nir_phi_instr, def) == offsetof(nir_undef_instr, def),
                  "nir_phi_instr: nir_def always has to be at the same offset relative to nir_instr.");
-   return &container_of(def, nir_undef_instr, def)->instr;
+
+   /* Manually calculate the pointer address to avoid accessing through
+    * an instr type that's not actually correct.
+    */
+   char *ptr = (char *)def - offsetof(nir_undef_instr, def);
+   return (nir_instr *)ptr;
 }
 
 static inline const nir_instr *
@@ -3074,7 +3274,7 @@ nir_def_instr(const nir_def *def)
 #endif
 
 static inline nir_block *
-nir_def_block(nir_def *def)
+nir_def_block(const nir_def *def)
 {
    return nir_def_instr(def)->block;
 }
@@ -3217,6 +3417,23 @@ NIR_DEFINE_SRC_AS_CONST(double, float)
 
 #undef NIR_DEFINE_SRC_AS_CONST
 
+static inline void
+nir_instr_set_speculated(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return;
+
+   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+
+   if (nir_intrinsic_has_access(intrin) &&
+       (nir_intrinsic_access(intrin) & ACCESS_CAN_SPECULATE)) {
+      nir_intrinsic_set_access(intrin,
+                               (enum gl_access_qualifier)(
+                                  nir_intrinsic_access(intrin) |
+                                  ACCESS_IS_SPECULATED));
+   }
+}
+
 static inline bool
 nir_src_is_zero(nir_src src)
 {
@@ -3272,6 +3489,8 @@ nir_scalar_intrinsic_op(nir_scalar s)
    return nir_def_as_intrinsic(s.def)->intrinsic;
 }
 
+nir_scalar nir_scalar_chase_movs(nir_scalar s);
+
 static inline nir_scalar
 nir_scalar_chase_alu_src(nir_scalar s, unsigned alu_src_idx)
 {
@@ -3300,10 +3519,8 @@ nir_scalar_chase_alu_src(nir_scalar s, unsigned alu_src_idx)
    }
    assert(out.comp < out.def->num_components);
 
-   return out;
+   return nir_scalar_chase_movs(out);
 }
-
-nir_scalar nir_scalar_chase_movs(nir_scalar s);
 
 static inline nir_scalar
 nir_get_scalar(nir_def *def, unsigned channel)
@@ -3350,6 +3567,13 @@ nir_alu_src_comp_get_uint(nir_alu_src src, unsigned comp, uint64_t *value)
    }
 
    return false;
+}
+
+static inline double
+nir_alu_src_comp_as_float(nir_alu_src src, unsigned comp)
+{
+   nir_scalar scalar = nir_scalar_resolved(src.src.ssa, src.swizzle[comp]);
+   return nir_scalar_as_float(scalar);
 }
 
 typedef struct nir_binding {
@@ -3422,6 +3646,9 @@ typedef struct nir_block {
    /* Set of nir_block predecessors in the CFG */
    struct util_dynarray predecessors;
    nir_block *_preds_storage[2];
+
+   /* Link in list, maintained in source-code order */
+   struct exec_node cf_tree_order;
 
    /*
     * this node's immediate dominator in the dominance tree - set to NULL for
@@ -3773,6 +4000,8 @@ typedef struct nir_loop {
     */
    bool divergent_continue;
    bool divergent_break;
+
+   uint8_t pass_flags;
 } nir_loop;
 
 static inline bool
@@ -3920,6 +4149,9 @@ typedef struct nir_function_impl {
    /** list of nir_cf_node */
    struct exec_list body;
 
+   /** list of nir_block */
+   struct exec_list cf_tree_order;
+
    nir_block *end_block;
 
    /** list for all local variables in the function */
@@ -3969,21 +4201,13 @@ nir_impl_last_block(nir_function_impl *impl)
 static inline nir_cf_node *
 nir_cf_node_next(nir_cf_node *node)
 {
-   struct exec_node *next = exec_node_get_next(&node->node);
-   if (exec_node_is_tail_sentinel(next))
-      return NULL;
-   else
-      return exec_node_data(nir_cf_node, next, node);
+   return exec_node_data_next(nir_cf_node, node, node);
 }
 
 static inline nir_cf_node *
 nir_cf_node_prev(nir_cf_node *node)
 {
-   struct exec_node *prev = exec_node_get_prev(&node->node);
-   if (exec_node_is_head_sentinel(prev))
-      return NULL;
-   else
-      return exec_node_data(nir_cf_node, prev, node);
+   return exec_node_data_prev(nir_cf_node, node, node);
 }
 
 static inline bool
@@ -4088,9 +4312,17 @@ nir_cf_list_is_empty_block(struct exec_list *cf_list)
    return false;
 }
 
+typedef enum ENUM_PACKED nir_parameter_mode {
+   nir_parameter_in = 0,
+   nir_parameter_out,
+   nir_parameter_inout,
+} nir_parameter_mode;
+
 typedef struct nir_parameter {
    uint8_t num_components;
    uint8_t bit_size;
+
+   nir_parameter_mode mode;
 
    /* True if this parameter is a deref used for returning values */
    bool is_return;
@@ -4102,8 +4334,6 @@ typedef struct nir_parameter {
     * otherwise.
     */
    bool is_uniform;
-
-   nir_variable_mode mode;
 
    /* Drivers may optionally stash flags here describing the parameter.
     * For example, this might encode whether the driver expects the value
@@ -4369,6 +4599,12 @@ nir_intrinsic_get_var(const nir_intrinsic_instr *intrin, unsigned i)
    return nir_deref_instr_get_variable(nir_src_as_deref(intrin->src[i]));
 }
 
+static inline nir_variable *
+nir_cmat_call_get_var(const nir_cmat_call_instr *call, unsigned i)
+{
+   return nir_deref_instr_get_variable(nir_src_as_deref(call->params[i]));
+}
+
 /*
  * After all functions are forcibly inlined, these passes remove redundant
  * functions from a shader and library respectively.
@@ -4515,7 +4751,8 @@ nir_call_instr *nir_call_instr_create(nir_shader *shader,
 int nir_cmat_call_op_params(nir_cmat_call_op op, nir_function *callee);
 nir_cmat_call_instr *nir_cmat_call_instr_create(nir_shader *shader,
                                                 nir_cmat_call_op op,
-                                                nir_function *callee);
+                                                nir_function *callee,
+                                                nir_function *decode_vec_fn);
 
 /** Creates a NIR texture instruction */
 nir_tex_instr *nir_tex_instr_create(nir_shader *shader, unsigned num_srcs);
@@ -4980,35 +5217,53 @@ nir_def_is_unused(nir_def *ssa)
  */
 void nir_sort_unstructured_blocks(nir_function_impl *impl);
 
-/** Returns the next block
- *
- * For structured control-flow, this follows the same order as
- * nir_block_cf_tree_next().  For unstructured control-flow the blocks are in
- * reverse post-DFS order.  (See nir_sort_unstructured_blocks() above.)
- */
-nir_block *nir_block_unstructured_next(nir_block *block);
-nir_block *nir_unstructured_start_block(nir_function_impl *impl);
+#define nir_foreach_block_unstructured(block, impl) \
+   foreach_list_typed(nir_block, block, cf_tree_order, &impl->cf_tree_order)
 
-#define nir_foreach_block_unstructured(block, impl)                           \
-   for (nir_block *block = nir_unstructured_start_block(impl); block != NULL; \
-        block = nir_block_unstructured_next(block))
-
-#define nir_foreach_block_unstructured_safe(block, impl)       \
-   for (nir_block *block = nir_unstructured_start_block(impl), \
-                  *next = nir_block_unstructured_next(block);  \
-        block != NULL;                                         \
-        block = next, next = nir_block_unstructured_next(block))
+#define nir_foreach_block_unstructured_safe(block, impl) \
+   foreach_list_typed_safe(nir_block, block, cf_tree_order, &impl->cf_tree_order)
 
 /*
  * finds the next basic block in source-code order, returns NULL if there is
  * none
  */
 
-nir_block *nir_block_cf_tree_next(nir_block *block);
+static inline nir_block*
+nir_block_cf_tree_next(nir_block *block)
+{
+   if (block == NULL) {
+      /* nir_foreach_block_safe() will call this function on a NULL block
+       * after the last iteration, but it won't use the result so just return
+       * NULL here.
+       */
+      return NULL;
+   }
+
+   /*
+    * The linked list is still valid for unstructured but may have weaker
+    * ordering properties than passes using this function will expect
+    */
+   assert(block->impl->structured);
+
+   return exec_node_data_next(nir_block, block, cf_tree_order);
+}
+
+nir_block *nir_block_cf_tree_next_for_validation(nir_block *block);
 
 /* Performs the opposite of nir_block_cf_tree_next() */
 
-nir_block *nir_block_cf_tree_prev(nir_block *block);
+static inline nir_block*
+nir_block_cf_tree_prev(nir_block *block)
+{
+   if (block == NULL) {
+      /* do this for consistency with nir_block_cf_tree_next() */
+      return NULL;
+   }
+   assert(block->impl->structured);
+   return exec_node_data_prev(nir_block, block, cf_tree_order);
+}
+
+nir_block *nir_block_cf_tree_prev_for_validation(nir_block *block);
 
 /* Gets the first block in a CF node in source-code order */
 
@@ -5088,8 +5343,24 @@ nir_loop_successor_block(nir_loop *loop)
 nir_if *nir_block_get_following_if(nir_block *block);
 
 nir_loop *nir_block_get_following_loop(nir_block *block);
+nir_loop *nir_find_next_loop(nir_block *block);
+
+/* Macros for visiting loops. */
+
+#define nir_foreach_loop(loop, impl)                                \
+   for (nir_loop *loop = nir_find_next_loop(nir_start_block(impl)); \
+        loop != NULL;                                               \
+        loop = nir_find_next_loop(nir_loop_first_block(loop)))
+
+/* This skips nested loops. */
+#define nir_foreach_outermost_loop(loop, impl)                      \
+   for (nir_loop *loop = nir_find_next_loop(nir_start_block(impl)); \
+        loop != NULL;                                               \
+        loop = nir_find_next_loop(nir_loop_successor_block(loop)))
 
 nir_block **nir_block_get_predecessors_sorted(const nir_block *block, void *mem_ctx);
+
+nir_loop *nir_get_loop_from_first_loop_block(nir_block *block);
 
 void nir_index_ssa_defs(nir_function_impl *impl);
 unsigned nir_index_instrs(nir_function_impl *impl);
@@ -5101,9 +5372,10 @@ void nir_shader_clear_pass_flags(nir_shader *shader);
 unsigned nir_shader_index_vars(nir_shader *shader, nir_variable_mode modes);
 unsigned nir_function_impl_index_vars(nir_function_impl *impl);
 
+void nir_print_shader_dbg(const nir_shader *shader, FILE *fp);
 void nir_print_shader(nir_shader *shader, FILE *fp);
 void nir_print_function_body(nir_function_impl *impl, FILE *fp);
-void nir_print_shader_annotated(nir_shader *shader, FILE *fp, struct hash_table *errors);
+void nir_print_shader_annotated(const nir_shader *shader, FILE *fp, struct hash_table *errors);
 void nir_print_instr(const nir_instr *instr, FILE *fp);
 void nir_print_deref(const nir_deref_instr *deref, FILE *fp);
 void nir_log_shader_annotated_tagged(enum mesa_log_level level, const char *tag, nir_shader *shader, struct hash_table *annotations);
@@ -5145,6 +5417,8 @@ nir_variable *nir_variable_clone(const nir_variable *c, nir_shader *shader);
 void nir_shader_replace(nir_shader *dest, nir_shader *src);
 
 void nir_shader_serialize_deserialize(nir_shader *s);
+
+bool nir_validate_function(nir_function *func, const char *when);
 
 #ifndef NDEBUG
 void nir_validate_shader(nir_shader *shader, const char *when);
@@ -5280,7 +5554,7 @@ extern simple_mtx_t nir_print_lock;
       if (should_print_nir(nir)) {                                                       \
          if ((nir)->nir_pass_recursed)                                                   \
             printf("%s (finished)\n", #pass);                                            \
-         nir_print_shader(nir, stdout);                                                  \
+         nir_print_shader_dbg(nir, stdout);                                              \
       }                                                                                  \
       nir_metadata_check_validation_flag(nir);                                           \
       nir_validate_progress_finish(nir, &blob_before, true, when);                       \
@@ -5474,10 +5748,10 @@ bool nir_opt_group_loads(nir_shader *shader, nir_load_grouping grouping,
 
 bool nir_shrink_vec_array_vars(nir_shader *shader, nir_variable_mode modes);
 bool nir_split_array_vars(nir_shader *shader, nir_variable_mode modes);
-bool nir_split_var_copies(nir_shader *shader);
 bool nir_separate_merged_clip_cull_io(nir_shader *nir);
 bool nir_split_per_member_structs(nir_shader *shader);
 bool nir_split_struct_vars(nir_shader *shader, nir_variable_mode modes);
+bool nir_opt_scalar_array_vars_to_vec(nir_shader *shader, nir_variable_mode modes);
 
 bool nir_lower_returns_impl(nir_function_impl *impl);
 bool nir_lower_returns(nir_shader *shader);
@@ -5507,6 +5781,23 @@ bool nir_propagate_invariant(nir_shader *shader, bool invariant_prim);
 void nir_lower_var_copy_instr(nir_intrinsic_instr *copy, nir_shader *shader);
 void nir_lower_deref_copy_instr(nir_builder *b,
                                 nir_intrinsic_instr *copy);
+struct nir_lower_var_copies_options {
+   /**
+    * Variable modes for which wildcard array copies may be lowered to loops.
+    * Both source and destination deref modes must be contained in this mask.
+    */
+   nir_variable_mode loop_array_copy_modes;
+
+   /**
+    * This is not the final call to the pass.  It will not mark
+    * var_copies_lowered in the shader.
+    */
+   bool early_lowering;
+};
+
+bool nir_lower_var_copies_with_options(
+   nir_shader *shader,
+   const struct nir_lower_var_copies_options *options);
 bool nir_lower_var_copies(nir_shader *shader);
 
 bool nir_opt_memcpy(nir_shader *shader);
@@ -5537,8 +5828,6 @@ bool nir_lower_indirect_var_derefs_to_if_else_trees(nir_shader *shader,
                                                     const struct set *vars);
 
 bool nir_lower_locals_to_regs(nir_shader *shader, uint8_t bool_bitsize);
-
-bool nir_downgrade_pls_vars(nir_shader *shader);
 
 bool nir_lower_io_vars_to_temporaries(nir_shader *shader,
                                       nir_function_impl *entrypoint,
@@ -5592,6 +5881,13 @@ typedef enum {
     */
    nir_progress_producer = BITFIELD_BIT(0),
    nir_progress_consumer = BITFIELD_BIT(1),
+
+   /* Whether compaction moved a producer output that isn't a generic
+    * varying (VARn or PATCHn) to a different slot or component. This is for
+    * callers that also execute the producer without the consumer, where
+    * those outputs keep their meaning.
+    */
+   nir_progress_producer_builtin_outputs_moved = BITFIELD_BIT(2),
 } nir_opt_varyings_progress;
 
 nir_opt_varyings_progress
@@ -5606,7 +5902,8 @@ void
 nir_opt_varyings_bulk(nir_shader **shaders, uint32_t num_shaders, bool spirv,
                       unsigned max_uniform_comps, unsigned max_ubos,
                       void (*optimize)(nir_shader *, void *),
-                      void *optimize_data);
+                      void *optimize_data,
+                      nir_opt_varyings_progress *pair_progress);
 
 unsigned nir_slot_num_components(gl_varying_slot slot, mesa_shader_stage stage);
 bool nir_slot_is_sysval_output(gl_varying_slot slot,
@@ -5704,7 +6001,27 @@ bool nir_lower_io(nir_shader *shader,
 
 void nir_lower_io_passes(nir_shader *nir, bool renumber_vs_inputs);
 bool nir_io_add_intrinsic_xfb_info(nir_shader *nir);
-bool nir_lower_io_indirect_loads(nir_shader *nir, nir_variable_mode modes);
+
+typedef struct {
+   /* Address format of the store_global addresses. Must be a plain global
+    * format (nir_address_format_32bit_global or _64bit_global).
+    */
+   nir_address_format address_format;
+   /* Keep the lowered store_output intrinsics instead of removing them,
+    * for drivers that rasterize and capture in the same draw.
+    */
+   bool keep_outputs;
+} nir_lower_xfb_to_stores_options;
+
+bool nir_lower_xfb_to_stores(nir_shader *nir, const nir_lower_xfb_to_stores_options *options);
+
+typedef enum {
+   nir_io_indirect_loads_lower_vertex_index = BITFIELD_BIT(0),
+   nir_io_indirect_loads_lower_divergent_offset_only = BITFIELD_BIT(1),
+} nir_lower_io_indirect_loads_options;
+
+bool nir_lower_io_indirect_loads(nir_shader *nir, nir_variable_mode modes,
+                                 nir_lower_io_indirect_loads_options options);
 bool nir_remove_outputs(nir_shader *shader, mesa_shader_stage next_stage,
                         uint64_t remove_varying, uint64_t remove_sysval);
 
@@ -6122,6 +6439,7 @@ typedef struct nir_lower_subgroups_options {
    bool lower_shuffle_to_32bit : 1;
    bool lower_shuffle_to_swizzle_amd : 1;
    bool lower_shuffle : 1;
+   bool lower_coarse_derivs : 1;
    bool lower_quad : 1;
    bool lower_quad_broadcast_dynamic : 1;
    bool lower_quad_broadcast_dynamic_to_const : 1;
@@ -6153,6 +6471,7 @@ typedef struct nir_lower_compute_system_values_options {
    bool lower_local_invocation_index : 1;
    bool lower_cs_local_id_to_index : 1;
    bool lower_workgroup_id_to_index : 1;
+   bool lower_global_invocation_id : 1;
    bool global_id_is_32bit : 1;
    /* At shader execution time, check if WorkGroupId should be 1D
     * and compute it quickly. Fall back to slow computation if not.
@@ -6253,9 +6572,12 @@ typedef struct nir_lower_tex_options {
    unsigned lower_y41x_external;
    unsigned lower_sx10_external;
    unsigned lower_sx12_external;
+   unsigned yuv_msb_aligned_external;
+   unsigned yuv_native_unorm_external;
    unsigned bt709_external;
    unsigned bt2020_external;
    unsigned yuv_full_range_external;
+   unsigned bypass_csc_external;
 
    /**
     * To emulate certain texture wrap modes, this can be used
@@ -6274,6 +6596,13 @@ typedef struct nir_lower_tex_options {
    unsigned saturate_s;
    unsigned saturate_t;
    unsigned saturate_r;
+   unsigned saturate_lod_zero;
+
+   /* Bitmask of samplers whose txl LOD <= 0.5 is replaced with 0.0, moving
+    * the magnification switch-over point from a lambda of 0 to the 0.5 that
+    * ES 2.0 and GL up to 3.0 ask for.
+    */
+   unsigned lower_txl_mag_switchover;
 
    /* Bitmask of textures that need swizzling.
     *
@@ -6416,6 +6745,15 @@ typedef struct nir_lower_tex_options {
    bool lower_tg4_shadow_to_16bit;
 
    /**
+    * This callback will be use if non NULL, otherwise nir_get_texture_size()
+    * will be used.
+    *
+    * This is useful for HW with undefined behavior in some cases (like min
+    * LOD clamping).
+    */
+   nir_def *(*build_txs_lod0)(nir_builder *b, nir_tex_instr *tex, void *data);
+
+   /**
     * Payload data to be sent to callback / filter functions.
     */
    void *callback_data;
@@ -6434,12 +6772,29 @@ typedef struct nir_lower_tex_shadow_swizzle {
    unsigned swizzle_a : 3;
 } nir_lower_tex_shadow_swizzle;
 
+typedef struct nir_lower_tex_shadow_options {
+   /* Number of entries in compare_func and tex_swizzles */
+   unsigned n_states;
+   const enum compare_func *compare_func;
+   const nir_lower_tex_shadow_swizzle *tex_swizzles;
+
+   /* Mask for samplers with a fixed point format. Their reference value is clamped
+    * to [0, 1].
+    * The mask is indexed by sampler binding. Bindings >= 32 are in no
+    * mask.
+    */
+   uint32_t fixed_point_samplers;
+
+   /* Samplers to leave alone, e.g. when the HW can do the compare */
+   uint32_t skip_samplers;
+
+   /* Lower shadow textureGather() to a plain gather and a compare */
+   bool lower_tg4;
+} nir_lower_tex_shadow_options;
+
 bool
 nir_lower_tex_shadow(nir_shader *s,
-                     unsigned n_states,
-                     enum compare_func *compare_func,
-                     nir_lower_tex_shadow_swizzle *tex_swizzles,
-                     bool is_fixed_point_format);
+                     const nir_lower_tex_shadow_options *options);
 
 bool
 nir_update_image_intrinsic_from_var(nir_shader *nir);
@@ -6508,6 +6863,17 @@ typedef struct nir_lower_idiv_options {
     * division lowering
     */
    bool allow_fp16;
+
+   /* Correct 32-bit udiv in fp32.  For hardware where umul_high
+    * expands and frcp/ffma are one instruction.  Reciprocal nudged
+    * down 8 ulp.  Holds for rcp error in [-128, +8] ulp.
+    */
+   bool fp32_udiv_correction;
+
+   /* Skip instructions with a bit size smaller than this. The default 0
+    * lowers all sizes up to 32 bits.
+    */
+   unsigned min_bit_size;
 } nir_lower_idiv_options;
 
 bool nir_lower_idiv(nir_shader *shader, const nir_lower_idiv_options *options);
@@ -6515,8 +6881,6 @@ bool nir_lower_idiv(nir_shader *shader, const nir_lower_idiv_options *options);
 typedef struct nir_input_attachment_options {
    bool use_ia_coord_intrin;
    bool use_view_id_for_layer;
-   bool gmem_depth_stencil_ir3;
-   uint32_t gmem_input_attachment_ir3;
 } nir_input_attachment_options;
 
 bool nir_lower_input_attachments(nir_shader *shader,
@@ -6794,6 +7158,13 @@ typedef struct nir_lower_ssbo_options {
     * add bounds checks for all SSBO accesses.
     */
    bool bounds_check;
+
+   /* Bit size of addresses generated by the pass. This applies to
+    * load_ssbo_address and global memory accesses. 0 means 64.
+    * Drivers with 32-bit GPU addresses can use 32 to avoid
+    * narrowing the addresses afterwards.
+    */
+   unsigned addr_bit_size;
 } nir_lower_ssbo_options;
 
 bool nir_lower_ssbo(nir_shader *shader, const nir_lower_ssbo_options *opts);
@@ -6831,9 +7202,10 @@ bool nir_opt_algebraic_before_ffma(nir_shader *shader);
 bool nir_opt_algebraic_before_lower_int64(nir_shader *shader);
 bool nir_opt_algebraic_late(nir_shader *shader);
 bool nir_opt_algebraic_distribute_src_mods(nir_shader *shader);
-bool nir_opt_algebraic_integer_promotion(nir_shader *shader);
+bool nir_opt_algebraic_integer_promotion(nir_shader *shader, unsigned min_bit_size);
 bool nir_opt_reassociate_matrix_mul(nir_shader *shader);
 bool nir_opt_reassociate_for_fma(nir_shader *shader);
+bool nir_opt_algebraic_sorts(nir_shader *shader);
 bool nir_opt_constant_folding(nir_shader *shader);
 
 bool nir_opt_fp_math_ctrl(nir_shader *shader);
@@ -6876,21 +7248,24 @@ bool nir_opt_deref(nir_shader *shader);
 
 bool nir_opt_find_array_copies(nir_shader *shader);
 
+bool nir_def_is_invocation_id(const nir_shader *shader, nir_def *def);
 bool nir_def_is_frag_coord_z(nir_def *def);
 bool nir_opt_fragdepth(nir_shader *shader);
 
 bool nir_opt_gcm(nir_shader *shader, bool value_number);
 
-bool nir_opt_generate_bfi(nir_shader *shader);
-
 bool nir_opt_idiv_const(nir_shader *shader, unsigned min_bit_size);
 
 bool nir_opt_mqsad(nir_shader *shader);
 
+bool nir_opt_uadd_carry(nir_shader *shader, unsigned bit_sizes);
+
 typedef enum {
-   nir_opt_if_optimize_phi_true_false = (1 << 0),
-   nir_opt_if_avoid_64bit_phis = (1 << 1),
+   nir_opt_if_optimize_phi_true_false = BITFIELD_BIT(0),
+   nir_opt_if_avoid_64bit_phis =        BITFIELD_BIT(1),
+   nir_opt_if_avoid_fusing_successors = BITFIELD_BIT(2),
 } nir_opt_if_options;
+MESA_DEFINE_CPP_ENUM_BITFIELD_OPERATORS(nir_opt_if_options)
 
 bool nir_opt_if(nir_shader *shader, nir_opt_if_options options);
 
@@ -6937,8 +7312,17 @@ typedef enum {
    nir_move_load_frag_coord =          BITFIELD_BIT(22),
 
    /* The following options only impact load_global/ubo/ssbo. */
-   nir_move_only_convergent =          BITFIELD_BIT(30),
-   nir_move_only_divergent =           BITFIELD_BIT(31),
+   nir_move_only_convergent =          BITFIELD_BIT(23),
+   nir_move_only_divergent =           BITFIELD_BIT(24),
+
+   nir_move_all =
+      nir_move_const_undef | nir_move_alu | nir_move_copies |
+      nir_move_comparisons | nir_move_tex_sample | nir_move_tex_load |
+      nir_move_tex_load_fragment_mask | nir_move_tex_lod | nir_move_tex_query |
+      nir_move_load_image | nir_move_load_image_fragment_mask |
+      nir_move_query_image | nir_move_load_input | nir_move_load_global |
+      nir_move_load_ubo | nir_move_load_ssbo | nir_move_load_uniform |
+      nir_move_load_buffer_amd | nir_move_load_frag_coord,
 } nir_move_options;
 
 bool nir_can_move_instr(nir_instr *instr, nir_move_options options);
@@ -7007,7 +7391,10 @@ typedef enum {
     * This is true for backends using nir_opt_preamble even if there's no scalar
     * ALU, since non-divergence is a decent proxy for uniformity.
     */
-   nir_reassociate_scalar_math = (1 << 1),
+   nir_reassociate_scalar_int_math   = (1 << 1),
+   nir_reassociate_scalar_float_math = (1 << 2),
+   nir_reassociate_scalar_math       = nir_reassociate_scalar_int_math |
+                                       nir_reassociate_scalar_float_math,
 } nir_reassociate_options;
 
 bool nir_opt_reassociate(nir_shader *shader, nir_reassociate_options opts);
@@ -7040,9 +7427,20 @@ bool nir_opt_uniform_atomics(nir_shader *shader, bool fs_atomics_predicated);
 bool nir_opt_uniform_subgroup(nir_shader *shader,
                               const nir_lower_subgroups_options *);
 
+typedef struct nir_opt_shared_vars_to_subgroup_options {
+   bool optimize_constant_access_to_uniform;
+   bool optimize_divergent_access_to_shuffle;
+
+   /* Whether workgroup ids are assigned in linear order inside
+    * the subgroups.
+    */
+   bool linear_workgroup_ids;
+   unsigned ballot_num_components;
+   unsigned ballot_size;
+} nir_opt_shared_vars_to_subgroup_options;
+
 bool nir_opt_shared_vars_to_subgroup(nir_shader *shader,
-                                     unsigned ballot_num_components,
-                                     unsigned ballot_size);
+                                     const nir_opt_shared_vars_to_subgroup_options *options);
 
 bool nir_opt_vectorize(nir_shader *shader, nir_vectorize_cb filter,
                        void *data);
@@ -7131,6 +7529,12 @@ bool
 nir_addition_might_overflow(nir_shader *shader, struct hash_table *range_ht,
                             nir_scalar ssa, unsigned const_val);
 
+bool
+nir_is_op_nuw(nir_shader *shader, struct hash_table *range_ht, nir_op op, nir_scalar src0, nir_scalar src1);
+
+bool
+nir_is_scalar_nuw(nir_shader *shader, struct hash_table *range_ht, nir_scalar scalar);
+
 typedef struct nir_opt_preamble_options {
    /* True if gl_DrawID is considered uniform, i.e. if the preamble is run
     * at least once per "internal" draw rather than per user-visible draw.
@@ -7189,7 +7593,8 @@ nir_opt_preamble(nir_shader *shader,
 nir_function_impl *nir_shader_get_preamble(nir_shader *shader);
 
 bool nir_lower_point_smooth(nir_shader *shader, bool set_barycentrics);
-bool nir_lower_poly_line_smooth(nir_shader *shader, unsigned num_smooth_aa_sample);
+bool nir_lower_poly_line_smooth(nir_shader *shader, bool use_load_sample_mask_in,
+                                unsigned num_smooth_aa_sample);
 
 bool nir_mod_analysis(nir_scalar val, nir_alu_type val_type, unsigned div, unsigned *mod);
 
@@ -7396,13 +7801,59 @@ typedef struct {
 void nir_gather_output_clipper_var_groups(nir_shader *nir,
                                           nir_output_clipper_var_groups *groups);
 
-bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader, unsigned m_gran, unsigned n_gran, unsigned k_gran);
+struct nir_lower_coopmat_args {
+   unsigned m_gran;
+   unsigned n_gran;
+   unsigned k_gran;
+};
+
+bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader,
+                                                      const struct nir_lower_coopmat_args *args);
 
 bool nir_unlower_io_to_vars(nir_shader *nir, bool keep_intrinsics);
 
 bool nir_opt_barycentric(nir_shader *shader, bool lower_sample_to_pos);
 
 bool nir_normalize_sin_cos(nir_shader *shader);
+
+/*
+ * Intermediate state for tensor addressing calculations.
+ * Drivers call the init for this with the call operation,
+ * then in a loop use it to calculate the tensor ptr.
+ */
+struct nir_calc_tensor_info {
+   nir_deref_instr *view;
+   nir_def *spans;
+   nir_def *strides;
+   nir_def *offsets;
+   nir_def *block_sizes;
+   nir_def *layout_dims;
+   nir_def *clamp_value;
+   nir_def *clip_row_offset;
+   nir_def *clip_col_offset;
+   nir_def *clip_row_span;
+   nir_def *clip_col_span;
+   nir_def *view_dims;
+   nir_def *view_strides;
+   uint32_t cols;
+   uint32_t row_imm_offset;
+   uint32_t col_imm_offset;
+   uint8_t view_permutations[NIR_TENSOR_VIEW_MAX_PERMUTATIONS];
+   bool view_has_dims;
+   bool use_vec_decode;
+   struct glsl_cmat_description desc;
+   nir_tensor_clamp_mode clamp_mode;
+   nir_if *clipped_if;
+   nir_def *do_clamp;
+   nir_function *decode_fnptr;
+   nir_function *decode_vec_fnptr;
+};
+
+void nir_calc_tensor_derefs_init(nir_builder *b, struct nir_calc_tensor_info *info,
+                                 nir_cmat_call_instr *call);
+nir_def *nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
+                                nir_def *row, nir_def *col,
+                                nir_deref_instr **iter_deref_p);
 
 #include "nir_inline_helpers.h"
 

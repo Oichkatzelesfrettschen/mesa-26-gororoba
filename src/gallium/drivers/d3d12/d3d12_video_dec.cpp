@@ -55,6 +55,114 @@ d3d12_video_decoder_pool_current_index(struct d3d12_video_decoder *pD3D12Dec)
    return static_cast<size_t>(pD3D12Dec->m_fenceValue % D3D12_VIDEO_DEC_ASYNC_DEPTH);
 }
 
+static void
+d3d12_video_decoder_transition_output_subresource(struct d3d12_video_decoder *pD3D12Dec,
+                                                  ID3D12Resource *pResource,
+                                                  uint32_t subresourceIndex)
+{
+   CD3DX12_RESOURCE_DESC desc(GetDesc(pResource));
+   uint32_t MipLevel, PlaneSlice, ArraySlice;
+   D3D12DecomposeSubresource(subresourceIndex,
+                             desc.MipLevels,
+                             desc.ArraySize(),
+                             MipLevel,
+                             ArraySlice,
+                             PlaneSlice);
+
+   uint32_t planeCount = (desc.Format == pD3D12Dec->m_decodeFormatInfo.Format) ?
+      pD3D12Dec->m_decodeFormatInfo.PlaneCount :
+      d3d12_non_opaque_plane_count(desc.Format);
+
+   for (PlaneSlice = 0; PlaneSlice < planeCount; PlaneSlice++) {
+      uint planeSubresource = desc.CalcSubresource(MipLevel, ArraySlice, PlaneSlice);
+
+      D3D12_RESOURCE_BARRIER resourceBarrierCommonToDecode[1] = {
+         CD3DX12_RESOURCE_BARRIER::Transition(pResource,
+                                              D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
+                                              planeSubresource),
+      };
+      pD3D12Dec->m_spDecodeCommandList->ResourceBarrier(1u, resourceBarrierCommonToDecode);
+   }
+
+   // Schedule reverse (back to common) transitions before command list closes for current frame
+   for (PlaneSlice = 0; PlaneSlice < planeCount; PlaneSlice++) {
+      uint planeSubresource = desc.CalcSubresource(MipLevel, ArraySlice, PlaneSlice);
+      pD3D12Dec->m_transitionsBeforeCloseCmdList.push_back(
+         CD3DX12_RESOURCE_BARRIER::Transition(pResource,
+                                              D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
+                                              D3D12_RESOURCE_STATE_COMMON,
+                                              planeSubresource));
+   }
+}
+
+static DXGI_COLOR_SPACE_TYPE
+d3d12_video_decoder_legacy_color_space(DXGI_FORMAT format)
+{
+   enum pipe_format pipeFmt = d3d12_get_pipe_format(format);
+   return d3d12_convert_from_legacy_color_space(
+      !util_format_is_yuv(pipeFmt),
+      util_format_get_blocksize(pipeFmt) * 8 /*bytes to bits conversion*/,
+      /* StudioRGB= */ false,
+      /* P709= */ true,
+      /* StudioYUV= */ true);
+}
+
+static bool
+d3d12_video_decoder_supports_decode_conversion(struct d3d12_video_decoder *pD3D12Dec,
+                                               uint32_t decodeWidth,
+                                               uint32_t decodeHeight,
+                                               DXGI_FORMAT decodeFormat,
+                                               DXGI_COLOR_SPACE_TYPE decodeColorSpace,
+                                               DXGI_FORMAT outputFormat,
+                                               DXGI_COLOR_SPACE_TYPE outputColorSpace)
+{
+   auto &cache = pD3D12Dec->m_decodeConversionSupportCache;
+   const D3D12_VIDEO_DECODE_CONFIGURATION &cfg = pD3D12Dec->m_decoderDesc.Configuration;
+   if (cache.valid &&
+       memcmp(&cache.configuration.DecodeProfile, &cfg.DecodeProfile, sizeof(GUID)) == 0 &&
+       cache.configuration.BitstreamEncryption == cfg.BitstreamEncryption &&
+       cache.configuration.InterlaceType == cfg.InterlaceType &&
+       cache.decodeWidth == decodeWidth &&
+       cache.decodeHeight == decodeHeight &&
+       cache.decodeFormat == decodeFormat &&
+       cache.decodeColorSpace == decodeColorSpace &&
+       cache.outputFormat == outputFormat &&
+       cache.outputColorSpace == outputColorSpace) {
+      return cache.supported;
+   }
+
+   D3D12_FEATURE_DATA_VIDEO_DECODE_CONVERSION_SUPPORT conversionSupport = {};
+   conversionSupport.NodeIndex = pD3D12Dec->m_NodeIndex;
+   conversionSupport.Configuration = cfg;
+   conversionSupport.DecodeSample.Width = decodeWidth;
+   conversionSupport.DecodeSample.Height = decodeHeight;
+   conversionSupport.DecodeSample.Format.Format = decodeFormat;
+   conversionSupport.DecodeSample.Format.ColorSpace = decodeColorSpace;
+   conversionSupport.OutputFormat.Format = outputFormat;
+   conversionSupport.OutputFormat.ColorSpace = outputColorSpace;
+   conversionSupport.FrameRate = { 0, 0 };
+   conversionSupport.BitRate = 0;
+
+   HRESULT hr = pD3D12Dec->m_spD3D12VideoDevice->CheckFeatureSupport(
+      D3D12_FEATURE_VIDEO_DECODE_CONVERSION_SUPPORT,
+      &conversionSupport,
+      sizeof(conversionSupport));
+   bool supported = SUCCEEDED(hr) &&
+      ((conversionSupport.SupportFlags & D3D12_VIDEO_DECODE_CONVERSION_SUPPORT_FLAG_SUPPORTED) != 0);
+
+   cache.valid = true;
+   cache.supported = supported;
+   cache.configuration = cfg;
+   cache.decodeWidth = decodeWidth;
+   cache.decodeHeight = decodeHeight;
+   cache.decodeFormat = decodeFormat;
+   cache.decodeColorSpace = decodeColorSpace;
+   cache.outputFormat = outputFormat;
+   cache.outputColorSpace = outputColorSpace;
+   return supported;
+}
+
 struct pipe_video_codec *
 d3d12_video_create_decoder(struct pipe_context *context, const struct pipe_video_codec *codec)
 {
@@ -170,12 +278,17 @@ d3d12_video_decoder_destroy(struct pipe_video_codec *codec)
    // Flush and wait for completion of any in-flight GPU work before destroying objects
    d3d12_video_decoder_flush(codec);
    if (pD3D12Dec->m_fenceValue > 1 /* Check we submitted at least one frame */) {
-      d3d12_video_decoder_sync_completion(codec, (pD3D12Dec->m_fenceValue - 1u) % D3D12_VIDEO_DEC_ASYNC_DEPTH, OS_TIMEOUT_INFINITE);
+      d3d12_fence_finish(pD3D12Dec->m_inflightResourcesPool[(pD3D12Dec->m_fenceValue - 1u) % D3D12_VIDEO_DEC_ASYNC_DEPTH].m_fence.get(), OS_TIMEOUT_INFINITE);
       struct pipe_fence_handle *context_queue_completion_fence = NULL;
       pD3D12Dec->base.context->flush(pD3D12Dec->base.context, &context_queue_completion_fence, PIPE_FLUSH_ASYNC | PIPE_FLUSH_HINT_FINISH);
       pD3D12Dec->m_pD3D12Screen->base.fence_finish(&pD3D12Dec->m_pD3D12Screen->base, NULL, context_queue_completion_fence, OS_TIMEOUT_INFINITE);
       pD3D12Dec->m_pD3D12Screen->base.fence_reference(&pD3D12Dec->m_pD3D12Screen->base, &context_queue_completion_fence, NULL);
    }
+
+   // Reset older batches before destroying the decoder
+   // to avoid leaving command allocators in a non-reset state
+   for (uint32_t i = 0; i < D3D12_VIDEO_DEC_ASYNC_DEPTH; ++i)
+      (void) d3d12_video_decoder_sync_completion(codec, i, 0);
 
    //
    // Destroys a decoder
@@ -227,9 +340,13 @@ d3d12_video_decoder_begin_frame(struct pipe_video_codec *codec,
       debug_printf("[d3d12_video_decoder] d3d12_video_decoder_begin_frame Waiting for completion of in flight resource "
                    "sets with previous work\n");
       ASSERTED bool wait_res =
-         d3d12_video_decoder_sync_completion(codec, pD3D12Dec->m_fenceValue % D3D12_VIDEO_DEC_ASYNC_DEPTH, OS_TIMEOUT_INFINITE);
+         d3d12_fence_finish(pD3D12Dec->m_inflightResourcesPool[pD3D12Dec->m_fenceValue % D3D12_VIDEO_DEC_ASYNC_DEPTH].m_fence.get(), OS_TIMEOUT_INFINITE);
       assert(wait_res);
    }
+
+   // Opportunistically reset batches
+   for (uint32_t i = 0; i < D3D12_VIDEO_DEC_ASYNC_DEPTH; ++i)
+      (void) d3d12_video_decoder_sync_completion(codec, i, 0);
 
    HRESULT hr = pD3D12Dec->m_spDecodeCommandList->Reset(
       pD3D12Dec->m_inflightResourcesPool[d3d12_video_decoder_pool_current_index(pD3D12Dec)].m_spCommandAllocator.Get());
@@ -374,6 +491,8 @@ d3d12_video_decoder_store_upper_layer_references(struct d3d12_video_decoder *pD3
 {
 #if D3D12_VIDEO_ANY_DECODER_ENABLED
    pD3D12Dec->m_pCurrentDecodeTarget = target;
+   // Reset each frame; only AV1 frames with film grain enabled set it below.
+   pD3D12Dec->m_pCurrentFilmGrainTarget = nullptr;
    switch (pD3D12Dec->m_d3d12DecProfileType) {
 #if VIDEO_CODEC_H264DEC
       case d3d12_video_decode_profile_type_h264:
@@ -394,6 +513,11 @@ d3d12_video_decoder_store_upper_layer_references(struct d3d12_video_decoder *pD3
       {
          pipe_av1_picture_desc *pPicControlAV1 = (pipe_av1_picture_desc *) picture;
          pD3D12Dec->m_pCurrentReferenceTargets = pPicControlAV1->ref;
+         // AV1 film grain is applied to a separate display surface; the decoded (grain-free)
+         // reconstruction still goes to the DPB. Capture it here so end_frame can route the
+         // grain-applied output to it instead of the reconstruction target.
+         if (pPicControlAV1->picture_parameter.film_grain_info.film_grain_info_fields.apply_grain)
+            pD3D12Dec->m_pCurrentFilmGrainTarget = pPicControlAV1->film_grain_target;
       } break;
 #endif
 #if VIDEO_CODEC_VP9DEC
@@ -540,14 +664,14 @@ d3d12_video_decoder_end_frame(struct pipe_video_codec *codec,
    /// Clear texture (no reference only flags in resource allocation) to use as decode output to send downstream for
    /// display/consumption
    ///
-   ID3D12Resource *pOutputD3D12Texture;
+   ID3D12Resource *pOutputD3D12Texture = nullptr;
    uint outputD3D12Subresource = 0;
 
    ///
    /// Ref Only texture (with reference only flags in resource allocation) to use as reconstructed picture decode output
    /// and to store as future reference in DPB
    ///
-   ID3D12Resource *pRefOnlyOutputD3D12Texture;
+   ID3D12Resource *pRefOnlyOutputD3D12Texture = nullptr;
    uint refOnlyOutputD3D12Subresource = 0;
 
    if (!d3d12_video_decoder_prepare_for_decode_frame(pD3D12Dec,
@@ -564,6 +688,96 @@ d3d12_video_decoder_end_frame(struct pipe_video_codec *codec,
                    pD3D12Dec->m_fenceValue);
       assert(false);
       return 1;
+   }
+
+   bool fReferenceOnly = (pD3D12Dec->m_ConfigDecoderSpecificFlags &
+                          d3d12_video_decode_config_specific_flag_reference_only_textures_required) != 0;
+
+   // Grain-free reconstruction surface already registered in the DPB above:
+   // - reference-only configs: dedicated REFERENCE_ONLY DPB slot (AOT or TextureArray)
+   // - Tier 2 non-reference-only: target->texture (subresource 0)
+   // - Tier 1 non-reference-only: internal DPB TextureArray slot
+   ID3D12Resource *pConversionRefTexture = fReferenceOnly ? pRefOnlyOutputD3D12Texture : pOutputD3D12Texture;
+   uint conversionRefSubresource = fReferenceOnly ? refOnlyOutputD3D12Subresource : outputD3D12Subresource;
+
+   bool enableConversion = fReferenceOnly;
+   bool outputWrittenToPipeBuffer = pD3D12Dec->m_spDPBManager->is_pipe_buffer_underlying_output_decode_allocation();
+   struct pipe_video_buffer *pFallbackCopyTarget = target;
+
+   const D3D12_VIDEO_DECODER_HEAP_DESC HeapDesc = GetDesc(pD3D12Dec->m_spVideoDecoderHeap.Get());
+
+   // AV1 film grain: route the grain-applied output to film_grain_target while keeping the
+   // grain-free reconstruction in pConversionRefTexture (stored in the DPB).
+   // On reference-only configs ConversionArguments is already enabled; on non-reference-only
+   // configs (both Tier 2 AOT and Tier 1 TextureArray DPB), independently enable
+   // ConversionArguments when film_grain_target is distinct from the DPB reconstruction surface
+   // and the driver reports D3D12_FEATURE_VIDEO_DECODE_CONVERSION_SUPPORT.
+   if (pD3D12Dec->m_pCurrentFilmGrainTarget) {
+      struct d3d12_video_buffer *pFGVideoBuffer =
+         (struct d3d12_video_buffer *) pD3D12Dec->m_pCurrentFilmGrainTarget;
+      ID3D12Resource *pFGD3D12Texture = d3d12_resource_resource(pFGVideoBuffer->texture);
+
+      if (fReferenceOnly) {
+         if (pFGD3D12Texture != pOutputD3D12Texture) {
+            pOutputD3D12Texture = pFGD3D12Texture;
+            outputD3D12Subresource = 0;
+            d3d12_promote_to_permanent_residency(pD3D12Dec->m_pD3D12Screen, &pFGVideoBuffer->texture, 1);
+         }
+      } else if (pFGD3D12Texture != pConversionRefTexture) {
+         // m_pCurrentFilmGrainTarget is only populated for AV1 frames with apply_grain != 0.
+         if (pD3D12Screen->vendor_id == 0x8086 /* HW_VENDOR_INTEL */) {
+            // Intel's D3D12 AV1 UMD (igd12dxva64) crashes when ConversionArguments.Enable is set
+            // for AV1 (null SFC input surface dereference), and instead maintains an internal
+            // grain-free DPB keyed by CurrPicTextureIndex while writing grain-applied output
+            // directly to pOutputTexture2D when apply_grain is set.
+            pOutputD3D12Texture = pFGD3D12Texture;
+            outputD3D12Subresource = 0;
+            d3d12_promote_to_permanent_residency(pD3D12Dec->m_pD3D12Screen, &pFGVideoBuffer->texture, 1);
+            outputWrittenToPipeBuffer = true;
+         } else {
+            const D3D12_RESOURCE_DESC descRef = GetDesc(pConversionRefTexture);
+            const D3D12_RESOURCE_DESC descFG = GetDesc(pFGD3D12Texture);
+            DXGI_COLOR_SPACE_TYPE fgDecodeCS = d3d12_video_decoder_legacy_color_space(descRef.Format);
+            DXGI_COLOR_SPACE_TYPE fgOutputCS = d3d12_video_decoder_legacy_color_space(descFG.Format);
+            bool dimensionsFitHeap =
+               descRef.Width >= HeapDesc.DecodeWidth &&
+               descRef.Height >= HeapDesc.DecodeHeight &&
+               descFG.Width >= HeapDesc.DecodeWidth &&
+               descFG.Height >= HeapDesc.DecodeHeight;
+
+            if (dimensionsFitHeap &&
+                d3d12_video_decoder_supports_decode_conversion(pD3D12Dec,
+                                                               HeapDesc.DecodeWidth,
+                                                               HeapDesc.DecodeHeight,
+                                                               descRef.Format,
+                                                               fgDecodeCS,
+                                                               descFG.Format,
+                                                               fgOutputCS)) {
+               enableConversion = true;
+               pOutputD3D12Texture = pFGD3D12Texture;
+               outputD3D12Subresource = 0;
+               d3d12_promote_to_permanent_residency(pD3D12Dec->m_pD3D12Screen, &pFGVideoBuffer->texture, 1);
+               // DecodeFrame writes the grain-applied output directly into film_grain_target and the
+               // grain-free reconstruction into the DPB (pConversionRefTexture), so no fallback copy
+               // is needed (even on TextureArray DPB configs).
+               outputWrittenToPipeBuffer = true;
+            } else {
+               // Driver does not support 1:1 decode conversion for these surfaces: cannot separate
+               // grain-applied output from the grain-free DPB reconstruction in one DecodeFrame call.
+               // Disable film grain to keep DPB references grain-free and copy the reconstruction
+               // to film_grain_target.
+#if VIDEO_CODEC_AV1DEC
+               if (pD3D12Dec->m_d3d12DecProfileType == d3d12_video_decode_profile_type_av1) {
+                  DXVA_PicParams_AV1 *pAV1PicParams =
+                     d3d12_video_decoder_get_current_dxva_picparams<DXVA_PicParams_AV1>(pD3D12Dec);
+                  memset(&pAV1PicParams->film_grain, 0, sizeof(pAV1PicParams->film_grain));
+               }
+#endif
+               outputWrittenToPipeBuffer = false;
+               pFallbackCopyTarget = pD3D12Dec->m_pCurrentFilmGrainTarget;
+            }
+         }
+      }
    }
 
    ///
@@ -609,67 +823,35 @@ d3d12_video_decoder_end_frame(struct pipe_video_codec *codec,
    d3d12OutputArguments.pOutputTexture2D = pOutputD3D12Texture;
    d3d12OutputArguments.OutputSubresource = outputD3D12Subresource;
 
-   bool fReferenceOnly = (pD3D12Dec->m_ConfigDecoderSpecificFlags &
-                          d3d12_video_decode_config_specific_flag_reference_only_textures_required) != 0;
-   if (fReferenceOnly) {
+   if (enableConversion) {
       d3d12OutputArguments.ConversionArguments.Enable = true;
 
-      assert(pRefOnlyOutputD3D12Texture);
-      d3d12OutputArguments.ConversionArguments.pReferenceTexture2D = pRefOnlyOutputD3D12Texture;
-      d3d12OutputArguments.ConversionArguments.ReferenceSubresource = refOnlyOutputD3D12Subresource;
+      assert(pConversionRefTexture);
+      d3d12OutputArguments.ConversionArguments.pReferenceTexture2D = pConversionRefTexture;
+      d3d12OutputArguments.ConversionArguments.ReferenceSubresource = conversionRefSubresource;
 
-      const D3D12_RESOURCE_DESC &descReference = GetDesc(d3d12OutputArguments.ConversionArguments.pReferenceTexture2D);
-      d3d12OutputArguments.ConversionArguments.DecodeColorSpace = d3d12_convert_from_legacy_color_space(
-         !util_format_is_yuv(d3d12_get_pipe_format(descReference.Format)),
-         util_format_get_blocksize(d3d12_get_pipe_format(descReference.Format)) * 8 /*bytes to bits conversion*/,
-         /* StudioRGB= */ false,
-         /* P709= */ true,
-         /* StudioYUV= */ true);
+      const D3D12_RESOURCE_DESC descReference = GetDesc(d3d12OutputArguments.ConversionArguments.pReferenceTexture2D);
+      d3d12OutputArguments.ConversionArguments.DecodeColorSpace =
+         d3d12_video_decoder_legacy_color_space(descReference.Format);
 
-      const D3D12_RESOURCE_DESC &descOutput = GetDesc(d3d12OutputArguments.pOutputTexture2D);
-      d3d12OutputArguments.ConversionArguments.OutputColorSpace = d3d12_convert_from_legacy_color_space(
-         !util_format_is_yuv(d3d12_get_pipe_format(descOutput.Format)),
-         util_format_get_blocksize(d3d12_get_pipe_format(descOutput.Format)) * 8 /*bytes to bits conversion*/,
-         /* StudioRGB= */ false,
-         /* P709= */ true,
-         /* StudioYUV= */ true);
+      const D3D12_RESOURCE_DESC descOutput = GetDesc(d3d12OutputArguments.pOutputTexture2D);
+      d3d12OutputArguments.ConversionArguments.OutputColorSpace =
+         d3d12_video_decoder_legacy_color_space(descOutput.Format);
 
-      const D3D12_VIDEO_DECODER_HEAP_DESC &HeapDesc = GetDesc(pD3D12Dec->m_spVideoDecoderHeap.Get());
       d3d12OutputArguments.ConversionArguments.OutputWidth = HeapDesc.DecodeWidth;
       d3d12OutputArguments.ConversionArguments.OutputHeight = HeapDesc.DecodeHeight;
    } else {
       d3d12OutputArguments.ConversionArguments.Enable = false;
    }
 
-   CD3DX12_RESOURCE_DESC outputDesc(GetDesc(d3d12OutputArguments.pOutputTexture2D));
-   uint32_t MipLevel, PlaneSlice, ArraySlice;
-   D3D12DecomposeSubresource(d3d12OutputArguments.OutputSubresource,
-                             outputDesc.MipLevels,
-                             outputDesc.ArraySize(),
-                             MipLevel,
-                             ArraySlice,
-                             PlaneSlice);
-
-   for (PlaneSlice = 0; PlaneSlice < pD3D12Dec->m_decodeFormatInfo.PlaneCount; PlaneSlice++) {
-      uint planeOutputSubresource = outputDesc.CalcSubresource(MipLevel, ArraySlice, PlaneSlice);
-
-      D3D12_RESOURCE_BARRIER resourceBarrierCommonToDecode[1] = {
-         CD3DX12_RESOURCE_BARRIER::Transition(d3d12OutputArguments.pOutputTexture2D,
-                                              D3D12_RESOURCE_STATE_COMMON,
-                                              D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
-                                              planeOutputSubresource),
-      };
-      pD3D12Dec->m_spDecodeCommandList->ResourceBarrier(1u, resourceBarrierCommonToDecode);
-   }
-
-   // Schedule reverse (back to common) transitions before command list closes for current frame
-   for (PlaneSlice = 0; PlaneSlice < pD3D12Dec->m_decodeFormatInfo.PlaneCount; PlaneSlice++) {
-      uint planeOutputSubresource = outputDesc.CalcSubresource(MipLevel, ArraySlice, PlaneSlice);
-      pD3D12Dec->m_transitionsBeforeCloseCmdList.push_back(
-         CD3DX12_RESOURCE_BARRIER::Transition(d3d12OutputArguments.pOutputTexture2D,
-                                              D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
-                                              D3D12_RESOURCE_STATE_COMMON,
-                                              planeOutputSubresource));
+   d3d12_video_decoder_transition_output_subresource(pD3D12Dec,
+                                                     d3d12OutputArguments.pOutputTexture2D,
+                                                     d3d12OutputArguments.OutputSubresource);
+   if (d3d12OutputArguments.ConversionArguments.Enable) {
+      assert(d3d12OutputArguments.ConversionArguments.pReferenceTexture2D != d3d12OutputArguments.pOutputTexture2D);
+      d3d12_video_decoder_transition_output_subresource(pD3D12Dec,
+                                                        d3d12OutputArguments.ConversionArguments.pReferenceTexture2D,
+                                                        d3d12OutputArguments.ConversionArguments.ReferenceSubresource);
    }
 
    // Record DecodeFrame
@@ -695,56 +877,93 @@ d3d12_video_decoder_end_frame(struct pipe_video_codec *codec,
    // Call to d3d12_video_decoder_flush increases m_FenceValue
    size_t inflightIndexBeforeFlush = static_cast<size_t>(pD3D12Dec->m_fenceValue - 1u) % D3D12_VIDEO_DEC_ASYNC_DEPTH;
 
-   if (pD3D12Dec->m_spDPBManager->is_pipe_buffer_underlying_output_decode_allocation()) {
+   if (outputWrittenToPipeBuffer) {
       // No need to copy, the output surface fence is merely the decode queue fence
       if (picture->out_fence)
          d3d12_fence_reference((struct d3d12_fence **)picture->out_fence, pD3D12Dec->m_inflightResourcesPool[inflightIndexBeforeFlush].m_fence.get());
    } else {
       ///
-      /// If !pD3D12Dec->m_spDPBManager->is_pipe_buffer_underlying_output_decode_allocation()
-      /// We cannot use the standalone video buffer allocation directly and we must use instead
-      /// either a ID3D12Resource with DECODE_REFERENCE only flag or a texture array within the same
-      /// allocation
-      /// Do GPU->GPU texture copy from decode output to pipe target decode texture sampler view planes
+      /// If !outputWrittenToPipeBuffer (e.g. TextureArray DPB without conversion redirect, or
+      /// film grain fallback when decode conversion is unsupported), copy the decoded output
+      /// surface to the caller's pipe video buffer on the graphics queue.
       ///
 
-      // Get destination resource
-      struct pipe_sampler_view **pPipeDstViews = target->get_sampler_view_planes(target);
+      // Get destination resources directly (avoids sampler view allocation and works on
+      // PIPE_CONTEXT_MEDIA_ONLY / !HAVE_GALLIUM_D3D12_GRAPHICS contexts).
+      struct pipe_resource *pPipeDstResources[VL_NUM_COMPONENTS] = {};
+      pFallbackCopyTarget->get_resources(pFallbackCopyTarget, pPipeDstResources);
 
-      // Get source pipe_resource
-      pipe_resource *pPipeSrc =
-         d3d12_resource_from_resource(&pD3D12Screen->base, d3d12OutputArguments.pOutputTexture2D);
+      // Get source pipe_resource (reuse target's texture directly when decoding into it)
+      pipe_resource *pOwnedPipeSrc = NULL;
+      pipe_resource *pPipeSrc = NULL;
+      if (d3d12OutputArguments.pOutputTexture2D == d3d12_resource_resource(pD3D12VideoBuffer->texture)) {
+         pPipeSrc = &pD3D12VideoBuffer->texture->base.b;
+      } else {
+         pOwnedPipeSrc =
+            d3d12_resource_from_resource(&pD3D12Screen->base, d3d12OutputArguments.pOutputTexture2D);
+         pPipeSrc = pOwnedPipeSrc;
+      }
       assert(pPipeSrc);
 
-      // GPU wait on the graphics context which will do the copy until the decode finishes
-      pD3D12Dec->base.context->fence_server_sync(pD3D12Dec->base.context,
-                                                 (struct pipe_fence_handle *)pD3D12Dec->m_inflightResourcesPool[inflightIndexBeforeFlush].m_fence.get(), 0);
-
-      // Copy all format subresources/texture planes
-      for (PlaneSlice = 0; PlaneSlice < pD3D12Dec->m_decodeFormatInfo.PlaneCount; PlaneSlice++) {
-         assert(d3d12OutputArguments.OutputSubresource < INT16_MAX);
-         struct pipe_box box;
-         u_box_3d(0,
-                  0,
-                  // src array slice, taken as Z for TEXTURE_2D_ARRAY
-                  static_cast<int16_t>(d3d12OutputArguments.OutputSubresource),
-                  static_cast<int>(pPipeDstViews[PlaneSlice]->texture->width0),
-                  static_cast<int16_t>(pPipeDstViews[PlaneSlice]->texture->height0),
-                  1, &box);
-
-         pD3D12Dec->base.context->resource_copy_region(pD3D12Dec->base.context,
-                                                       pPipeDstViews[PlaneSlice]->texture,              // dst
-                                                       0,                                               // dst level
-                                                       0,                                               // dstX
-                                                       0,                                               // dstY
-                                                       0,                                               // dstZ
-                                                       (PlaneSlice == 0) ? pPipeSrc : pPipeSrc->next,   // src
-                                                       0,                                               // src level
-                                                       &box);
+      uint32_t planeCount = pD3D12Dec->m_decodeFormatInfo.PlaneCount;
+      bool canCopy = (planeCount > 0 && planeCount <= VL_NUM_COMPONENTS && pPipeSrc != NULL);
+      if (canCopy) {
+         struct pipe_resource *pSrcCheck = pPipeSrc;
+         for (uint32_t PlaneSlice = 0; PlaneSlice < planeCount;
+              PlaneSlice++, pSrcCheck = pSrcCheck->next) {
+            if (!pSrcCheck || !pPipeDstResources[PlaneSlice] ||
+                pPipeDstResources[PlaneSlice]->format != pSrcCheck->format) {
+               canCopy = false;
+               break;
+            }
+         }
       }
-      // Flush resource_copy_region batch
-      // The output surface fence is the graphics queue that will signal after the copy ends
-      pD3D12Dec->base.context->flush(pD3D12Dec->base.context, picture->out_fence, PIPE_FLUSH_ASYNC | PIPE_FLUSH_HINT_FINISH);
+
+      if (canCopy) {
+         // GPU wait on the graphics context which will do the copy until the decode finishes
+         pD3D12Dec->base.context->fence_server_sync(pD3D12Dec->base.context,
+                                                    (struct pipe_fence_handle *)pD3D12Dec->m_inflightResourcesPool[inflightIndexBeforeFlush].m_fence.get(), 0);
+
+         // Copy all format subresources/texture planes
+         struct pipe_resource *pSrcPlane = pPipeSrc;
+         for (uint32_t PlaneSlice = 0; PlaneSlice < planeCount;
+              PlaneSlice++, pSrcPlane = pSrcPlane->next) {
+            struct pipe_resource *pDstPlane = pPipeDstResources[PlaneSlice];
+            assert(d3d12OutputArguments.OutputSubresource < INT16_MAX);
+            struct pipe_box box;
+            u_box_3d(0,
+                     0,
+                     // src array slice, taken as Z for TEXTURE_2D_ARRAY
+                     static_cast<int16_t>(d3d12OutputArguments.OutputSubresource),
+                     static_cast<int>(MIN2(pDstPlane->width0, pSrcPlane->width0)),
+                     static_cast<int16_t>(MIN2(pDstPlane->height0, pSrcPlane->height0)),
+                     1, &box);
+
+            pD3D12Dec->base.context->resource_copy_region(pD3D12Dec->base.context,
+                                                          pDstPlane,              // dst
+                                                          0,                      // dst level
+                                                          0,                      // dstX
+                                                          0,                      // dstY
+                                                          0,                      // dstZ
+                                                          pSrcPlane,              // src
+                                                          0,                      // src level
+                                                          &box);
+         }
+         // Transition destination back to COMMON so it can be recycled on the Video Decode Queue
+         // without cross-queue state mismatches (COPY_DEST does not implicitly decay to COMMON).
+         pD3D12Dec->base.context->flush_resource(pD3D12Dec->base.context, pPipeDstResources[0]);
+
+         // Flush resource_copy_region batch
+         // The output surface fence is the graphics queue that will signal after the copy ends
+         pD3D12Dec->base.context->flush(pD3D12Dec->base.context, picture->out_fence, PIPE_FLUSH_ASYNC | PIPE_FLUSH_HINT_FINISH);
+      } else {
+         debug_printf("[d3d12_video_decoder] d3d12_video_decoder_end_frame - skipping fallback copy due to "
+                      "incompatible destination planes/formats\n");
+         if (picture->out_fence)
+            d3d12_fence_reference((struct d3d12_fence **)picture->out_fence, pD3D12Dec->m_inflightResourcesPool[inflightIndexBeforeFlush].m_fence.get());
+      }
+      if (pOwnedPipeSrc)
+         pipe_resource_reference(&pOwnedPipeSrc, NULL);
    }
    return 0;
 }
@@ -759,11 +978,6 @@ d3d12_video_decoder_fence_wait(struct pipe_video_codec *codec, struct pipe_fence
    assert(fenceValueToWaitOn);
 
    bool wait_res = d3d12_fence_finish(fenceValueToWaitOn, timeout);
-   if (wait_res) {
-      // Opportunistically reset batches
-      for (uint32_t i = 0; i < D3D12_VIDEO_DEC_ASYNC_DEPTH; ++i)
-         (void)d3d12_video_decoder_sync_completion(codec, i, 0);
-   }
 
    // Return semantics based on p_video_codec interface
    // ret == 0 -> Decode in progress
@@ -804,6 +1018,26 @@ d3d12_video_decoder_flush(struct pipe_video_codec *codec)
          pD3D12Dec->m_transitionsBeforeCloseCmdList.clear();
       }
 
+      // Use GPU-side SignalBarrier when fence barriers tier 1+ is supported
+      bool bUsesFenceBarrierSignal = (d3d12_screen_has_fence_barriers(pD3D12Dec->m_pD3D12Screen, D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE) &&
+                                      pD3D12Dec->m_spDecodeCommandList4);
+
+      if (bUsesFenceBarrierSignal) {
+         D3D12_GLOBAL_BARRIER signalGlobalBarrier = {
+            D3D12_BARRIER_SYNC_VIDEO_DECODE,
+            D3D12_BARRIER_SYNC_NONE,
+            D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE,
+            D3D12_BARRIER_ACCESS_GLOBAL,
+         };
+         D3D12_BARRIER_GROUP signalBarrierGroup = { D3D12_BARRIER_TYPE_GLOBAL, 1 };
+         signalBarrierGroup.pGlobalBarriers = &signalGlobalBarrier;
+
+         pD3D12Dec->m_spDecodeCommandList4->SignalBarrier(1,
+                                                          &signalBarrierGroup,
+                                                          pD3D12Dec->m_spFence.Get(),
+                                                          pD3D12Dec->m_fenceValue);
+      }
+
       hr = pD3D12Dec->m_spDecodeCommandList->Close();
       if (FAILED(hr)) {
          debug_printf("[d3d12_video_decoder] d3d12_video_decoder_flush - Can't close command list with HR %x\n", (unsigned)hr);
@@ -815,7 +1049,12 @@ d3d12_video_decoder_flush(struct pipe_video_codec *codec)
       struct d3d12_fence *pUploadBitstreamFence = d3d12_fence(inFlightResources.m_pBitstreamUploadGPUCompletionFence);
       pD3D12Dec->m_spDecodeCommandQueue->Wait(pUploadBitstreamFence->cmdqueue_fence, pUploadBitstreamFence->value);
       pD3D12Dec->m_spDecodeCommandQueue->ExecuteCommandLists(1, ppCommandLists);
-      pD3D12Dec->m_spDecodeCommandQueue->Signal(pD3D12Dec->m_spFence.Get(), pD3D12Dec->m_fenceValue);
+
+      if (!bUsesFenceBarrierSignal)
+      {
+         // Fallback: queue-level Signal when fence barriers not supported
+         pD3D12Dec->m_spDecodeCommandQueue->Signal(pD3D12Dec->m_spFence.Get(), pD3D12Dec->m_fenceValue);
+      }
 
       // Validate device was not removed
       hr = pD3D12Dec->m_pD3D12Screen->dev->GetDeviceRemovedReason();
@@ -858,7 +1097,13 @@ d3d12_video_decoder_create_command_objects(const struct d3d12_screen *pD3D12Scre
       return false;
    }
 
-   hr = pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&pD3D12Dec->m_spFence));
+   D3D12_FENCE_FLAGS fenceFlags = D3D12_FENCE_FLAG_NONE;
+   if (d3d12_screen_has_fence_barriers(pD3D12Screen, D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE))
+   {
+      fenceFlags = (D3D12_FENCE_FLAG_ALLOW_COMMAND_LIST_BARRIERS | D3D12_FENCE_FLAG_ALLOW_QUEUE_AND_CPU_SYNC);
+   }
+
+   hr = pD3D12Screen->dev->CreateFence(0, fenceFlags, IID_PPV_ARGS(&pD3D12Dec->m_spFence));
    if (FAILED(hr)) {
       debug_printf(
          "[d3d12_video_decoder] d3d12_video_decoder_create_command_objects - Call to CreateFence failed with HR %x\n",
@@ -899,6 +1144,13 @@ d3d12_video_decoder_create_command_objects(const struct d3d12_screen *pD3D12Scre
                    "failed with HR %x\n",
                    (unsigned)hr);
       return false;
+   }
+
+   if (d3d12_screen_has_fence_barriers(pD3D12Screen, D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE))
+   {
+      // Cache ID3D12VideoDecodeCommandList4 interface for SignalBarrier
+      pD3D12Dec->m_spDecodeCommandList->QueryInterface(IID_PPV_ARGS(pD3D12Dec->m_spDecodeCommandList4.GetAddressOf()));
+      assert(pD3D12Dec->m_spDecodeCommandList4);
    }
 
    return true;
@@ -1061,43 +1313,12 @@ d3d12_video_decoder_prepare_for_decode_frame(struct d3d12_video_decoder *pD3D12D
    bool fReferenceOnly = (pD3D12Dec->m_ConfigDecoderSpecificFlags &
                           d3d12_video_decode_config_specific_flag_reference_only_textures_required) != 0;
    if (fReferenceOnly) {
-      bool needsTransitionToDecodeWrite = false;
+      ASSERTED bool needsTransitionToDecodeWrite = false;
       pD3D12Dec->m_spDPBManager->get_reference_only_output(pCurrentDecodeTarget,
                                                            ppRefOnlyOutTexture2D,
                                                            pRefOnlyOutSubresourceIndex,
                                                            needsTransitionToDecodeWrite);
       assert(needsTransitionToDecodeWrite);
-
-      CD3DX12_RESOURCE_DESC outputDesc(GetDesc(*ppRefOnlyOutTexture2D));
-      uint32_t MipLevel, PlaneSlice, ArraySlice;
-      D3D12DecomposeSubresource(*pRefOnlyOutSubresourceIndex,
-                                outputDesc.MipLevels,
-                                outputDesc.ArraySize(),
-                                MipLevel,
-                                ArraySlice,
-                                PlaneSlice);
-
-      for (PlaneSlice = 0; PlaneSlice < pD3D12Dec->m_decodeFormatInfo.PlaneCount; PlaneSlice++) {
-         uint planeOutputSubresource = outputDesc.CalcSubresource(MipLevel, ArraySlice, PlaneSlice);
-
-         D3D12_RESOURCE_BARRIER resourceBarrierCommonToDecode[1] = {
-            CD3DX12_RESOURCE_BARRIER::Transition(*ppRefOnlyOutTexture2D,
-                                                 D3D12_RESOURCE_STATE_COMMON,
-                                                 D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
-                                                 planeOutputSubresource),
-         };
-         pD3D12Dec->m_spDecodeCommandList->ResourceBarrier(1u, resourceBarrierCommonToDecode);
-      }
-
-      // Schedule reverse (back to common) transitions before command list closes for current frame
-      for (PlaneSlice = 0; PlaneSlice < pD3D12Dec->m_decodeFormatInfo.PlaneCount; PlaneSlice++) {
-         uint planeOutputSubresource = outputDesc.CalcSubresource(MipLevel, ArraySlice, PlaneSlice);
-         pD3D12Dec->m_transitionsBeforeCloseCmdList.push_back(
-            CD3DX12_RESOURCE_BARRIER::Transition(*ppRefOnlyOutTexture2D,
-                                                 D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
-                                                 D3D12_RESOURCE_STATE_COMMON,
-                                                 planeOutputSubresource));
-      }
    }
 
    // If decoded needs reference_only entries in the dpb, use the reference_only allocation for current frame
@@ -1183,9 +1404,16 @@ d3d12_video_decoder_reconfigure_dpb(struct d3d12_video_decoder *pD3D12Dec,
       pD3D12Dec->m_decoderDesc = decoderDesc;
    }
 
+   // Grow-only decoder heap: only (re)create the heap when the requested resolution exceeds the
+   // current heap, mirroring the grow-only policy used below for MaxDecodePictureBufferCount.
+   // DecodeFrame requires every referenced decoder heap to be the same object as the current decode
+   // heap unless the driver reports
+   // D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_ALLOW_RESOLUTION_CHANGE_ON_NON_KEY_FRAME. Recreating a
+   // smaller heap on a mid-stream downscale would no longer match retained references in the DPB, so
+   // reuse the larger heap and let the smaller frame decode into it.
    if (!pD3D12Dec->m_spDPBManager || !pD3D12Dec->m_spVideoDecoderHeap ||
-       pD3D12Dec->m_decodeFormat != outputResourceDesc.Format || pD3D12Dec->m_decoderHeapDesc.DecodeWidth != width ||
-       pD3D12Dec->m_decoderHeapDesc.DecodeHeight != height ||
+       pD3D12Dec->m_decodeFormat != outputResourceDesc.Format || pD3D12Dec->m_decoderHeapDesc.DecodeWidth < width ||
+       pD3D12Dec->m_decoderHeapDesc.DecodeHeight < height ||
        pD3D12Dec->m_decoderHeapDesc.MaxDecodePictureBufferCount < maxDPB) {
       // Detect the combination of AOT/ReferenceOnly to configure the DPB manager
       uint16_t referenceCount = (conversionArguments.Enable) ? (uint16_t) conversionArguments.ReferenceFrameCount +
@@ -1659,6 +1887,11 @@ d3d12_video_decoder_sync_completion(struct pipe_video_codec *codec,
    HRESULT hr = S_OK;
 
    auto &pool_entry = pD3D12Dec->m_inflightResourcesPool[frame_index];
+   // Command objects are NULL if destroy runs from a failed creation path
+   if (!pool_entry.m_fence ||
+       !pool_entry.m_spCommandAllocator)
+      return false;
+
    if (!d3d12_fence_finish(pool_entry.m_fence.get(), timeout_ns))
       return false;
 
@@ -1672,11 +1905,9 @@ d3d12_video_decoder_sync_completion(struct pipe_video_codec *codec,
    struct d3d12_screen *pD3D12Screen = (struct d3d12_screen *) pD3D12Dec->m_pD3D12Screen;
    assert(pD3D12Screen);
 
-   pD3D12Screen->base.fence_reference(
-      &pD3D12Screen->base,
-      &pD3D12Dec->m_inflightResourcesPool[d3d12_video_decoder_pool_current_index(pD3D12Dec)]
-          .m_pBitstreamUploadGPUCompletionFence,
-      NULL);
+   pD3D12Screen->base.fence_reference(&pD3D12Screen->base,
+                                      &pool_entry.m_pBitstreamUploadGPUCompletionFence,
+                                      NULL);
 
    hr = pool_entry.m_spCommandAllocator->Reset();
    if (FAILED(hr)) {

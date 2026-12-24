@@ -7,7 +7,6 @@ use crate::core::event::*;
 use crate::core::memory::*;
 use crate::core::platform::*;
 use crate::core::program::*;
-use crate::core::queue::*;
 use crate::impl_cl_type_trait;
 
 use mesa_rust::compiler::clc::*;
@@ -58,7 +57,10 @@ pub enum KernelArgValue {
     /// cl_ext_buffer_device_address
     BDA(u64),
     SVM(usize),
-    Buffer(Weak<Buffer>),
+    Buffer {
+        buffer: Weak<Buffer>,
+        offset: usize,
+    },
     Constant(Vec<u8>),
     Image(Weak<Image>),
     LocalMem(usize),
@@ -643,13 +645,12 @@ fn opt_nir(nir: &mut NirShader, dev: &Device, has_explicit_types: bool) {
         progress |= nir_pass!(nir, nir_opt_undef);
         progress |= nir_pass!(nir, nir_opt_constant_folding);
         progress |= nir_pass!(nir, nir_opt_cse);
-        nir_pass!(nir, nir_split_var_copies);
         progress |= nir_pass!(nir, nir_lower_var_copies);
         progress |= nir_pass!(nir, nir_lower_vars_to_ssa);
         nir_pass!(nir, nir_lower_alu);
         progress |= nir_pass!(nir, nir_opt_phi_precision);
         progress |= nir_pass!(nir, nir_opt_algebraic);
-        progress |= nir_pass!(nir, nir_opt_algebraic_integer_promotion);
+        progress |= nir_pass!(nir, nir_opt_algebraic_integer_promotion, 8);
         progress |= nir_pass!(
             nir,
             nir_opt_if,
@@ -710,7 +711,6 @@ fn compile_nir_to_args(
 
     while {
         let mut progress = false;
-        nir_pass!(nir, nir_split_var_copies);
         progress |= nir_pass!(nir, nir_opt_copy_prop);
         progress |= nir_pass!(nir, nir_opt_copy_prop_vars);
         progress |= nir_pass!(nir, nir_opt_dead_write_vars);
@@ -725,8 +725,11 @@ fn compile_nir_to_args(
     } {}
 
     nir_pass!(nir, rusticl_insert_libclc_config);
+    nir_pass!(nir, nir_lower_returns);
+    nir_pass!(nir, nir_link_shader_functions, lib_clc.get_nir());
+    nir_pass!(nir, rusticl_fix_libclc);
+    nir_pass!(nir, nir_inline_functions);
 
-    nir.inline(lib_clc);
     nir = nir
         .cleanup_functions()
         .ok_or(c"nir_shader not fully linked")?;
@@ -1244,11 +1247,10 @@ pub(super) fn convert_spirv_to_nir(
     build: &DeviceProgramBuild,
     name: &CStr,
     args: &[spirv::SPIRVKernelArg],
-    spec_constants: &mut HashMap<u32, Vec<u8>>,
     dev: &'static Device,
 ) -> Result<SPIRVToNirResult, &'static CStr> {
     let cache = dev.screen().shader_cache();
-    let key = build.hash_key(cache.as_ref(), name, spec_constants);
+    let key = build.hash_key(cache.as_ref(), name, &dev.lib_clc);
     let spirv_info = build.kernel_info(name).unwrap();
 
     match cache
@@ -1258,7 +1260,7 @@ pub(super) fn convert_spirv_to_nir(
     {
         Some(entry) => Ok(entry),
         None => {
-            let nir = build.to_nir(name, dev, spec_constants)?;
+            let nir = build.to_nir(name, dev)?;
 
             if Platform::dbg().nir {
                 eprintln!("=== Printing nir for {name:?} after spirv_to_nir");
@@ -1552,7 +1554,7 @@ impl Kernel {
         }
 
         for i in 0..work_dim {
-            let dim_log = grid[0].trailing_zeros().min(subgroup_log);
+            let dim_log = grid[i].trailing_zeros().min(subgroup_log);
             let dim_pot = 1 << dim_log;
 
             subgroup_log -= dim_log;
@@ -1614,6 +1616,8 @@ impl Kernel {
         }
 
         let new_block = block_sizes.last().unwrap();
+
+        #[allow(clippy::manual_memcpy)]
         for i in 0..work_dim {
             block[i] = new_block[i];
             grid[i] /= block[i];
@@ -1667,21 +1671,33 @@ impl Kernel {
         }
     }
 
-    // the painful part is, that host threads are allowed to modify the kernel object once it was
-    // enqueued, so return a closure with all req data included.
     pub fn launch(
         self: &Arc<Self>,
-        q: &Arc<Queue>,
+        dev: &Device,
         work_dim: u32,
         block: &[usize],
         grid: &[usize],
         offsets: &[usize],
     ) -> CLResult<EventSig> {
+        let args = self.values.clone();
+        self.launch_with_args(dev, work_dim, block, grid, offsets, args)
+    }
+
+    // the painful part is, that host threads are allowed to modify the kernel object once it was
+    // enqueued, so return a closure with all req data included.
+    pub fn launch_with_args(
+        self: &Arc<Self>,
+        dev: &Device,
+        work_dim: u32,
+        block: &[usize],
+        grid: &[usize],
+        offsets: &[usize],
+        arg_values: Vec<Option<KernelArgValue>>,
+    ) -> CLResult<EventSig> {
         // Clone all the data we need to execute this kernel
         let work_group_size_hint = self.kernel_info.work_group_size_hint;
         let args = self.kernel_info.args.clone();
-        let arg_values = self.values.clone();
-        let nir_kernel_builds = Arc::clone(&self.builds[q.device]);
+        let nir_kernel_builds = Arc::clone(&self.builds[dev]);
         let mut bdas = self.bdas.clone();
         let svms = self.svms.clone();
 
@@ -1692,7 +1708,7 @@ impl Kernel {
         // event was processed.
         for arg in arg_values.iter() {
             match arg {
-                Some(KernelArgValue::Buffer(buffer)) => {
+                Some(KernelArgValue::Buffer { buffer, .. }) => {
                     buffer_arcs.insert(
                         // we use the ptr as the key, and also cast it to usize so we don't need to
                         // deal with Send + Sync here.
@@ -1717,7 +1733,7 @@ impl Kernel {
 
         let api_grid = grid;
 
-        self.optimize_local_size(q.device, work_dim, &mut grid, &mut block);
+        self.optimize_local_size(dev, work_dim, &mut grid, &mut block);
 
         Ok(Box::new(move |cl_ctx, ctx| {
             let hw_max_grid = ctx.dev.max_grid_size();
@@ -1804,7 +1820,7 @@ impl Kernel {
                                     exec_builder.add_pointer(*address);
                                 }
                             }
-                            KernelArgValue::Buffer(buffer) => {
+                            KernelArgValue::Buffer { buffer, offset } => {
                                 let buffer = &buffer_arcs[&(buffer.as_ptr() as usize)];
                                 let rw = if api_arg.spirv.address_qualifier
                                     == clc_kernel_arg_address_qualifier::CLC_KERNEL_ARG_ADDRESS_CONSTANT
@@ -1827,7 +1843,7 @@ impl Kernel {
                                     }
                                 } else {
                                     let res = buffer.get_res_for_access(ctx, rw)?;
-                                    exec_builder.add_global(res, buffer.offset());
+                                    exec_builder.add_global(res, buffer.offset() + offset);
                                 }
                             }
                             &KernelArgValue::SVM(handle) => {
@@ -1926,8 +1942,8 @@ impl Kernel {
                         exec_builder.add_values(&[work_dim as u8; 1]);
                     }
                     CompiledKernelArgType::NumWorkgroups => {
-                        let grid_u32 = [grid[0] as u32, grid[1] as u32, grid[2] as u32];
-                        exec_builder.add_values(unsafe { as_byte_slice(&grid_u32) });
+                        let grid = [grid[0] as u32, grid[1] as u32, grid[2] as u32];
+                        exec_builder.add_values(unsafe { as_byte_slice(&grid) });
                     }
                 }
             }
@@ -1960,11 +1976,33 @@ impl Kernel {
 
             let (resources, mut globals) = exec_builder.get_resources_and_globals();
 
+            let mut read_barriers = 0;
+            let mut write_barriers = 0;
+            if !resources.is_empty() || !bdas.is_empty() {
+                read_barriers |= PIPE_BARRIER_MAPPED_BUFFER
+                    | PIPE_BARRIER_SHADER_BUFFER
+                    | PIPE_BARRIER_UPDATE_BUFFER;
+                write_barriers |= PIPE_BARRIER_MAPPED_BUFFER
+                    | PIPE_BARRIER_SHADER_BUFFER
+                    | PIPE_BARRIER_UPDATE_BUFFER;
+            }
+            if !sviews.is_empty() {
+                read_barriers |= PIPE_BARRIER_TEXTURE | PIPE_BARRIER_UPDATE_TEXTURE;
+            }
+            if !iviews.is_empty() {
+                // TODO: skip this if there are only write_only images
+                read_barriers |= PIPE_BARRIER_IMAGE | PIPE_BARRIER_UPDATE_TEXTURE;
+                write_barriers |=
+                    PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_UPDATE_TEXTURE;
+            }
+
             ctx.bind_kernel(&nir_kernel_builds, variant)?;
             ctx.bind_sampler_states(samplers);
             ctx.bind_sampler_views(sviews);
             ctx.bind_shader_images(iviews);
             ctx.set_global_binding(resources, &mut globals);
+
+            ctx.memory_barrier(read_barriers);
 
             for z in 0..grid[2].div_ceil(hw_max_grid[2]) {
                 for y in 0..grid[1].div_ceil(hw_max_grid[1]) {
@@ -1997,9 +2035,8 @@ impl Kernel {
                 }
             }
 
+            ctx.memory_barrier(write_barriers);
             ctx.clear_global_binding(globals.len() as u32);
-
-            ctx.memory_barrier(PIPE_BARRIER_SHADER_BUFFER);
 
             if let Some(printf_buf) = &printf_buf {
                 let tx = ctx

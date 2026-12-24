@@ -158,14 +158,38 @@ categoryToPerfettogrpMask = {
 #undef CMP
 #undef RT
 
+static Counter::Units
+intel_perf_units_to_pps(enum intel_perf_counter_units units)
+{
+   switch (units) {
+   case INTEL_PERF_COUNTER_UNITS_PERCENT:
+      return Counter::Units::Percent;
+   case INTEL_PERF_COUNTER_UNITS_BYTES:
+      return Counter::Units::Byte;
+   case INTEL_PERF_COUNTER_UNITS_HZ:
+      return Counter::Units::Hertz;
+   case INTEL_PERF_COUNTER_UNITS_PIXELS:
+      return Counter::Units::Pixel;
+   default:
+      return Counter::Units::None;
+   }
+}
+
 // The HW sampling period is programmed using period_exponent following this
 // formula:
 //    sample_period = timestamp_period * 2^(period_exponent + 1)
 // So our minimum sampling period is twice the timestamp period
+//
+// We can simplify the formula further by expanding on the definition of the
+// timestamp period, which is defined as the inverse of the timestamp
+// frequency (in nanoseconds):
+//    timestamp_period = 1e9 / timestamp_frequency
+//    min_sampling_period_ns = 2 * (1e9 / timestamp_frequency)
 
 uint64_t IntelDriver::get_min_sampling_period_ns()
 {
-   return (2.f * perf->devinfo.timestamp_frequency) / 1000000000ull;
+   assert(perf->devinfo.timestamp_frequency > 0);
+   return 2000000000ull / perf->devinfo.timestamp_frequency;
 }
 
 IntelDriver::IntelDriver()
@@ -263,6 +287,7 @@ bool IntelDriver::init_perfcnt()
       counter_desc.name = counter.symbol_name;
       counter_desc.description = counter.desc;
       counter_desc.group = block.id;
+      counter_desc.units = intel_perf_units_to_pps(counter.units);
       counter_desc.group_mask = classify_perfetto_counter_grp(counter.category);
       counter_desc.getter = [counter, this](
          const Counter &c, const Driver &dri) -> Counter::Value {

@@ -60,7 +60,7 @@ nak_nir_workgroup_has_one_subgroup(const nir_shader *nir)
    case MESA_SHADER_GEOMETRY:
    case MESA_SHADER_FRAGMENT:
       UNREACHABLE("Shader stage does not have workgroups");
-      break;
+      return false;
 
    case MESA_SHADER_TESS_CTRL:
       /* Tessellation only ever has one subgroup per workgroup.  The Vulkan
@@ -91,6 +91,7 @@ nak_nir_workgroup_has_one_subgroup(const nir_shader *nir)
 
    default:
       UNREACHABLE("Unknown shader stage");
+      return false;
    }
 }
 
@@ -179,8 +180,7 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
 
       LOOP_OPT(nir, nir_shrink_vec_array_vars, nir_var_function_temp);
       LOOP_OPT(nir, nir_opt_deref);
-      if (LOOP_OPT(nir, nir_opt_memcpy))
-         LOOP_OPT(nir, nir_split_var_copies);
+      LOOP_OPT(nir, nir_opt_memcpy);
 
       LOOP_OPT(nir, nir_lower_vars_to_ssa);
 
@@ -204,7 +204,7 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
       LOOP_OPT(nir, nir_opt_cse);
 
       nir_opt_peephole_select_options peephole_select_options = {
-         .limit = 0,
+         .limit = 8,
          .discard_ok = true,
       };
       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_peephole_select,
@@ -400,7 +400,6 @@ nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak)
 
    OPT(nir, nak_nir_lower_cmat, nak);
 
-   OPT(nir, nir_split_var_copies);
    OPT(nir, nir_split_struct_vars, nir_var_function_temp);
 
    nak_optimize_nir(nir, nak);
@@ -412,8 +411,11 @@ nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak)
    OPT(nir, nir_lower_system_values);
    OPT(nir, nir_lower_compute_system_values, NULL);
 
-   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      OPT(nir, nir_opt_move_discards_to_top);
       OPT(nir, nir_lower_terminate_to_demote);
+   }
 }
 
 uint16_t
@@ -1256,10 +1258,33 @@ nak_nir_lower_load_store(nir_shader *nir, const struct nak_compiler *nak)
                nir_src *size = &intr->src[2];
                unsigned load_size = intr->def.num_components * intr->def.bit_size / 8;
 
+               nir_def *offset_bound, *size_bound;
+               /* TODO: It might make sense to check all uses to find some with
+                *       equal access size instead of this trivial check.
+                */
+               if (list_is_singular(&size->ssa->uses)) {
+                  /* If we only have a single user of the size we simply add
+                   * the load_size - 1 to it and do the bound check with that.
+                   * This won't overflow as we make sure we only have aligned
+                   * accesses at this point.
+                   * This is cheaper than the usub_sat path below.
+                   */
+                  offset_bound = nir_iadd_imm(&b, offset->ssa, load_size - 1);
+                  size_bound = size->ssa;
+               } else {
+                  /* If we have multiple uses of the size we reduce the size
+                   * by load_size - 1 with usub_sat. This way the offset will
+                   * be used by the address calculation and the bound check and
+                   * the usub_sat will be shared with all loads of equal size.
+                   */
+                  nir_def *load_size_def = nir_imm_intN_t(&b, (load_size - 1), size->ssa->bit_size);
+                  offset_bound = offset->ssa;
+                  size_bound = nir_usub_sat(&b, size->ssa, load_size_def);
+               }
+
                /* see addr_is_in_bounds in nir_lower_explicit_io.c */
                nir_def *addr = nir_iadd(&b, base->ssa, nir_u2u64(&b, offset->ssa));
-               nir_def *last_byte = nir_iadd_imm(&b, offset->ssa, load_size - 1);
-               nir_def *cond = nir_ult(&b, last_byte, size->ssa);
+               nir_def *cond = nir_ult(&b, offset_bound, size_bound);
                res = nir_load_global_nv(&b, intr->def.num_components, intr->def.bit_size, addr, uaddr, cond);
                break;
             }
@@ -1483,86 +1508,39 @@ nak_nir_max_imm_offset(nir_intrinsic_instr *intrin, const void *data)
    }
 }
 
-static void
-nak_mesh_skew_attr_mark_used(struct lower_mesh_intrinsics_ctx *ctx,
-                             uint32_t base_addr,
-                             uint32_t range,
-                             bool per_primitive)
-{
-   if (base_addr == 0)
-      return;
-
-   const uint32_t start_bit_idx = nak_mesh_skew_attr_used_index(base_addr);
-   const uint32_t end_bit_idx = nak_mesh_skew_attr_used_index(base_addr + range);
-
-   if (per_primitive)
-      BITSET_SET_RANGE(ctx->skew_prim_attr_used, start_bit_idx, end_bit_idx - 1);
-   else
-      BITSET_SET_RANGE(ctx->skew_vert_attr_used, start_bit_idx, end_bit_idx - 1);
-}
-
-static bool
-nak_nir_gather_mesh_outputs(nir_shader *nir, struct lower_mesh_intrinsics_ctx *ctx)
-{
-   bool progress = false;
-
-   nir_foreach_function(func, nir) {
-      nir_foreach_block_safe(block, func->impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-
-            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-
-            if (intrin->intrinsic != nir_intrinsic_store_per_primitive_output &&
-                intrin->intrinsic != nir_intrinsic_store_per_vertex_output)
-               continue;
-
-            nir_def *offset = intrin->src[2].ssa;
-            nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
-            uint32_t component = nir_intrinsic_component(intrin);
-            uint32_t base_addr = nak_varying_mesh_skew_attr_addr(ctx->nak, sem.location);
-
-            /* Skip non SPH attributes */
-            if (base_addr == 0)
-               continue;
-
-            base_addr += 4 * component;
-
-            uint32_t range;
-            if (nir_src_is_const(nir_src_for_ssa(offset))) {
-               uint32_t const_offset = nir_src_as_uint(nir_src_for_ssa(offset));
-
-               /* Tighten the range */
-               base_addr += const_offset * 16;
-               range = 4 * intrin->num_components;
-            } else {
-               range = (sem.num_slots - 1) * 16 + intrin->num_components * 4;
-            }
-
-            const bool is_per_primitive = intrin->intrinsic == nir_intrinsic_store_per_primitive_output;
-
-            nak_mesh_skew_attr_mark_used(ctx, base_addr, range, is_per_primitive);
-         }
-      }
-   }
-
-   return progress;
-}
-
 void
-nak_postprocess_nir(nir_shader *nir,
-                    const struct nak_compiler *nak,
-                    nir_variable_mode robust2_modes,
-                    const struct nak_fs_key *fs_key,
-                    bool has_task_shader)
+nak_lower_nir_before_linking(nir_shader *nir, const struct nak_compiler *nak)
 {
    UNUSED bool progress = false;
 
-   const bool is_mesh_stage = nir->info.stage == MESA_SHADER_TASK ||
-                              nir->info.stage == MESA_SHADER_MESH;
+   switch (nir->info.stage) {
+   case MESA_SHADER_VERTEX:
+   case MESA_SHADER_TESS_CTRL:
+   case MESA_SHADER_TESS_EVAL:
+   case MESA_SHADER_GEOMETRY:
+   case MESA_SHADER_MESH:
+      OPT(nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+          type_size_vec4, nir_lower_io_lower_64bit_to_32);
+      break;
 
-   if (is_mesh_stage) {
+   case MESA_SHADER_FRAGMENT:
+      OPT(nir, nir_lower_indirect_derefs_to_if_else_trees,
+          nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
+      OPT(nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+          type_size_vec4, nir_lower_io_lower_64bit_to_32_new |
+          nir_lower_io_use_interpolated_input_intrinsics);
+      break;
+
+   case MESA_SHADER_COMPUTE:
+   case MESA_SHADER_KERNEL:
+   case MESA_SHADER_TASK:
+      break;
+
+   default:
+      UNREACHABLE("Unsupported shader stage");
+   }
+
+   if (mesa_shader_stage_is_mesh(nir->info.stage)) {
       const uint32_t wg_size = nir->info.workgroup_size[0] *
                                nir->info.workgroup_size[1] *
                                nir->info.workgroup_size[2];
@@ -1581,9 +1559,22 @@ nak_postprocess_nir(nir_shader *nir,
          nak_optimize_nir(nir, nak);
          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       }
-
-      OPT(nir, nak_nir_lower_mesh_stages_shared_atomics);
    }
+}
+
+void
+nak_postprocess_nir(nir_shader *nir,
+                    const struct nak_compiler *nak,
+                    nir_variable_mode robust2_modes,
+                    const struct nak_fs_key *fs_key,
+                    const struct nak_mesh_key *mesh_key)
+{
+   assert(nir->info.io_lowered);
+
+   UNUSED bool progress = false;
+
+   if (mesa_shader_stage_is_mesh(nir->info.stage))
+      OPT(nir, nak_nir_lower_mesh_stages_shared_atomics);
 
    nak_optimize_nir(nir, nak);
 
@@ -1597,6 +1588,7 @@ nak_postprocess_nir(nir_shader *nir,
       .lower_first_invocation_to_ballot = true,
       .lower_read_first_invocation = true,
       .lower_elect = true,
+      .lower_coarse_derivs = true,
       .lower_quad_vote = true,
       .lower_inverse_ballot = true,
       .lower_rotate_to_shuffle = true
@@ -1637,8 +1629,8 @@ nak_postprocess_nir(nir_shader *nir,
    nir_lower_mem_access_bit_sizes_options mem_bit_size_options = {
       .modes = nir_var_mem_constant | nir_var_mem_ubo | nir_var_mem_generic |
                nir_var_mem_task_payload,
-      .callback = is_mesh_stage ? nak_mesh_mem_access_size_align
-                                : nak_mem_access_size_align,
+      .callback = mesa_shader_stage_is_mesh(nir->info.stage) ? nak_mesh_mem_access_size_align
+                                                             : nak_mem_access_size_align,
    };
    OPT(nir, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
    OPT(nir, nir_lower_bit_size, lower_bit_size_cb, (void *)nak);
@@ -1660,7 +1652,9 @@ nak_postprocess_nir(nir_shader *nir,
    nak_optimize_nir(nir, nak);
 
    OPT(nir, nak_nir_lower_tex, nak);
-   OPT(nir, nir_lower_idiv, NULL);
+
+   struct nir_lower_idiv_options idiv_options = {};
+   OPT(nir, nir_lower_idiv, &idiv_options);
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
@@ -1685,34 +1679,26 @@ nak_postprocess_nir(nir_shader *nir,
 
    OPT(nir, nak_nir_lower_system_values, nak);
 
+   /* system value lowering can leave constant address chains around */
+   OPT(nir, nir_opt_constant_folding);
+
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX:
    case MESA_SHADER_TESS_CTRL:
    case MESA_SHADER_TESS_EVAL:
    case MESA_SHADER_GEOMETRY:
-      OPT(nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
-          type_size_vec4, nir_lower_io_lower_64bit_to_32);
-      OPT(nir, nir_opt_constant_folding);
       OPT(nir, nak_nir_lower_vtg_io, nak);
       if (nir->info.stage == MESA_SHADER_GEOMETRY)
          OPT(nir, nak_nir_lower_gs_intrinsics);
       break;
 
    case MESA_SHADER_FRAGMENT:
-      OPT(nir, nir_lower_indirect_derefs_to_if_else_trees,
-          nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
-      OPT(nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
-          type_size_vec4, nir_lower_io_lower_64bit_to_32_new |
-          nir_lower_io_use_interpolated_input_intrinsics);
-      OPT(nir, nir_opt_constant_folding);
       OPT(nir, nak_nir_lower_fs_inputs, nak, fs_key);
       OPT(nir, nak_nir_lower_fs_outputs);
       break;
 
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_KERNEL:
-      /* system value lowering can leave constant address chains around */
-      OPT(nir, nir_opt_constant_folding);
       break;
 
    case MESA_SHADER_TASK: {
@@ -1721,20 +1707,8 @@ nak_postprocess_nir(nir_shader *nir,
       break;
    }
    case MESA_SHADER_MESH: {
-      OPT(nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
-          type_size_vec4, nir_lower_io_lower_64bit_to_32);
-      OPT(nir, nir_opt_constant_folding);
-
       OPT(nir, nak_nir_lower_mesh_emulated_attributes);
-
-      struct lower_mesh_intrinsics_ctx ctx = {
-         .nak = nak,
-         .max_vertices_out = nir->info.mesh.max_vertices_out,
-         .max_primitives_out = nir->info.mesh.max_primitives_out,
-         .has_task_shader = has_task_shader,
-      };
-      OPT(nir, nak_nir_gather_mesh_outputs, &ctx);
-      OPT(nir, nak_nir_lower_mesh_intrinsics, &ctx);
+      OPT(nir, nak_nir_lower_mesh_intrinsics, nak, mesh_key);
       OPT(nir, nir_opt_constant_folding);
       break;
    }
@@ -1764,6 +1738,8 @@ nak_postprocess_nir(nir_shader *nir,
       OPT(nir, nak_nir_opt_offset_shift_nv, nak);
 
    OPT(nir, nir_lower_doubles, NULL, nak->nir_options.lower_doubles_options);
+   /* Create 64 bit imads first */
+   OPT(nir, nak_nir_opt_int64, nak);
    OPT(nir, nir_lower_int64);
 
    if (nak->sm >= 70)

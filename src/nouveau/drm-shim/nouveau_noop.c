@@ -60,6 +60,10 @@
 #include "clcd97.h"
 #include "clce97.h"
 
+#include "clc5b0.h"
+#include "clc6b0.h"
+#include "clc9b0.h"
+
 #include "cla0b5.h"
 #include "clb0b5.h"
 #include "clc0b5.h"
@@ -135,12 +139,13 @@ nouveau_ioctl_gem_new(int fd, unsigned long request, void *arg)
 
    assert(ULONG_MAX - nouveau.next_offset > create->info.size);
 
-   ret = drm_shim_bo_get_mmap_offset(shim_fd, &bo->base,
-                                     &create->info.map_handle);
+   uint64_t map_handle;
+   ret = drm_shim_bo_get_mmap_offset(shim_fd, &bo->base, &map_handle);
    if (ret) {
       drm_shim_bo_put(&bo->base);
       return ret;
    }
+   create->info.map_handle = map_handle;
    create->info.handle = drm_shim_bo_get_handle(shim_fd, &bo->base);
 
    if (create->align != 0)
@@ -164,12 +169,13 @@ nouveau_ioctl_gem_info(int fd, unsigned long request, void *arg)
    if (!base)
       return -ENOENT;
    struct nouveau_shim_bo *bo = nouveau_shim_bo(base);
-   int ret =
-      drm_shim_bo_get_mmap_offset(shim_fd, &bo->base, &info->map_handle);
+   uint64_t map_handle;
+   int ret = drm_shim_bo_get_mmap_offset(shim_fd, &bo->base, &map_handle);
    if (ret) {
       drm_shim_bo_put(&bo->base);
       return ret;
    }
+   info->map_handle = map_handle;
    info->offset = bo->offset;
    info->size = bo->base.size;
 
@@ -254,7 +260,7 @@ nouveau_ioctl_get_param(int fd, unsigned long request, void *arg)
       gp->value = 510;
       return 0;
    case NOUVEAU_GETPARAM_VRAM_BAR_SIZE:
-      gp->value = 1L << 34;
+      gp->value = 1ULL << 34;
       return 0;
    case NOUVEAU_GETPARAM_VRAM_USED:
       gp->value = 4096;
@@ -528,6 +534,25 @@ nouveau_ioctl_nvif(int fd, unsigned long request, void *arg)
          break;
       default:
          sclass->sclass.oclass[idx].oclass = FERMI_COMPUTE_A;
+         break;
+      }
+      sclass->sclass.oclass[idx].minver = -1;
+      sclass->sclass.oclass[idx].maxver = -1;
+      idx++;
+      switch (device_info.chip_id & ~0xf) {
+      case 0x1b0:
+      case 0x1a0:
+      case 0x190:
+      case 0x180:
+         sclass->sclass.oclass[idx].oclass = NVC9B0_VIDEO_DECODER;
+         break;
+      case 0x170:
+         sclass->sclass.oclass[idx].oclass = NVC6B0_VIDEO_DECODER;
+         break;
+      case 0x160:
+         sclass->sclass.oclass[idx].oclass = NVC5B0_VIDEO_DECODER;
+         break;
+      default:
          break;
       }
       sclass->sclass.oclass[idx].minver = -1;

@@ -151,12 +151,12 @@ etna_ra_assign(struct etna_compile *c, nir_shader *shader)
       unsigned comp = def->num_components - 1;
 
       if (instr->type == nir_instr_type_alu &&
-          c->specs->has_new_transcendentals) {
+         etna_core_has_feature(c->info, ETNA_FEATURE_HAS_FAST_TRANSCENDENTALS)) {
          switch (nir_instr_as_alu(instr)->op) {
          case nir_op_fdiv:
          case nir_op_flog2:
-         case nir_op_fsin:
-         case nir_op_fcos:
+         case nir_op_fsin_pi_etna:
+         case nir_op_fcos_pi_etna:
             comp = REG_CLASS_VIRT_VEC2T;
             break;
          default:
@@ -166,8 +166,9 @@ etna_ra_assign(struct etna_compile *c, nir_shader *shader)
 
       if (instr->type == nir_instr_type_intrinsic) {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         /* can't have dst swizzle or sparse writemask on UBO loads */
-         if (intr->intrinsic == nir_intrinsic_load_ubo) {
+         /* can't have dst swizzle or sparse writemask on UBO and constant loads */
+         if (intr->intrinsic == nir_intrinsic_load_ubo ||
+             intr->intrinsic == nir_intrinsic_load_constant) {
             assert(def == &intr->def);
             if (def->num_components == 2)
                comp = REG_CLASS_VIRT_VEC2C;

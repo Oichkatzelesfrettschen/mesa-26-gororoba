@@ -41,15 +41,25 @@ algebraic_lowering = [
     (('umax', 'a', 'b'), ('bcsel', ('ult', a, b), b, a), volta),
     (('iadd', 'a@64', ('ineg', 'b@64')), ('isub', a, b)),
 
-    (('iadd', ('iadd(is_used_once)', 'a(is_not_const)', '#b'), 'c(is_not_const)'),
+    (('iadd', ('iadd(is_only_used_by_iadd)', 'a(is_not_const)', '#b'), 'c(is_not_const)'),
         ('iadd3', a, b, c), 'options->has_iadd3'),
-    (('iadd', ('iadd(is_used_once)', 'a(is_not_const)', 'b(is_not_const)'), '#c'),
+    (('iadd', ('iadd(is_only_used_by_iadd)', 'a(is_not_const)', 'b(is_not_const)'), '#c'),
         ('iadd3', a, b, c), 'options->has_iadd3'),
 
-    (('iadd(is_used_by_non_ldc_nv)', 'a@32', ('ishl', 'b@32', '#s@32')),
+    (('iadd', ('ineg(is_only_used_by_iadd)', ('iadd(is_used_once)', 'a(is_not_const)', '#b')), 'c(is_not_const)'),
+        ('iadd3', ('ineg', a), ('ineg', b), c), 'options->has_iadd3'),
+    (('iadd', ('ineg(is_only_used_by_iadd)', ('iadd(is_used_once)', 'a(is_not_const)', 'b(is_not_const)')), '#c'),
+        ('iadd3', ('ineg', a), c, ('ineg', b)), 'options->has_iadd3'),
+
+    (('iadd', 'a@32', ('ishl', 'b@32', '#s@32')),
         ('lea_nv', a, b, s), 'nak->sm >= 70'),
     (('iadd', 'a@64', ('ishl', 'b@64', '#s@32')),
         ('lea_nv', a, b, s), 'nak->sm >= 70'),
+
+    (('fmin', ('fmax(is_used_once,nnan)', 'a(is_not_const)', '#b(is_a_number)'), '#c(fclamp_nv_neg_const)'),
+        ('fclamp_nv', a, c), 'nak->sm >= 86'),
+    (('fmax', ('fmin(is_used_once,nnan)', 'a(is_not_const)', '#b(is_a_number)'), '#c(fclamp_nv_neg_const)'),
+        ('fclamp_nv', a, b), 'nak->sm >= 86'),
 ]
 
 for f2f16 in ['f2f16', 'f2f16_rtz', 'f2f16_rtne']:
@@ -92,6 +102,11 @@ for op in ['fcos_normalized_2_pi', 'fexp2', 'flog2', 'frcp', 'frsq', 'fsin_norma
             (('f2f32(contract)', (op + '(is_used_once)', (f2f16, 'a@32'))), (op, a)),
     ]
 
+# We have a dedicated imad_2x32_64
+int64_opts = [
+    (('iadd@64', ('imul(is_only_used_by_iadd)', a, b), c), ('imad', a, b, c), 'nak->sm >= 70'),
+]
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', required=True, help='Output file.')
@@ -107,6 +122,12 @@ def main():
             f.write(nir_algebraic.AlgebraicPass(
                 "nak_nir_lower_algebraic_late",
                 algebraic_lowering,
+                [
+                    ("const struct nak_compiler *", "nak"),
+                ]).render())
+            f.write(nir_algebraic.AlgebraicPass(
+                "nak_nir_opt_int64",
+                int64_opts,
                 [
                     ("const struct nak_compiler *", "nak"),
                 ]).render())

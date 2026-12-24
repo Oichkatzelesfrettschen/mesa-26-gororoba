@@ -20,6 +20,7 @@
 #include "git_sha1.h"
 
 #include "util/disk_cache.h"
+#include "util/hex.h"
 #include "util/os_misc.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
@@ -32,50 +33,180 @@
 
 #include "vk_android.h"
 
-static simple_mtx_t physical_budgets_mutex = SIMPLE_MTX_INITIALIZER;
-static struct list_head physical_budgets = {&physical_budgets, &physical_budgets};
-
-static struct anv_memory_budget *
-get_physical_device_budget(int64_t local_major, int64_t local_minor)
+static void
+anv_drirc_shader_cb(const void *hash_data,
+                    uint32_t hash_size,
+                    const driOptionInfo *option,
+                    const driOptionValue *value,
+                    void *shaderOptionCallbackData)
 {
-   struct anv_memory_budget *budget = NULL;
+   /* Should always be 8 bytes or more. The intel_shader_info source_hash only
+    * holds the first 64bits, so just use that for the hash table.
+    */
+   assert(hash_size >= 8);
+   uint64_t shader_hash = ((uint64_t *)hash_data)[0];
 
-   simple_mtx_lock(&physical_budgets_mutex);
+   struct anv_physical_device *device = shaderOptionCallbackData;
 
-   list_for_each_entry(struct anv_memory_budget, b, &physical_budgets, link) {
-      if (b->local_major == local_major &&
-          b->local_minor == local_minor) {
-         budget = b;
-         break;
+   if (device->shader_workarounds == NULL)
+      device->shader_workarounds = _mesa_hash_table_u64_create(NULL);
+
+   struct anv_shader_workaround *workaround =
+      _mesa_hash_table_u64_search(device->shader_workarounds, shader_hash);
+   if (workaround == NULL) {
+      workaround = vk_zalloc(&device->instance->vk.alloc,
+                             sizeof(*workaround), 8,
+                             VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+      if (workaround == NULL) {
+         device->drirc_status = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
       }
+      _mesa_hash_table_u64_insert(device->shader_workarounds,
+                                  shader_hash, workaround);
    }
 
-   if (budget == NULL) {
-      budget = calloc(1, sizeof(struct anv_memory_budget));
-      budget->ref_count = 1;
-      budget->local_major = local_major;
-      budget->local_minor = local_minor;
-      list_addtail(&budget->link, &physical_budgets);
-   } else {
-      budget->ref_count++;
+   assert(workaround != NULL);
+
+   if (strcmp(option->name, "force_vk_typed_barrier_after_dispatch_to_compute") == 0)
+      workaround->force_typed_barrier_after_dispatch_to_compute = true;
+   else if (strcmp(option->name, "force_vk_untyped_barrier_after_dispatch_to_compute") == 0)
+      workaround->force_untyped_barrier_after_dispatch_to_compute = true;
+   else if (strcmp(option->name, "force_vk_typed_barrier_after_dispatch_to_top") == 0)
+      workaround->force_typed_barrier_after_dispatch_to_top = true;
+   else if (strcmp(option->name, "force_vk_untyped_barrier_after_dispatch_to_top") == 0)
+      workaround->force_untyped_barrier_after_dispatch_to_top = true;
+   else if (strcmp(option->name, "brw_prefer_simd32_fs") == 0)
+      workaround->prefer_simd32_fs = true;
+   else if (strcmp(option->name, "anv_xe2_force_simd32_cs") == 0)
+      workaround->force_xe2_simd32_cs = true;
+   else
+      UNREACHABLE("invalid shader option");
+}
+
+static VkResult
+anv_physical_device_init_drirc(struct anv_physical_device *device)
+{
+   struct anv_instance *instance = device->instance;
+
+   device->drirc_status = VK_SUCCESS;
+
+   anv_parse_dri_options(&device->drirc,
+                         &(driConfigFileParseParams) {
+                            .driverName = "anv",
+                            .deviceVersion = device->info.verx10,
+                            .applicationName = instance->vk.app_info.app_name,
+                            .applicationVersion = instance->vk.app_info.app_version,
+                            .engineName = instance->vk.app_info.engine_name,
+                            .engineVersion = instance->vk.app_info.engine_version,
+                            .shaderOptionCallback = anv_drirc_shader_cb,
+                            .shaderOptionCallbackData = device,
+                         });
+
+   if (device->drirc_status != VK_SUCCESS) {
+      driDestroyOptionCache(&device->drirc.options);
+      driDestroyOptionInfo(&device->drirc.available_options);
+      if (device->shader_workarounds != NULL) {
+         hash_table_u64_foreach(device->shader_workarounds, entry)
+            vk_free(&device->instance->vk.alloc, entry.data);
+         _mesa_hash_table_u64_destroy(device->shader_workarounds);
+      }
+      return device->drirc_status;
    }
 
-   simple_mtx_unlock(&physical_budgets_mutex);
+   if (instance->vk.app_info.engine_name &&
+       !strcmp(instance->vk.app_info.engine_name, "DXVK")) {
+      /* Since 2.3.1+, DXVK uses the application version to signal D3D9. */
+      const bool is_d3d9 = instance->vk.app_info.app_version & 0x1;
 
-   return budget;
+      /* This driconf bit enables D3D10+ behaviour for texture coordinate
+       * rounding. As D3D9 wants the Vulkan behaviour instead, apply the
+       * workaround only to D3D10+.
+       */
+      device->drirc.debug.force_filter_addr_rounding &= !is_d3d9;
+   }
+
+   switch (device->drirc.perf.stack_ids) {
+   case 256:
+   case 512:
+   case 1024:
+   case 2048:
+      break;
+   default:
+      mesa_logw("Invalid value provided for drirc anv_stack_id=%u, reverting to 512.",
+                device->drirc.perf.stack_ids);
+      device->drirc.perf.stack_ids = 512;
+      break;
+   }
+
+   switch(device->drirc.perf.rt_dispatch_timeout) {
+   case 64:
+   case 128:
+   case 192:
+   case 256:
+   case 384:
+   case 512:
+   case 640:
+   case 768:
+   case 896:
+   case 1024:
+   case 1152:
+   case 1280:
+   case 1408:
+   case 1536:
+   case 1664:
+   case 1792:
+   case 1920:
+   case 2048:
+   case 4096:
+      break;
+   default:
+      mesa_logw("Invalid value provided for drirc anv_rt_dispatch_timeout=%u, reverting to 512.",
+                device->drirc.perf.rt_dispatch_timeout);
+      device->drirc.perf.rt_dispatch_timeout = 512;
+      break;
+   }
+
+   if (device->drirc.perf.rt_tile_x != 0 &&
+       !util_is_power_of_two_nonzero(device->drirc.perf.rt_tile_x)) {
+      mesa_logw("Invalid value provided for drirc anv_rt_tile_x=%u, reverting to 0.",
+                device->drirc.perf.rt_tile_x);
+      device->drirc.perf.rt_tile_x = 0;
+   }
+
+   if (device->drirc.perf.rt_tile_y != 0 &&
+       !util_is_power_of_two_nonzero(device->drirc.perf.rt_tile_y)) {
+      mesa_logw("Invalid value provided for drirc anv_rt_tile_y=%u, reverting to 0.",
+                device->drirc.perf.rt_tile_y);
+      device->drirc.perf.rt_tile_y = 0;
+   }
+
+   switch (device->drirc.perf.code_motion) {
+   case INTEL_CODE_MOTION_DEFAULT:
+   case INTEL_CODE_MOTION_LICM:
+   case INTEL_CODE_MOTION_GCM:
+      break;
+   default:
+      mesa_logw("Invalid value provided for drirc intel_code_motion=%d, "
+                "reverting to the compiler default.",
+                device->drirc.perf.code_motion);
+      device->drirc.perf.code_motion = INTEL_CODE_MOTION_DEFAULT;
+      break;
+   }
+
+   return VK_SUCCESS;
 }
 
 static void
-release_physical_device_budget(struct anv_memory_budget *budget)
+anv_physical_device_finish_drirc(struct anv_physical_device *device)
 {
-   simple_mtx_lock(&physical_budgets_mutex);
+   driDestroyOptionCache(&device->drirc.options);
+   driDestroyOptionInfo(&device->drirc.available_options);
 
-   if (--budget->ref_count == 0) {
-      list_del(&budget->link);
-      free(budget);
+   if (device->shader_workarounds) {
+      hash_table_u64_foreach(device->shader_workarounds, entry)
+         vk_free(&device->instance->vk.alloc, entry.data);
+      _mesa_hash_table_u64_destroy(device->shader_workarounds);
    }
-
-   simple_mtx_unlock(&physical_budgets_mutex);
 }
 
 /* This is probably far to big but it reflects the max size used for messages
@@ -161,7 +292,7 @@ get_device_descriptor_limits(const struct anv_physical_device *device,
       ANV_SURFACE_STATE_SIZE;
    const uint32_t sampler_descriptor_size =
       device->indirect_descriptors ?
-      sizeof(struct anv_sampled_image_descriptor) :
+      sizeof(struct anv_image_descriptor) :
       ANV_SAMPLER_STATE_SIZE;
 
    limits->max_ubos = descriptor_heap_size / buffer_descriptor_size;
@@ -181,16 +312,14 @@ static void
 get_device_extensions(const struct anv_physical_device *device,
                       struct vk_device_extension_table *ext)
 {
-   const struct anv_instance *instance = device->instance;
    const bool rt_enabled = ANV_SUPPORT_RT && device->info.has_ray_tracing;
-   const bool hw_video_encode_supported = device->info.verx10 <= 125;
-   const bool video_encode_enabled = hw_video_encode_supported &&
-                                     ANV_DEBUG(VIDEO_ENCODE);
-   const bool video_decode_enabled = ANV_DEBUG(VIDEO_DECODE);
+   const VkVideoCodecOperationFlagsKHR video_ops = device->video_codec_ops;
+   const bool video_encode_enabled = video_ops & ANV_VIDEO_ENCODE_OPS;
+   const bool video_decode_enabled = video_ops & ANV_VIDEO_DECODE_OPS;
 
    *ext = (struct vk_device_extension_table) {
       .KHR_8bit_storage                      = true,
-      .KHR_16bit_storage                     = !instance->drirc.debug.no_16bit,
+      .KHR_16bit_storage                     = !device->drirc.debug.no_16bit,
       .KHR_acceleration_structure            = rt_enabled,
       .KHR_bind_memory2                      = true,
       .KHR_buffer_device_address             = true,
@@ -213,6 +342,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .KHR_driver_properties                 = true,
       .KHR_dynamic_rendering                 = true,
       .KHR_dynamic_rendering_local_read      = true,
+      .KHR_extended_flags                    = true,
       .KHR_external_fence                    = true,
       .KHR_external_fence_fd                 = true,
       .KHR_external_memory                   = true,
@@ -245,10 +375,20 @@ get_device_extensions(const struct anv_physical_device *device,
       .KHR_maintenance9                      = true,
       .KHR_maintenance10                     = true,
       .KHR_maintenance11                     = true,
+      .KHR_maintenance12                     = true,
       .KHR_map_memory2                       = true,
       .KHR_multiview                         = true,
       .KHR_performance_query =
          device->perf &&
+         device->perf->n_queries > 0 &&
+         /* The KHR profiling lock's OA stream and a metrics-library
+          * configuration activation (VK_INTEL_performance_query, advertised
+          * below when INTEL_USE_METRICS_LIBRARY is set) reprogram the same OA
+          * unit, so the two paths would silently corrupt each other's
+          * counters. The metrics library is an explicit per-process opt-in,
+          * so advertise only one of the two.
+          */
+         !device->perf->use_metrics_library &&
          (intel_perf_has_hold_preemption(device->perf) ||
           INTEL_DEBUG(DEBUG_NO_OACONFIG)) &&
          !ANV_DEBUG(NO_SECONDARY_CALL),
@@ -276,7 +416,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .KHR_shader_constant_data              = true,
       .KHR_shader_draw_parameters            = true,
       .KHR_shader_expect_assume              = true,
-      .KHR_shader_float16_int8               = !instance->drirc.debug.no_16bit,
+      .KHR_shader_float16_int8               = !device->drirc.debug.no_16bit,
       .KHR_shader_float_controls             = true,
       .KHR_shader_float_controls2            = true,
       .KHR_shader_fma                        = true,
@@ -304,21 +444,17 @@ get_device_extensions(const struct anv_physical_device *device,
       .KHR_vertex_attribute_divisor          = true,
       .KHR_video_queue                       = video_decode_enabled || video_encode_enabled,
       .KHR_video_decode_queue                = video_decode_enabled,
-      .KHR_video_decode_h264                 = VIDEO_CODEC_H264DEC && video_decode_enabled,
-      .KHR_video_decode_h265                 = VIDEO_CODEC_H265DEC && video_decode_enabled,
-      .KHR_video_decode_av1                  = device->info.ver >= 12 && VIDEO_CODEC_AV1DEC && video_decode_enabled,
-      .KHR_video_decode_vp9                  = VIDEO_CODEC_VP9DEC && video_decode_enabled,
+      .KHR_video_decode_h264                 = video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+      .KHR_video_decode_h265                 = video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR,
+      .KHR_video_decode_av1                  = video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+      .KHR_video_decode_vp9                  = video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR,
       .KHR_video_encode_queue                = video_encode_enabled,
-      .KHR_video_encode_h264                 = VIDEO_CODEC_H264ENC && video_encode_enabled,
-      .KHR_video_encode_h265                 = device->info.ver >= 12 && VIDEO_CODEC_H265ENC && video_encode_enabled,
-      .KHR_video_maintenance1                = (video_decode_enabled &&
-                                               (VIDEO_CODEC_H264DEC || VIDEO_CODEC_H265DEC)) ||
-                                               (video_encode_enabled &&
-                                               (VIDEO_CODEC_H264ENC || VIDEO_CODEC_H265ENC)),
-      .KHR_video_maintenance2                = (video_decode_enabled &&
-                                               (VIDEO_CODEC_H264DEC || VIDEO_CODEC_H265DEC)) ||
-                                               (video_encode_enabled &&
-                                               (VIDEO_CODEC_H264ENC || VIDEO_CODEC_H265ENC)),
+      .KHR_video_encode_h264                 = video_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR,
+      .KHR_video_encode_h265                 = video_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR,
+      .KHR_video_encode_av1                  = video_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR,
+      .KHR_video_encode_intra_refresh        = anv_video_encode_intra_refresh_ops(device) != 0,
+      .KHR_video_maintenance1                = video_decode_enabled || video_encode_enabled,
+      .KHR_video_maintenance2                = video_decode_enabled || video_encode_enabled,
       .KHR_vulkan_memory_model               = true,
       .KHR_workgroup_memory_explicit_layout  = true,
       .KHR_zero_initialize_workgroup_memory  = true,
@@ -370,6 +506,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf           = true,
       .EXT_external_memory_host              = device->info.has_userptr_uapi,
+      .EXT_external_semaphore_drm_syncobj    = true,
       .EXT_fragment_shader_interlock         = true,
       .EXT_global_priority                   = device->max_context_priority >=
                                                VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR,
@@ -445,6 +582,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .EXT_texel_buffer_alignment            = true,
       .EXT_tooling_info                      = true,
       .EXT_transform_feedback                = true,
+      .EXT_vertex_address_binding_unrestricted = true,
       .EXT_vertex_attribute_divisor          = true,
       .EXT_vertex_input_dynamic_state        = true,
       .EXT_ycbcr_2plane_444_formats          = true,
@@ -453,12 +591,13 @@ get_device_extensions(const struct anv_physical_device *device,
       .AMD_texture_gather_bias_lod           = device->info.ver >= 20,
       .GOOGLE_decorate_string                = true,
 #ifdef ANV_USE_WSI_PLATFORM
-      .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(&instance->vk, &instance->drirc.options),
+      .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(&device->instance->vk,
+                                                                           &device->drirc.options),
 #endif
       .GOOGLE_hlsl_functionality1            = true,
       .GOOGLE_user_type                      = true,
-      .INTEL_performance_query               = device->perf &&
-                                               intel_perf_has_hold_preemption(device->perf),
+      .INTEL_device_info                     = true,
+      .INTEL_performance_query               = device->perf && device->perf->use_metrics_library,
       .INTEL_shader_integer_functions2       = true,
       .MESA_image_alignment_control          = true,
       .NV_compute_shader_derivatives         = true,
@@ -525,7 +664,7 @@ get_features(const struct anv_physical_device *pdevice,
        * read/writes, on Gfx11 & Gfx12.0 we emulate for 3 formats.
        */
       .shaderStorageImageReadWithoutFormat      = pdevice->info.verx10 >= 125 ||
-                                                  instance->drirc.debug.read_without_format_emu,
+                                                  pdevice->drirc.debug.read_without_format_emu,
       .shaderStorageImageWriteWithoutFormat     = true,
       .shaderUniformBufferArrayDynamicIndexing  = true,
       .shaderSampledImageArrayDynamicIndexing   = true,
@@ -534,7 +673,7 @@ get_features(const struct anv_physical_device *pdevice,
       .shaderClipDistance                       = true,
       .shaderCullDistance                       = true,
       .shaderFloat64                            = pdevice->info.has_64bit_float ||
-                                                  instance->drirc.debug.fp64_emu,
+                                                  pdevice->drirc.debug.fp64_emu,
       .shaderInt64                              = true,
       .shaderInt16                              = true,
       .shaderResourceMinLod                     = true,
@@ -548,15 +687,12 @@ get_features(const struct anv_physical_device *pdevice,
       .sparseResidency4Samples                  = has_sparse_or_fake,
       .sparseResidency8Samples                  = has_sparse_or_fake &&
                                                   pdevice->info.verx10 != 125,
-      .sparseResidency16Samples                 = has_sparse_or_fake &&
-                                                  pdevice->info.ver < 30 &&
-                                                  pdevice->info.verx10 != 125,
       .variableMultisampleRate                  = true,
       .inheritedQueries                         = true,
 
       /* Vulkan 1.1 */
-      .storageBuffer16BitAccess            = !instance->drirc.debug.no_16bit,
-      .uniformAndStorageBuffer16BitAccess  = !instance->drirc.debug.no_16bit,
+      .storageBuffer16BitAccess            = !pdevice->drirc.debug.no_16bit,
+      .uniformAndStorageBuffer16BitAccess  = !pdevice->drirc.debug.no_16bit,
       .storagePushConstant16               = true,
       .storageInputOutput16                = true,
       .multiview                           = true,
@@ -576,11 +712,11 @@ get_features(const struct anv_physical_device *pdevice,
       .storagePushConstant8                = true,
       .shaderBufferInt64Atomics            = true,
       .shaderSharedInt64Atomics            = false,
-      .shaderFloat16                       = !instance->drirc.debug.no_16bit,
-      .shaderInt8                          = !instance->drirc.debug.no_16bit,
+      .shaderFloat16                       = !pdevice->drirc.debug.no_16bit,
+      .shaderInt8                          = true,
 
       .descriptorIndexing                                 = true,
-      .shaderInputAttachmentArrayDynamicIndexing          = false,
+      .shaderInputAttachmentArrayDynamicIndexing          = true,
       .shaderUniformTexelBufferArrayDynamicIndexing       = true,
       .shaderStorageTexelBufferArrayDynamicIndexing       = true,
       .shaderUniformBufferArrayNonUniformIndexing         = true,
@@ -675,7 +811,7 @@ get_features(const struct anv_physical_device *pdevice,
       /* VK_EXT_custom_border_color */
       .customBorderColors = true,
       .customBorderColorWithoutFormat =
-         instance->drirc.debug.custom_border_colors_without_format,
+         pdevice->drirc.debug.custom_border_colors_without_format,
 
       /* VK_KHR_depth_clamp_zero_one */
       .depthClampZeroOne = true,
@@ -802,8 +938,8 @@ get_features(const struct anv_physical_device *pdevice,
       .shaderSharedFloat64AtomicAdd =  false,
       .shaderImageFloat32Atomics =     true,
       .shaderImageFloat32AtomicAdd =   pdevice->info.ver >= 20,
-      .sparseImageFloat32Atomics =     false,
-      .sparseImageFloat32AtomicAdd =   false,
+      .sparseImageFloat32Atomics =     has_sparse_or_fake,
+      .sparseImageFloat32AtomicAdd =   has_sparse_or_fake && pdevice->info.ver >= 20,
 
       /* VK_EXT_shader_atomic_float2 */
       .shaderBufferFloat16Atomics      = pdevice->info.has_lsc,
@@ -818,8 +954,8 @@ get_features(const struct anv_physical_device *pdevice,
       .shaderSharedFloat16AtomicMinMax = pdevice->info.has_lsc,
       .shaderSharedFloat32AtomicMinMax = true,
       .shaderSharedFloat64AtomicMinMax = false,
-      .shaderImageFloat32AtomicMinMax  = false,
-      .sparseImageFloat32AtomicMinMax  = false,
+      .shaderImageFloat32AtomicMinMax  = pdevice->info.ver >= 20,
+      .sparseImageFloat32AtomicMinMax  = has_sparse_or_fake && pdevice->info.ver >= 20,
 
       /* VK_KHR_shader_clock */
       .shaderSubgroupClock = true,
@@ -956,7 +1092,7 @@ get_features(const struct anv_physical_device *pdevice,
       .cooperativeMatrix = pdevice->has_cooperative_matrix,
 
       /* VK_NV_cooperative_matrix2 */
-      .cooperativeMatrixPerElementOperations = pdevice->has_cooperative_matrix,
+      .cooperativeMatrixPerElementOperationsNV = pdevice->has_cooperative_matrix,
 
       /* VK_KHR_shader_maximal_reconvergence */
       .shaderMaximalReconvergence = true,
@@ -1001,6 +1137,12 @@ get_features(const struct anv_physical_device *pdevice,
 
       /* VK_KHR_video_decode_vp9 */
       .videoDecodeVP9 = true,
+
+      /* VK_KHR_video_encode_av1 */
+      .videoEncodeAV1 = true,
+
+      /* VK_KHR_video_encode_intra_refresh */
+      .videoEncodeIntraRefresh = true,
 
       /* VK_EXT_image_compression_control */
       .imageCompressionControl = pdevice->expose_compression_control,
@@ -1109,6 +1251,9 @@ get_features(const struct anv_physical_device *pdevice,
       /* VK_KHR_maintenance11 */
       .maintenance11 = true,
 
+      /* VK_KHR_maintenance12 */
+      .maintenance12 = true,
+
       /* VK_KHR_device_address_commands */
       .deviceAddressCommands = true,
 
@@ -1127,6 +1272,15 @@ get_features(const struct anv_physical_device *pdevice,
       /* soft fp64 does not support fma */
       .shaderFmaFloat64 = pdevice->info.has_64bit_float &&
                           !INTEL_DEBUG(DEBUG_SOFT64),
+
+      /* VK_KHR_extended_flags */
+      .extendedFlags = true,
+
+      /* VK_EXT_vertex_address_binding_unrestricted */
+      .vertexAddressBindingUnrestricted = true,
+
+      /* VK_EXT_external_semaphore_drm_syncobj */
+      .externalSemaphoreDrmSyncobj = true,
    };
 
    /* The new DOOM and Wolfenstein games require depthBounds without
@@ -1143,19 +1297,6 @@ get_features(const struct anv_physical_device *pdevice,
 #define MAX_PER_STAGE_DESCRIPTOR_UNIFORM_BUFFERS   64
 
 #define MAX_PER_STAGE_DESCRIPTOR_INPUT_ATTACHMENTS 64
-
-static VkDeviceSize
-anx_get_physical_device_max_heap_size(const struct anv_physical_device *pdevice)
-{
-   VkDeviceSize ret = 0;
-
-   for (uint32_t i = 0; i < pdevice->memory.heap_count; i++) {
-      if (pdevice->memory.heaps[i].size > ret)
-         ret = pdevice->memory.heaps[i].size;
-   }
-
-   return ret;
-}
 
 static void
 get_properties_1_1(const struct anv_physical_device *pdevice,
@@ -1407,13 +1548,14 @@ get_properties(const struct anv_physical_device *pdevice,
    if (!os_get_page_size(&page_size))
       page_size = 4096;         /* fallback */
 
-   const VkDeviceSize max_heap_size = anx_get_physical_device_max_heap_size(pdevice);
-
    const uint32_t max_workgroup_size =
       MIN2(1024, 32 * devinfo->max_cs_workgroup_threads);
 
    const bool has_sparse_or_fake = pdevice->sparse_type != ANV_SPARSE_TYPE_NOT_SUPPORTED;
    const bool sparse_uses_trtt = pdevice->sparse_type == ANV_SPARSE_TYPE_TRTT;
+   const bool sparse_has_non_resident_strict = has_sparse_or_fake &&
+      (pdevice->info.has_lsc || pdevice->sparse_type == ANV_SPARSE_TYPE_FAKE ||
+       pdevice->drirc.features.force_non_resident_strict);
 
    uint64_t sparse_addr_space_size =
       !has_sparse_or_fake ? 0 :
@@ -1429,8 +1571,8 @@ get_properties(const struct anv_physical_device *pdevice,
    *props = (struct vk_properties) {
       .apiVersion = ANV_API_VERSION,
       .driverVersion = vk_get_driver_version(),
-      .vendorID = pdevice->instance->drirc.debug.force_vk_vendor != 0 ?
-                  pdevice->instance->drirc.debug.force_vk_vendor : 0x8086,
+      .vendorID = pdevice->drirc.debug.force_vk_vendor != 0 ?
+                  pdevice->drirc.debug.force_vk_vendor : 0x8086,
       .deviceID = pdevice->info.pci_device_id,
       .deviceType = pdevice->info.has_local_mem ?
                     VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU :
@@ -1444,8 +1586,10 @@ get_properties(const struct anv_physical_device *pdevice,
       .maxImageArrayLayers                      = (1 << 11),
       .maxTexelBufferElements                   = 128 * 1024 * 1024,
 
-      .maxUniformBufferRange                    = intel_indirect_ubos_use_sampler(devinfo) ? (1u << 27) : (1u << 30),
-      .maxStorageBufferRange                    = MIN3(pdevice->isl_dev.max_buffer_size, max_heap_size, UINT32_MAX),
+      .maxUniformBufferRange                    = MIN2(intel_indirect_ubos_use_sampler(devinfo) ?
+                                                       (1u << 27) : pdevice->isl_dev.max_buffer_size,
+                                                       UINT32_MAX),
+      .maxStorageBufferRange                    = MIN2(pdevice->isl_dev.max_buffer_size, UINT32_MAX),
       .maxPushConstantsSize                     = MAX_PUSH_CONSTANTS_SIZE,
       .maxMemoryAllocationCount                 = UINT32_MAX,
       .maxSamplerAllocationCount                = 64 * 1024,
@@ -1573,7 +1717,7 @@ get_properties(const struct anv_physical_device *pdevice,
                                                         pdevice->info.ver < 20,
       .sparseResidencyStandard3DBlockShape = has_sparse_or_fake,
       .sparseResidencyAlignedMipSize = false,
-      .sparseResidencyNonResidentStrict = has_sparse_or_fake,
+      .sparseResidencyNonResidentStrict = sparse_has_non_resident_strict,
 
       /* VK_KHR_cooperative_matrix */
       .cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -1584,10 +1728,10 @@ get_properties(const struct anv_physical_device *pdevice,
    };
 
    snprintf(props->deviceName, sizeof(props->deviceName),
-            "%s", (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) ?
-                  pdevice->instance->drirc.debug.force_vk_devicename : pdevice->info.name);
+            "%s", (strlen(pdevice->drirc.debug.force_vk_devicename) > 0) ?
+                  pdevice->drirc.debug.force_vk_devicename : pdevice->info.name);
    memcpy(props->pipelineCacheUUID,
-          pdevice->pipeline_cache_uuid, VK_UUID_SIZE);
+          pdevice->shader_binary_uuid, VK_UUID_SIZE);
 
    get_properties_1_1(pdevice, props);
    get_properties_1_2(pdevice, props);
@@ -1629,11 +1773,11 @@ get_properties(const struct anv_physical_device *pdevice,
          2 : 4;
       props->maxFragmentShadingRateCoverageSamples =
          devinfo->verx10 >= 125 ? 16:
-         4 * 4 * 16; /* Technically wrong, but some CTS tests fail because of the rates we
-                        report on prior platforms. Fixing all of that is a task for another day. */
+         4 * 4 * 8; /* Technically wrong, but some CTS tests fail because of the rates we
+                       report on prior platforms. Fixing all of that is a task for another day. */
       props->maxFragmentShadingRateRasterizationSamples =
       pdevice->info.has_coarse_pixel_primitive_and_cb ?
-         VK_SAMPLE_COUNT_4_BIT :  VK_SAMPLE_COUNT_16_BIT;
+         VK_SAMPLE_COUNT_4_BIT :  VK_SAMPLE_COUNT_8_BIT;
       props->fragmentShadingRateWithShaderDepthStencilWrites = false;
       props->fragmentShadingRateWithSampleMask = true;
       props->fragmentShadingRateWithShaderSampleMask = devinfo->verx10 >= 200;
@@ -1696,6 +1840,11 @@ get_properties(const struct anv_physical_device *pdevice,
       props->rgba4OpaqueBlackSwizzled = true;
       props->resolveSrgbFormatAppliesTransferFunction = true;
       props->resolveSrgbFormatSupportsTransferFunctionControl = true;
+   }
+
+   /* VK_KHR_maintenance12 */
+   {
+      props->maxInputAttachmentIndex = MAX_DESCRIPTOR_SET_INPUT_ATTACHMENTS - 1;
    }
 
    /* VK_KHR_performance_query */
@@ -1777,7 +1926,7 @@ get_properties(const struct anv_physical_device *pdevice,
       props->degenerateLinesRasterized = false;
 
       const bool fully_covered =
-         pdevice->instance->drirc.features.fully_covered &&
+         pdevice->drirc.features.fully_covered &&
          pdevice->info.verx10 >= 125;
 
       props->fullyCoveredFragmentShaderInputVariable = fully_covered;
@@ -1848,21 +1997,36 @@ get_properties(const struct anv_physical_device *pdevice,
       props->robustStorageBufferDescriptorSize = ANV_SURFACE_STATE_SIZE;
       props->inputAttachmentDescriptorSize = ANV_SURFACE_STATE_SIZE;
       props->accelerationStructureDescriptorSize = sizeof(struct anv_address_range_descriptor);
-      props->maxSamplerDescriptorBufferRange = anv_physical_device_get_dynamic_visible_pool_va(pdevice)->size;
-      props->maxResourceDescriptorBufferRange = anv_physical_device_bindless_heap_size(pdevice,
-                                                                                       true);
-      props->resourceDescriptorBufferAddressSpaceSize = anv_physical_device_get_dynamic_visible_pool_va(pdevice)->size;
-      props->descriptorBufferAddressSpaceSize = anv_physical_device_get_dynamic_visible_pool_va(pdevice)->size;
-      props->samplerDescriptorBufferAddressSpaceSize = anv_physical_device_get_dynamic_visible_pool_va(pdevice)->size;
+
+      if (pdevice->uses_efficient_64bit) {
+         props->maxSamplerDescriptorBufferRange = pdevice->va.bindless_surface_state_pool.size;
+         props->maxResourceDescriptorBufferRange = pdevice->va.bindless_surface_state_pool.size;
+         props->resourceDescriptorBufferAddressSpaceSize = pdevice->va.bindless_surface_state_pool.size;
+         props->descriptorBufferAddressSpaceSize = pdevice->va.bindless_surface_state_pool.size;
+         props->samplerDescriptorBufferAddressSpaceSize = pdevice->va.bindless_surface_state_pool.size;
+      } else {
+         props->maxSamplerDescriptorBufferRange =
+            anv_physical_device_get_dynamic_visible_pool_va(pdevice)->size;
+         props->maxResourceDescriptorBufferRange =
+            anv_physical_device_bindless_heap_size(pdevice, true);
+         props->resourceDescriptorBufferAddressSpaceSize =
+            anv_physical_device_get_dynamic_visible_pool_va(pdevice)->size;
+         props->descriptorBufferAddressSpaceSize =
+            anv_physical_device_get_dynamic_visible_pool_va(pdevice)->size;
+         props->samplerDescriptorBufferAddressSpaceSize =
+            anv_physical_device_get_dynamic_visible_pool_va(pdevice)->size;
+      }
    }
 
    /* VK_EXT_descriptor_heap */
    {
       props->samplerHeapAlignment = 64;
       props->resourceHeapAlignment = 64;
-      props->maxSamplerHeapSize = pdevice->va.dynamic_visible_pool.size;
-      props->maxResourceHeapSize = anv_physical_device_bindless_heap_size(pdevice,
-                                                                          true);
+      props->maxSamplerHeapSize = pdevice->uses_efficient_64bit ?
+         anv_physical_device_bindless_heap_size(pdevice, true) :
+         pdevice->va.dynamic_visible_pool.size;
+      props->maxResourceHeapSize =
+         anv_physical_device_bindless_heap_size(pdevice, true);
       props->minSamplerHeapReservedRange = 0;
       props->minSamplerHeapReservedRangeWithEmbedded = 0;
       props->minResourceHeapReservedRange = 0;
@@ -1873,7 +2037,7 @@ get_properties(const struct anv_physical_device *pdevice,
       props->imageDescriptorAlignment = ANV_SURFACE_STATE_SIZE;
       props->bufferDescriptorAlignment = ANV_SURFACE_STATE_SIZE;
       props->maxPushDataSize = MAX_PUSH_CONSTANTS_SIZE;
-      props->imageCaptureReplayOpaqueDataSize = 8;
+      props->imageCaptureReplayOpaqueDataSize = sizeof(struct anv_image_opaque_capture_data);
       props->maxDescriptorHeapEmbeddedSamplers = MAX_EMBEDDED_SAMPLERS;
       props->samplerYcbcrConversionCount = 3;
       props->sparseDescriptorHeaps = pdevice->info.kmd_type == INTEL_KMD_TYPE_XE;
@@ -2247,7 +2411,7 @@ get_properties(const struct anv_physical_device *pdevice,
       props->transformFeedbackDraw = true;
    }
 
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    /* VK_ANDROID_native_buffer */
    {
       props->sharedImage = !!vk_android_get_front_buffer_usage();
@@ -2259,7 +2423,7 @@ get_properties(const struct anv_physical_device *pdevice,
       props->externalFormatResolveChromaOffsetX = VK_CHROMA_LOCATION_MIDPOINT;
       props->externalFormatResolveChromaOffsetY = VK_CHROMA_LOCATION_MIDPOINT;
    }
-#endif /* DETECT_OS_ANDROID */
+#endif /* VK_USE_PLATFORM_ANDROID_KHR */
 
 
    /* VK_MESA_image_alignment_control */
@@ -2295,6 +2459,13 @@ get_properties(const struct anv_physical_device *pdevice,
    /* VK_KHR_device_fault */
    {
       props->maxDeviceFaultCount = UINT32_MAX;
+   }
+
+   /* VK_INTEL_device_info */
+   {
+      props->deviceIpVersionArch = devinfo->gfx_ip_ver >> 16;
+      props->deviceIpVersionRelease = devinfo->gfx_ip_ver & 0xffff;
+      props->deviceIpVersionRevision = devinfo->revision;
    }
 }
 
@@ -2471,7 +2642,7 @@ anv_physical_device_init_heaps(struct anv_physical_device *device, int fd)
     * is now inconsistent with some of the memory types, but the game doesn't
     * seem to care about it.
     */
-   if (device->instance->drirc.debug.fake_nonlocal_mem &&
+   if (device->drirc.debug.fake_nonlocal_mem &&
        !anv_physical_device_has_vram(device)) {
       const uint32_t base_types_count = device->memory.type_count;
       for (int i = 0; i < base_types_count; i++) {
@@ -2549,36 +2720,19 @@ anv_physical_device_init_heaps(struct anv_physical_device *device, int fd)
 static VkResult
 anv_physical_device_init_uuids(struct anv_physical_device *device)
 {
-   const struct build_id_note *note =
-      build_id_find_nhdr_for_addr(anv_physical_device_init_uuids);
-   if (!note) {
+   blake3_hasher build_id_ctx;
+   _mesa_blake3_init(&build_id_ctx);
+   if (!disk_cache_get_function_identifier(anv_physical_device_init_uuids,
+                                           &build_id_ctx)) {
       return vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
                        "Failed to find build-id");
    }
+   _mesa_blake3_final(&build_id_ctx, device->driver_build_sha1);
 
-   unsigned build_id_len = build_id_length(note);
-   if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH) {
-      return vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
-                       "build-id too short.  It needs to be a SHA");
-   }
-
-   copy_build_id_to_sha1(device->driver_build_sha1, note);
-
-   blake3_hasher blake3_ctx;
-   uint8_t blake3[BLAKE3_KEY_LEN];
-   STATIC_ASSERT(VK_UUID_SIZE <= sizeof(blake3));
-
-   /* The pipeline cache UUID is used for determining when a pipeline cache is
-    * invalid.  It needs both a driver build and the PCI ID of the device.
+   /* Fills device->shader_binary_uuid, which the pipeline cache UUID and the
+    * disk cache id below are also taken from.
     */
-   _mesa_blake3_init(&blake3_ctx);
-   _mesa_blake3_update(&blake3_ctx, build_id_data(note), build_id_len);
-   brw_device_blake3_update(&blake3_ctx, &device->info);
-   bool always_use_bindless = ANV_DEBUG(BINDLESS);
-   _mesa_blake3_update(&blake3_ctx, &always_use_bindless,
-                     sizeof(always_use_bindless));
-   _mesa_blake3_final(&blake3_ctx, blake3);
-   memcpy(device->pipeline_cache_uuid, blake3, VK_UUID_SIZE);
+   anv_shader_init_uuid(device);
 
    intel_uuid_compute_driver_id(device->driver_uuid, &device->info, VK_UUID_SIZE);
    intel_uuid_compute_device_id(device->device_uuid, &device->info, VK_UUID_SIZE);
@@ -2595,12 +2749,16 @@ anv_physical_device_init_disk_cache(struct anv_physical_device *device)
                                device->info.pci_device_id);
    assert(len == sizeof(renderer) - 2);
 
-   char timestamp[BLAKE3_HEX_LEN];
-   _mesa_blake3_format(timestamp, device->driver_build_sha1);
+   /* The driver id namespaces everything the runtime puts in the disk cache,
+    * including the NIR of vk_pipeline_precompile_shader(), which is keyed on
+    * API state alone. So it needs the compile options, not just the build.
+    */
+   char driver_id[VK_UUID_SIZE * 2 + 1];
+   mesa_bytes_to_hex(driver_id, device->shader_binary_uuid, VK_UUID_SIZE);
 
    const uint64_t driver_flags =
       brw_get_compiler_config_value(device->compiler);
-   device->vk.disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+   device->vk.disk_cache = disk_cache_create(renderer, driver_id, driver_flags);
 #endif
 }
 
@@ -2618,17 +2776,19 @@ anv_physical_device_free_disk_cache(struct anv_physical_device *device)
 }
 
 static void
-anv_override_engine_counts(int *gc_count, int *g_count, int *c_count, int *v_count, int *blit_count)
+anv_override_engine_counts(struct anv_physical_device *device,
+                           int *gc_count, int *g_count, int *c_count,
+                           int *v_count, int *blit_count)
 {
    int gc_override = -1;
    int g_override = -1;
    int c_override = -1;
    int v_override = -1;
    int blit_override = -1;
-   const char *env_ = os_get_option("ANV_QUEUE_OVERRIDE");
+   const char *env_ = device->drirc.perf.queue_override;
 
    /* Override queues for Android HWUI that expects min 2 queues. */
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    *gc_count = 2;
 #endif
 
@@ -2650,7 +2810,7 @@ anv_override_engine_counts(int *gc_count, int *g_count, int *c_count, int *v_cou
       } else if (strncmp(next, "b=", 2) == 0) {
          blit_override = strtol(next + 2, NULL, 0);
       } else {
-         mesa_logw("Ignoring unsupported ANV_QUEUE_OVERRIDE token: %s", next);
+         mesa_logw("Ignoring unsupported anv_queue_override token: %s", next);
       }
       next = strtok_r(NULL, ",", &save);
    }
@@ -2660,7 +2820,7 @@ anv_override_engine_counts(int *gc_count, int *g_count, int *c_count, int *v_cou
    if (g_override >= 0)
       *g_count = g_override;
    if (*g_count > 0 && *gc_count <= 0 && (gc_override >= 0 || g_override >= 0))
-      mesa_logw("ANV_QUEUE_OVERRIDE: gc=0 with g > 0 violates the "
+      mesa_logw("anv_queue_override: gc=0 with g > 0 violates the "
                 "Vulkan specification");
    if (c_override >= 0)
       *c_count = c_override;
@@ -2668,6 +2828,46 @@ anv_override_engine_counts(int *gc_count, int *g_count, int *c_count, int *v_cou
       *v_count = v_override;
    if (blit_override >= 0)
       *blit_count = blit_override;
+}
+
+static VkVideoCodecOperationFlagsKHR
+anv_physical_device_video_codec_ops(const struct anv_physical_device *pdevice)
+{
+   VkVideoCodecOperationFlagsKHR ops = 0;
+
+   if (ANV_DEBUG(VIDEO_DECODE)) {
+      if (VIDEO_CODEC_H264DEC)
+         ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+      if (VIDEO_CODEC_H265DEC) {
+         if (pdevice->has_huc)
+            ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+         else
+            debug_warn_once("HuC firmware is not loaded, disabling H.265 video decoding");
+      }
+      if (VIDEO_CODEC_AV1DEC && pdevice->info.ver >= 12)
+         ops |= VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+      if (VIDEO_CODEC_VP9DEC)
+         ops |= VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+   }
+
+   /* Video encoding has not been tested above Gfx12.5 */
+   if (ANV_DEBUG(VIDEO_ENCODE) && pdevice->info.verx10 <= 125) {
+      if (VIDEO_CODEC_H264ENC)
+         ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+      if (VIDEO_CODEC_H265ENC && pdevice->info.ver >= 12)
+         ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+      if (VIDEO_CODEC_AV1ENC && pdevice->info.verx10 == 125)
+         ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+   }
+
+   return ops;
+}
+
+static VkQueueFlags
+anv_video_queue_flags(VkVideoCodecOperationFlagsKHR ops)
+{
+   return ((ops & ANV_VIDEO_DECODE_OPS) ? VK_QUEUE_VIDEO_DECODE_BIT_KHR : 0) |
+          ((ops & ANV_VIDEO_ENCODE_OPS) ? VK_QUEUE_VIDEO_ENCODE_BIT_KHR : 0);
 }
 
 static void
@@ -2711,7 +2911,7 @@ anv_physical_device_init_queue_families(struct anv_physical_device *pdevice)
          blit_count = pdevice->info.engine_class_supported_count[INTEL_ENGINE_CLASS_COPY];
       }
 
-      anv_override_engine_counts(&gc_count, &g_count, &c_count, &v_count, &blit_count);
+      anv_override_engine_counts(pdevice, &gc_count, &g_count, &c_count, &v_count, &blit_count);
 
       enum intel_engine_class compute_class =
          pdevice->info.engine_class_supported_count[INTEL_ENGINE_CLASS_COMPUTE] &&
@@ -2753,7 +2953,9 @@ anv_physical_device_init_queue_families(struct anv_physical_device *pdevice)
             .engine_class = compute_class,
          };
       }
-      if (v_count > 0 && (ANV_DEBUG(VIDEO_DECODE) || ANV_DEBUG(VIDEO_ENCODE))) {
+      const VkVideoCodecOperationFlagsKHR video_ops =
+         anv_physical_device_video_codec_ops(pdevice);
+      if (v_count > 0 && video_ops) {
          /* HEVC support on Gfx9 is only available on VCS0. So limit the number of video queues
           * to the first VCS engine instance.
           *
@@ -2766,18 +2968,17 @@ anv_physical_device_init_queue_families(struct anv_physical_device *pdevice)
           */
          /* TODO: enable protected content on video queue */
          pdevice->queue.families[family_count++] = (struct anv_queue_family) {
-            .queueFlags = (ANV_DEBUG(VIDEO_DECODE) ?
-                           VK_QUEUE_VIDEO_DECODE_BIT_KHR : 0) |
-                          (ANV_DEBUG(VIDEO_ENCODE) ?
-                           VK_QUEUE_VIDEO_ENCODE_BIT_KHR : 0),
+            .queueFlags = anv_video_queue_flags(video_ops),
             .queueCount = pdevice->info.ver == 9 ? MIN2(1, v_count) : v_count,
             .engine_class = INTEL_ENGINE_CLASS_VIDEO,
+            .video_codec_ops = video_ops,
          };
       }
       if (blit_count > 0) {
          pdevice->queue.families[family_count++] = (struct anv_queue_family) {
             .queueFlags = VK_QUEUE_TRANSFER_BIT |
-                          protected_flag,
+                          protected_flag |
+                          sparse_flags,
             .queueCount = blit_count,
             .engine_class = INTEL_ENGINE_CLASS_COPY,
          };
@@ -2796,6 +2997,10 @@ anv_physical_device_init_queue_families(struct anv_physical_device *pdevice)
    }
    assert(family_count <= ANV_MAX_QUEUE_FAMILIES);
    pdevice->queue.family_count = family_count;
+
+   pdevice->video_codec_ops = 0;
+   for (uint32_t i = 0; i < family_count; i++)
+      pdevice->video_codec_ops |= pdevice->queue.families[i].video_codec_ops;
 }
 
 static VkResult
@@ -2827,6 +3032,15 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    int master_fd = -1;
    int ret;
 
+   /* We always open the render node, for native and virtio devices alike.
+    * libdrm leaves the path of a missing node as an empty string, so check
+    * for it before calling open(); otherwise display-only devices (e.g. a
+    * BMC with only a primary node) trigger a spurious
+    * "Unable to open device" warning.
+    */
+   if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)))
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
    fd = open(path, O_RDWR | O_CLOEXEC);
    if (fd < 0) {
       if (errno == ENOMEM) {
@@ -2845,8 +3059,7 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
 
    bool is_virtio = ret > 0;
    if (!is_virtio) {
-      if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)) ||
-         drm_device->bustype != DRM_BUS_PCI ||
+      if (drm_device->bustype != DRM_BUS_PCI ||
          drm_device->deviceinfo.pci->vendor_id != 0x8086) {
          result = VK_ERROR_INCOMPATIBLE_DRIVER;
          goto fail_fd;
@@ -2920,17 +3133,9 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    if (result != VK_SUCCESS)
       goto fail_base;
 
-   /* Avoid BTP+BTI RCC cache keying on non LSC platforms for now. On those
-    * not using the binding table is difficult.
-    */
-   const bool platform_supports_btp_bit_rcc =
-      devinfo.has_lsc &&
-      (device->info.kmd_type == INTEL_KMD_TYPE_I915 ||
-       device->info.xe_has_state_cache_perf_fix);
-
-   device->rt_change_needs_flush =
-      !instance->drirc.perf.state_cache_perf_fix ||
-      !platform_supports_btp_bit_rcc;
+   result = anv_physical_device_init_drirc(device);
+   if (result != VK_SUCCESS)
+      goto fail_base;
 
    device->gtt_size = device->info.gtt_size ? device->info.gtt_size :
                                               device->info.aperture_bytes;
@@ -2938,7 +3143,7 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    if (device->gtt_size < (4ULL << 30 /* GiB */)) {
       vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
                 "GTT size too small: 0x%016"PRIx64, device->gtt_size);
-      goto fail_base;
+      goto fail_drirc;
    }
 
    /* We currently only have the right bits for instructions in Gen12+. If the
@@ -2948,43 +3153,25 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    device->has_protected_contexts = device->info.ver >= 12 &&
       intel_gem_supports_protected_context(fd, device->info.kmd_type);
 
+   device->has_huc = intel_gem_supports_huc(fd, device->info.kmd_type);
+
    /* Just pick one; they're all the same */
    device->has_astc_ldr =
       isl_format_supports_sampling(&device->info,
                                    ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16);
-   if (!device->has_astc_ldr && instance->drirc.features.require_astc)
+   if (!device->has_astc_ldr && device->drirc.features.require_astc)
       device->emu_astc_ldr = true;
    if (devinfo.ver == 9 && !intel_device_info_is_9lp(&devinfo)) {
       device->flush_astc_ldr_void_extent_denorms =
          device->has_astc_ldr && !device->emu_astc_ldr;
    }
-   device->disable_fcv = device->info.verx10 >= 125 ||
-                         instance->drirc.debug.disable_fcv;
    device->brw_disable_subgroup_size_control =
-      !intel_use_jay(&device->info, MESA_SHADER_COMPUTE) &&
-      instance->drirc.debug.disable_subgroup_size_control;
+      !intel_use_jay_for_stage(&devinfo, MESA_SHADER_COMPUTE) &&
+      device->drirc.debug.disable_subgroup_size_control;
 
    result = anv_physical_device_init_heaps(device, fd);
    if (result != VK_SUCCESS)
-      goto fail_base;
-
-   device->has_cooperative_matrix =
-      device->info.has_systolic || debug_get_bool_option("INTEL_LOWER_DPAS", false);
-
-   /* Because of Xe2 PAT selected compression and the Vulkan spec requirement
-    * to always return the same memory types for Images with same properties
-    * we can't support EXT_image_compression_control on Xe2+.
-    */
-   device->has_compression_control = device->info.ver < 20;
-
-   /* Whether we want to expose the extension depends on DRIRC (for platforms
-    * that support this or fake on Xe2+ due to Android VP17 profile
-    * requirement).
-    */
-   device->expose_compression_control =
-      instance->drirc.features.compression_control_enabled &&
-      (device->info.ver < 20 ||
-       instance->drirc.features.fake_image_compression_control_xe2_plus);
+      goto fail_drirc;
 
    if (is_virtio) {
       struct util_sync_provider *sync = intel_virtio_sync_provider(fd);
@@ -3001,14 +3188,6 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    device->sync_types[1] = NULL;
    device->vk.supported_sync_types = device->sync_types;
 
-   device->vk.pipeline_cache_import_ops = anv_cache_import_ops;
-
-   device->indirect_descriptors =
-      !intel_has_extended_bindless(&devinfo) ||
-      instance->drirc.debug.force_indirect_descriptors;
-
-   device->alloc_aux_tt_mem =
-      device->info.has_aux_map && device->info.verx10 >= 125;
    /* Check if we can read the GPU timestamp register from the CPU */
    uint64_t u64_ignore;
    device->has_reg_timestamp = intel_gem_read_render_timestamp(fd,
@@ -3030,12 +3209,53 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
       }
    }
    if (device->sparse_type == ANV_SPARSE_TYPE_NOT_SUPPORTED) {
-      if (instance->drirc.features.fake_sparse)
+      if (device->drirc.features.fake_sparse)
          device->sparse_type = ANV_SPARSE_TYPE_FAKE;
    }
 
+   device->has_cooperative_matrix =
+      device->info.has_systolic || debug_get_bool_option("INTEL_LOWER_DPAS", false);
+
+   /* Because of Xe2 PAT selected compression and the Vulkan spec requirement
+    * to always return the same memory types for Images with same properties
+    * we can't support EXT_image_compression_control on Xe2+.
+    */
+   device->has_compression_control = device->info.ver < 20;
+
+   /* Whether we want to expose the extension depends on DRIRC (for platforms
+    * that support this or fake on Xe2+ due to Android VP17 profile
+    * requirement).
+    */
+   device->expose_compression_control =
+      device->drirc.features.compression_control_enabled &&
+      (device->info.ver < 20 ||
+       device->drirc.features.fake_image_compression_control_xe2_plus);
+
+   device->indirect_descriptors =
+      !intel_has_extended_bindless(&devinfo) ||
+      device->drirc.debug.force_indirect_descriptors;
+
+   device->uses_efficient_64bit =
+      device->info.verx10 >= 350 &&
+      device->drirc.debug.enable_efficient_64bit;
+
+   device->alloc_aux_tt_mem =
+      device->info.has_aux_map && device->info.verx10 >= 125;
+
+   /* Avoid BTP+BTI RCC cache keying on non LSC platforms for now. On those
+    * not using the binding table is difficult.
+    */
+   const bool platform_supports_btp_bit_rcc =
+      devinfo.has_lsc &&
+      (device->info.kmd_type == INTEL_KMD_TYPE_I915 ||
+       device->info.xe_has_state_cache_perf_fix);
+
+   device->rt_change_needs_flush =
+      !device->drirc.perf.state_cache_perf_fix ||
+      !platform_supports_btp_bit_rcc;
+
    device->always_flush_cache = INTEL_DEBUG(DEBUG_STALL) ||
-      instance->drirc.debug.always_flush_cache;
+      device->drirc.debug.always_flush_cache;
 
    /* The ring buffer mechanism for page fault reporting is not supported until
     * PVC (unsupported by our Mesa driver), so we keep the scratch page enabled
@@ -3043,24 +3263,28 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
     */
    device->has_scratch_page =
       device->info.ver < 20 || device->info.kmd_type == INTEL_KMD_TYPE_I915 ||
-      instance->drirc.features.scratch_page;
+      device->drirc.features.scratch_page;
 
    device->can_get_vm_faults =
       !device->has_scratch_page && xe_gem_supports_get_vm_faults(device->local_fd);
 
+   device->info.no_jay = device->drirc.perf.disable_jay;
+
    device->compiler = brw_compiler_create(NULL, &device->info);
    if (device->compiler == NULL) {
       result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto fail_base;
+      goto fail_drirc;
    }
    device->compiler->shader_debug_log = compiler_debug_log;
    device->compiler->shader_perf_log = compiler_perf_log;
-   device->compiler->spilling_rate = instance->drirc.debug.shader_spilling_rate;
+   device->compiler->spilling_rate = device->drirc.debug.shader_spilling_rate;
+   device->compiler->limit_trig_input_range =
+      device->drirc.debug.limit_trig_input_range;
 
    isl_device_init(&device->isl_dev, &device->info);
    device->isl_dev.buffer_length_in_aux_addr = !intel_needs_workaround(device->isl_dev.info, 14019708328);
-   device->isl_dev.sampler_route_to_lsc = instance->drirc.debug.sampler_route_to_lsc;
-   device->isl_dev.l1_storage_wt = instance->drirc.debug.storage_l1_wt;
+   device->isl_dev.sampler_route_to_lsc = device->drirc.debug.sampler_route_to_lsc;
+   device->isl_dev.l1_storage_wt = device->drirc.debug.storage_l1_wt;
    device->isl_dev.requires_padding = !device->has_scratch_page;
 
    result = anv_physical_device_init_uuids(device);
@@ -3092,8 +3316,6 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
 
    anv_physical_device_init_perf(device, fd);
 
-   anv_shader_init_uuid(device);
-
    /* Gather major/minor before WSI. */
    struct stat st;
 
@@ -3124,8 +3346,12 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    get_features(device, &device->vk.supported_features);
    get_properties(device, &device->vk.properties);
 
-   device->memory.heaps_budget =
-      get_physical_device_budget(device->local_major, device->local_minor);
+   device->memory.heaps_budget = vk_memory_budget_acquire(
+      makedev(device->local_major, device->local_minor));
+   if (!device->memory.heaps_budget) {
+      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto fail_perf;
+   }
 
    result = anv_init_wsi(device);
    if (result != VK_SUCCESS)
@@ -3141,12 +3367,14 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    return VK_SUCCESS;
 
 fail_perf:
-   release_physical_device_budget(device->memory.heaps_budget);
+   vk_memory_budget_release(device->memory.heaps_budget);
    intel_perf_free(device->perf);
    free(device->engine_info);
    anv_physical_device_free_disk_cache(device);
 fail_compiler:
    ralloc_free(device->compiler);
+fail_drirc:
+   anv_physical_device_finish_drirc(device);
 fail_base:
    vk_physical_device_finish(&device->vk);
 fail_alloc:
@@ -3170,8 +3398,9 @@ anv_physical_device_destroy(struct vk_physical_device *vk_device)
    free(device->engine_info);
    anv_physical_device_free_disk_cache(device);
    ralloc_free(device->compiler);
-   release_physical_device_budget(device->memory.heaps_budget);
+   vk_memory_budget_release(device->memory.heaps_budget);
    intel_perf_free(device->perf);
+   anv_physical_device_finish_drirc(device);
    intel_virtio_unref_fd(device->local_fd);
    close(device->local_fd);
    if (device->master_fd >= 0)
@@ -3229,8 +3458,8 @@ void anv_GetPhysicalDeviceQueueFamilyProperties2(
          p->queueFamilyProperties =
             anv_device_physical_get_queue_properties(pdevice, i);
 
-         vk_foreach_struct(ext, p->pNext) {
-            switch (ext->sType) {
+         vk_foreach_struct(sType, ext, p->pNext) {
+            switch (sType) {
             case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR: {
                VkQueueFamilyGlobalPriorityPropertiesKHR *properties =
                   (VkQueueFamilyGlobalPriorityPropertiesKHR *)ext;
@@ -3262,18 +3491,7 @@ void anv_GetPhysicalDeviceQueueFamilyProperties2(
             case VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR: {
                VkQueueFamilyVideoPropertiesKHR *prop =
                   (VkQueueFamilyVideoPropertiesKHR *)ext;
-               if (queue_family->queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
-                  prop->videoCodecOperations = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR |
-                                               VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR |
-                                               VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
-                  if (pdevice->info.ver >= 12)
-                     prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
-               }
-
-               if (queue_family->queueFlags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) {
-                  prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR |
-                                                VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
-               }
+               prop->videoCodecOperations = queue_family->video_codec_ops;
                break;
             }
 
@@ -3295,7 +3513,7 @@ void anv_GetPhysicalDeviceQueueFamilyProperties2(
             }
 
             default:
-               vk_debug_ignored_stype(ext->sType);
+               vk_debug_ignored_stype(sType);
             }
          }
       }
@@ -3348,7 +3566,7 @@ anv_get_memory_budget(VkPhysicalDevice physicalDevice,
    for (size_t i = 0; i < device->memory.heap_count; i++) {
       VkDeviceSize heap_size = device->memory.heaps[i].size;
       VkDeviceSize heap_used =
-         p_atomic_read(&device->memory.heaps_budget->used[i]);
+         vk_memory_budget_used(device->memory.heaps_budget, i);
       VkDeviceSize heap_budget, total_heaps_size;
       uint64_t mem_available = 0;
 
@@ -3406,13 +3624,13 @@ void anv_GetPhysicalDeviceMemoryProperties2(
    anv_GetPhysicalDeviceMemoryProperties(physicalDevice,
                                          &pMemoryProperties->memoryProperties);
 
-   vk_foreach_struct(ext, pMemoryProperties->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct(sType, ext, pMemoryProperties->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT:
-         anv_get_memory_budget(physicalDevice, (void*)ext);
+         anv_get_memory_budget(physicalDevice, ext);
          break;
       default:
-         vk_debug_ignored_stype(ext->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -3441,8 +3659,8 @@ void anv_GetPhysicalDeviceMultisamplePropertiesEXT(
    }
    pMultisampleProperties->maxSampleLocationGridSize = grid_size;
 
-   vk_foreach_struct(ext, pMultisampleProperties->pNext)
-      vk_debug_ignored_stype(ext->sType);
+   vk_foreach_struct(sType, ext, pMultisampleProperties->pNext)
+      vk_debug_ignored_stype(sType);
 }
 
 VkResult anv_GetPhysicalDeviceFragmentShadingRatesKHR(
@@ -3465,15 +3683,15 @@ VkResult anv_GetPhysicalDeviceFragmentShadingRatesKHR(
       }                                                                             \
    } while (0)
 
-   VkSampleCountFlags sample_counts =
+   const VkSampleCountFlags sample_counts =
       isl_device_get_sample_counts(&physical_device->isl_dev);
 
    /* BSpec 47003: There are a number of restrictions on the sample count
     * based off the coarse pixel size.
     */
    static const VkSampleCountFlags cp_size_sample_limits[] = {
-      [1]  = ISL_SAMPLE_COUNT_16_BIT | ISL_SAMPLE_COUNT_8_BIT |
-             ISL_SAMPLE_COUNT_4_BIT | ISL_SAMPLE_COUNT_2_BIT | ISL_SAMPLE_COUNT_1_BIT,
+      [1]  = ISL_SAMPLE_COUNT_8_BIT | ISL_SAMPLE_COUNT_4_BIT |
+             ISL_SAMPLE_COUNT_2_BIT | ISL_SAMPLE_COUNT_1_BIT,
       [2]  = ISL_SAMPLE_COUNT_4_BIT | ISL_SAMPLE_COUNT_2_BIT | ISL_SAMPLE_COUNT_1_BIT,
       [4]  = ISL_SAMPLE_COUNT_4_BIT | ISL_SAMPLE_COUNT_2_BIT | ISL_SAMPLE_COUNT_1_BIT,
       [8]  = ISL_SAMPLE_COUNT_2_BIT | ISL_SAMPLE_COUNT_1_BIT,
@@ -3562,18 +3780,21 @@ anv_fill_cooperative_matrix_prop(struct __vk_outarray *base, unsigned exec_size,
 {
    vk_outarray(VkCooperativeMatrixPropertiesKHR) *out = (void *)base;
 
-   vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, out, p)
-   {
-      *p = (struct VkCooperativeMatrixPropertiesKHR){.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
-                                                     .MSize = 8,
-                                                     .NSize = exec_size,
-                                                     .KSize = 8 * ops_per_chan,
-                                                     .AType = a_type,
-                                                     .BType = b_type,
-                                                     .CType = c_type,
-                                                     .ResultType = r_type,
-                                                     .saturatingAccumulation = saturate,
-                                                     .scope = VK_SCOPE_SUBGROUP_KHR};
+   /* The native shape has 8 rows.  16 rows are split in two by NIR. */
+   for (unsigned m = 8; m <= 16; m += 8) {
+      vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, out, p)
+      {
+         *p = (struct VkCooperativeMatrixPropertiesKHR){.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+                                                        .MSize = m,
+                                                        .NSize = exec_size,
+                                                        .KSize = 8 * ops_per_chan,
+                                                        .AType = a_type,
+                                                        .BType = b_type,
+                                                        .CType = c_type,
+                                                        .ResultType = r_type,
+                                                        .saturatingAccumulation = saturate,
+                                                        .scope = VK_SCOPE_SUBGROUP_KHR};
+      }
    }
 }
 

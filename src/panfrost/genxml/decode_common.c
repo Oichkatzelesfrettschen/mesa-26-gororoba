@@ -417,6 +417,9 @@ pandecode_interpret_cs(struct pandecode_context *ctx, uint64_t queue_gpu_va,
    case 10:
       pandecode_interpret_cs_v10(ctx, queue_gpu_va, size, gpu_id, regs);
       break;
+   case 11:
+      pandecode_interpret_cs_v11(ctx, queue_gpu_va, size, gpu_id, regs);
+      break;
    case 12:
       pandecode_interpret_cs_v12(ctx, queue_gpu_va, size, gpu_id, regs);
       break;
@@ -425,6 +428,9 @@ pandecode_interpret_cs(struct pandecode_context *ctx, uint64_t queue_gpu_va,
       break;
    case 14:
       pandecode_interpret_cs_v14(ctx, queue_gpu_va, size, gpu_id, regs);
+      break;
+   case 15:
+      pandecode_interpret_cs_v15(ctx, queue_gpu_va, size, gpu_id, regs);
       break;
    default:
       UNREACHABLE("Unsupported architecture");
@@ -443,6 +449,9 @@ pandecode_cs_binary(struct pandecode_context *ctx, uint64_t bin_gpu_va,
    case 10:
       pandecode_cs_binary_v10(ctx, bin_gpu_va, size);
       break;
+   case 11:
+      pandecode_cs_binary_v11(ctx, bin_gpu_va, size);
+      break;
    case 12:
       pandecode_cs_binary_v12(ctx, bin_gpu_va, size);
       break;
@@ -451,6 +460,9 @@ pandecode_cs_binary(struct pandecode_context *ctx, uint64_t bin_gpu_va,
       break;
    case 14:
       pandecode_cs_binary_v14(ctx, bin_gpu_va, size);
+      break;
+   case 15:
+      pandecode_cs_binary_v15(ctx, bin_gpu_va, size);
       break;
    default:
       UNREACHABLE("Unsupported architecture");
@@ -469,6 +481,9 @@ pandecode_cs_trace(struct pandecode_context *ctx, uint64_t trace_gpu_va,
    case 10:
       pandecode_cs_trace_v10(ctx, trace_gpu_va, size, gpu_id);
       break;
+   case 11:
+      pandecode_cs_trace_v11(ctx, trace_gpu_va, size, gpu_id);
+      break;
    case 12:
       pandecode_cs_trace_v12(ctx, trace_gpu_va, size, gpu_id);
       break;
@@ -477,6 +492,9 @@ pandecode_cs_trace(struct pandecode_context *ctx, uint64_t trace_gpu_va,
       break;
    case 14:
       pandecode_cs_trace_v14(ctx, trace_gpu_va, size, gpu_id);
+      break;
+   case 15:
+      pandecode_cs_trace_v15(ctx, trace_gpu_va, size, gpu_id);
       break;
    default:
       UNREACHABLE("Unsupported architecture");

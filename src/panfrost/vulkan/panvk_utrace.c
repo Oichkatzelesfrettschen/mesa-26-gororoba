@@ -1,6 +1,7 @@
 /*
  * Copyright 2024 Google LLC
  * Copyright 2025 Arm Ltd.
+ * Copyright 2026 NXP
  * SPDX-License-Identifier: MIT
  */
 
@@ -20,6 +21,37 @@ to_dev(struct u_trace_context *utctx)
    return container_of(utctx, struct panvk_device, utrace.utctx);
 }
 
+static uint32_t
+get_utrace_clone_mem_size()
+{
+   return debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE", 0xa00000);
+}
+
+static VkResult
+get_utrace_heap_bo_locked(struct panvk_device *dev)
+{
+   simple_mtx_assert_locked(&dev->utrace.copy_buf_heap_lock);
+
+   if (dev->utrace.copy_buf_heap_bo)
+      return VK_SUCCESS;
+
+   VkResult result = panvk_priv_bo_create(
+      dev, get_utrace_clone_mem_size(), 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
+      "utrace copy buffer", &dev->utrace.copy_buf_heap_bo);
+   if (result != VK_SUCCESS) {
+      mesa_loge("Couldn't allocate utrace copy-buffer BO (size = 0x%" PRIx32
+                ")."
+                "Trace data from this point on will be dropped.",
+                get_utrace_clone_mem_size());
+      return result;
+   }
+
+   util_vma_heap_init(&dev->utrace.copy_buf_heap,
+                      dev->utrace.copy_buf_heap_bo->addr.dev,
+                      dev->utrace.copy_buf_heap_bo->bo->size);
+   return VK_SUCCESS;
+}
+
 void *
 panvk_utrace_create_buffer(struct u_trace_context *utctx, uint64_t size_B)
 {
@@ -30,14 +62,18 @@ panvk_utrace_create_buffer(struct u_trace_context *utctx, uint64_t size_B)
    const uint64_t alignment = 0x40;
 
    simple_mtx_lock(&dev->utrace.copy_buf_heap_lock);
+   VkResult result = get_utrace_heap_bo_locked(dev);
    const uint64_t addr_dev =
-      util_vma_heap_alloc(&dev->utrace.copy_buf_heap, size_B, alignment);
+      result == VK_SUCCESS
+         ? util_vma_heap_alloc(&dev->utrace.copy_buf_heap, size_B, alignment)
+         : 0;
    simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
 
    if (!addr_dev) {
-      mesa_loge("Couldn't allocate utrace buffer (size = 0x%" PRIx64 ")."
-                "Provide larger PANVK_UTRACE_CLONE_MEM_SIZE (current = 0x%" PRIx64 ")",
-                size_B, dev->utrace.copy_buf_heap_bo->bo->size);
+      mesa_loge(
+         "Couldn't allocate utrace buffer (size = 0x%" PRIx64 ")."
+         "Provide larger PANVK_UTRACE_CLONE_MEM_SIZE (current = 0x%" PRIx64 ")",
+         size_B, dev->utrace.copy_buf_heap_bo->bo->size);
       return NULL;
    }
 
@@ -59,6 +95,11 @@ panvk_utrace_create_buffer(struct u_trace_context *utctx, uint64_t size_B)
 void
 panvk_utrace_delete_buffer(struct u_trace_context *utctx, void *buffer)
 {
+   /* u_trace_fini() frees the NULL container stored when a clone allocation
+    * failed; nothing to release in that case. */
+   if (!buffer)
+      return;
+
    struct panvk_device *dev = to_dev(utctx);
    struct panvk_utrace_buf *buf = buffer;
 
@@ -81,6 +122,15 @@ panvk_utrace_read_ts(struct u_trace_context *utctx, void *timestamps,
    struct panvk_utrace_flush_data *data = flush_data;
 
    assert(props->timestamp_frequency);
+
+   /* The buffer may be NULL if its clone-time allocation failed or if the copy
+    * BO is full/hasn't been initialized; the trace
+    * point has no valid timestamp. */
+   if (!buf) {
+      mesa_loge("utrace: missing timestamp buffer (clone alloc failed); "
+                "reporting no timestamp for this trace point");
+      return U_TRACE_NO_TIMESTAMP;
+   }
 
    /* wait for the submit */
    if (data->sync) {
@@ -105,6 +155,16 @@ panvk_utrace_get_data(struct u_trace_context *utctx, void *buffer,
                       uint64_t offset_B, uint32_t size_B)
 {
    const struct panvk_utrace_buf *buf = buffer;
+
+   /* The buffer may be NULL if its clone-time allocation failed or if the copy
+    * BO is full/hasn't been initialized; report no data rather than
+    * dereferencing NULL. */
+   if (!buf) {
+      mesa_loge("utrace: missing indirect data buffer (clone alloc failed); "
+                "reporting no data for this trace point");
+      return NULL;
+   }
+
    return buf->host + offset_B;
 }
 
@@ -113,10 +173,9 @@ panvk_utrace_delete_flush_data(struct u_trace_context *utctx, void *flush_data)
 {
    struct panvk_utrace_flush_data *data = flush_data;
 
-   if (data->clone_cs_root) {
-      panvk_utrace_delete_buffer(utctx, data->clone_cs_root);
-      data->clone_cs_root = NULL;
-   }
+   util_dynarray_foreach(&data->clone_cs_bufs, struct panvk_utrace_buf *, buf)
+      panvk_utrace_delete_buffer(utctx, *buf);
+   util_dynarray_fini(&data->clone_cs_bufs);
 
    if (data->free_self)
       free(data);

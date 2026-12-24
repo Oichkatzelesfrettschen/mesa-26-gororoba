@@ -5,14 +5,15 @@
 
 #pragma once
 
-#include "VirtGpu.h"
 #include <xf86drm.h>
 
+#include "VirtGpu.h"
+
 class DrmVirtGpuResource : public std::enable_shared_from_this<DrmVirtGpuResource>,
-                             public VirtGpuResource {
+                           public VirtGpuResource {
    public:
     DrmVirtGpuResource(int64_t deviceHandle, uint32_t blobHandle, uint32_t resourceHandle,
-                         uint64_t size);
+                       uint64_t size);
     ~DrmVirtGpuResource();
 
     void intoRaw() override;
@@ -78,12 +79,13 @@ class DrmVirtGpuDevice : public VirtGpuDevice {
 
     int openDevice();
 
-    bool mHasPrimary;
-    int mPrimaryMajor;
-    int mPrimaryMinor;
-    int mRenderMajor;
-    int mRenderMinor;
+    bool mHasPrimary = false;
+    bool mHasRender = false;
+    int mPrimaryMajor = 0;
+    int mPrimaryMinor = 0;
+    int mRenderMajor = 0;
+    int mRenderMinor = 0;
 
-    int mBusType;
-    drmPciBusInfo mPciBusInfo;
+    int mBusType = -1;
+    drmPciBusInfo mPciBusInfo = {};
 };

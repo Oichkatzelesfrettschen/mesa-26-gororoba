@@ -113,6 +113,15 @@ lookup_def(struct sel_ctx *ctx, const nir_def *def)
    return e ? e->data : NULL;
 }
 
+/* The channels of a def some use reads.  The RC pass list has no dead-code
+ * pass, so selection leaves unread channels out of the writemask itself. */
+static uint8_t
+def_writemask(const nir_def *def)
+{
+   const nir_component_mask_t read = nir_def_components_read(def);
+   return (uint8_t)(read ? read : nir_component_mask(def->num_components));
+}
+
 /* Compose an RC swizzle with a NIR per-channel select array: result channel
  * i reads what the base descriptor's channel select[i] read.  Channels past
  * the value's width repeat the last valid select, matching how a vec4 ALU
@@ -515,14 +524,22 @@ select_alu(struct sel_ctx *ctx, nir_alu_instr *alu)
 
    /* A vecN whose lanes all read one def is a swizzle; distinct defs become
     * a VEC collect whose source s carries destination channel s through its
-    * own channel-s select. */
+    * own channel-s select.  An undef lane (the padding nir_to_rc_lower_tex
+    * puts between a coordinate and its projector) repeats the first defined
+    * lane, which keeps it out of the register file. */
    if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
        alu->op == nir_op_vec4) {
       const unsigned num = nir_op_infos[alu->op].num_inputs;
-      const nir_def *def0 = alu->src[0].src.ssa;
+      unsigned first = 0;
+      while (first < num - 1 && nir_src_is_undef(alu->src[first].src))
+         first++;
+      unsigned lane[4];
+      for (unsigned s = 0; s < num; s++)
+         lane[s] = nir_src_is_undef(alu->src[s].src) ? first : s;
+      const nir_def *def0 = alu->src[first].src.ssa;
       bool same_def = true;
-      for (unsigned s = 1; s < num; s++)
-         if (alu->src[s].src.ssa != def0)
+      for (unsigned s = 0; s < num; s++)
+         if (alu->src[lane[s]].src.ssa != def0)
             same_def = false;
       if (same_def) {
          const struct r300_classic_src *base = lookup_def(ctx, def0);
@@ -530,7 +547,7 @@ select_alu(struct sel_ctx *ctx, nir_alu_instr *alu)
             return reject(ctx, "vec%u operand has no selected value", num);
          uint8_t select[4];
          for (unsigned c = 0; c < 4; c++)
-            select[c] = alu->src[c < num ? c : num - 1].swizzle[0];
+            select[c] = alu->src[lane[c < num ? c : num - 1]].swizzle[0];
          struct r300_classic_src src = *base;
          src.swizzle = compose_swizzle(base->swizzle, select, 4);
          map_def(ctx, &alu->def, src);
@@ -544,15 +561,16 @@ select_alu(struct sel_ctx *ctx, nir_alu_instr *alu)
       i->num_srcs = num;
       i->writemask = (uint8_t)BITFIELD_MASK(num);
       for (unsigned s = 0; s < num; s++) {
+         const nir_alu_src *src = &alu->src[lane[s]];
          const struct r300_classic_src *base =
-            lookup_def(ctx, alu->src[s].src.ssa);
+            lookup_def(ctx, src->src.ssa);
          if (!base)
             return reject(ctx, "vec%u operand has no selected value", num);
          /* Replicate the lane across all channels so channel s (and any
           * grouping neighbor) selects the same value. */
          const uint8_t select[4] = {
-            alu->src[s].swizzle[0], alu->src[s].swizzle[0],
-            alu->src[s].swizzle[0], alu->src[s].swizzle[0],
+            src->swizzle[0], src->swizzle[0],
+            src->swizzle[0], src->swizzle[0],
          };
          i->src[s] = *base;
          i->src[s].swizzle = compose_swizzle(base->swizzle, select, 4);
@@ -574,7 +592,7 @@ select_alu(struct sel_ctx *ctx, nir_alu_instr *alu)
          r300_classic_instr_append(ctx->prog, R300C_OP_CMP);
       if (!i)
          return reject(ctx, "out of memory");
-      i->writemask = (uint8_t)BITFIELD_MASK(alu->def.num_components);
+      i->writemask = def_writemask(&alu->def);
       if (!get_alu_src(ctx, alu, 0, &i->src[0]))
          return false;
       const unsigned then_src = alu->op == nir_op_fcsel_ge ? 2 : 1;
@@ -607,7 +625,7 @@ select_alu(struct sel_ctx *ctx, nir_alu_instr *alu)
          r300_classic_instr_append(ctx->prog, R300C_OP_FRC);
       if (!frc)
          return reject(ctx, "out of memory");
-      frc->writemask = (uint8_t)BITFIELD_MASK(alu->def.num_components);
+      frc->writemask = def_writemask(&alu->def);
       frc->src[0] = src;
       struct r300_classic_instr *sub =
          r300_classic_instr_append(ctx->prog, R300C_OP_ADD);
@@ -650,7 +668,13 @@ select_alu(struct sel_ctx *ctx, nir_alu_instr *alu)
       op == R300C_OP_POW;
    if (is_scalar_op && alu->def.num_components > 1) {
       struct r300_classic_instr *chan[4] = {0};
+      const uint8_t read = def_writemask(&alu->def);
+      const unsigned first = ffs(read) - 1;
       for (unsigned c = 0; c < alu->def.num_components; c++) {
+         /* The collect covers its full width; an unread channel repeats the
+          * first read one instead of computing its own scalar. */
+         if (!(read & (1u << c)))
+            continue;
          struct r300_classic_instr *s =
             r300_classic_instr_append(ctx->prog, op);
          if (!s)
@@ -675,7 +699,7 @@ select_alu(struct sel_ctx *ctx, nir_alu_instr *alu)
       for (unsigned c = 0; c < alu->def.num_components; c++) {
          vec->src[c] = (struct r300_classic_src){
             .file = R300C_FILE_SSA,
-            .def = chan[c],
+            .def = chan[c] ? chan[c] : chan[first],
             .swizzle = RC_SWIZZLE_XXXX,
          };
       }
@@ -691,7 +715,7 @@ select_alu(struct sel_ctx *ctx, nir_alu_instr *alu)
    if (!i)
       return reject(ctx, "out of memory");
    i->saturate = saturate;
-   i->writemask = (uint8_t)BITFIELD_MASK(alu->def.num_components);
+   i->writemask = def_writemask(&alu->def);
    for (unsigned s = 0; s < i->num_srcs; s++)
       if (!get_alu_src(ctx, alu, s, &i->src[s]))
          return false;
@@ -858,8 +882,13 @@ r300_classic_select(void *mem_ctx, nir_shader *nir,
          tex_swizzle[i].swizzle_b = GET_SWZ(ext->unit[i].texture_swizzle, 2);
          tex_swizzle[i].swizzle_a = GET_SWZ(ext->unit[i].texture_swizzle, 3);
       }
-      NIR_PASS(_, nir, nir_lower_tex_shadow, n, tex_compare_func, tex_swizzle,
-               true);
+      const nir_lower_tex_shadow_options shadow_options = {
+         .n_states = n,
+         .compare_func = tex_compare_func,
+         .tex_swizzles = tex_swizzle,
+         .fixed_point_samplers = ~0u,
+      };
+      NIR_PASS(_, nir, nir_lower_tex_shadow, &shadow_options);
    }
    {
       static const struct r300_fragment_program_external_state plain_state;
@@ -989,7 +1018,9 @@ r300_classic_select(void *mem_ctx, nir_shader *nir,
          ok = true;
          break;
       case nir_instr_type_undef:
-         ok = reject(&ctx, "undef value reaches selection");
+         /* Undef lanes fold away in the vec that packs them; an undef any
+          * other instruction reads has no selected value and rejects there. */
+         ok = true;
          break;
       default:
          ok = reject(&ctx, "nir instr type %d outside the classic subset",

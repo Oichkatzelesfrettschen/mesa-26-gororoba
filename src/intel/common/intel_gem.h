@@ -44,7 +44,7 @@ extern "C" {
 #define RCS_TIMESTAMP 0x2358
 
 static inline uint64_t
-intel_canonical_address(uint64_t v)
+intel_canonical_address(const struct intel_device_info *devinfo, uint64_t v)
 {
    /* From the Broadwell PRM Vol. 2a, MI_LOAD_REGISTER_MEM::MemoryAddress:
     *
@@ -60,12 +60,12 @@ intel_canonical_address(uint64_t v)
 }
 
 /**
- * This returns a 48-bit address with the high 16 bits zeroed.
+ * This removes the canonical sign extension from an address.
  *
- * It's the opposite of intel_canonicalize_address.
+ * It's the opposite of intel_canonical_address.
  */
 static inline uint64_t
-intel_48b_address(uint64_t v)
+intel_uncanonical_address(const struct intel_device_info *devinfo, uint64_t v)
 {
    const int shift = 63 - 47;
    return (uint64_t)(v << shift) >> shift;
@@ -139,6 +139,7 @@ bool intel_gem_create_context_ext(int fd, enum intel_gem_create_context_flags fl
                                   uint32_t *ctx_id);
 bool intel_gem_supports_protected_context(int fd,
                                           enum intel_kmd_type kmd_type);
+bool intel_gem_supports_huc(int fd, enum intel_kmd_type kmd_type);
 
 /* Definitions used by the execbuf ioctl wrappers in the backends.
  * With the values below, after 80 retries we have slept ~16s, and the warning

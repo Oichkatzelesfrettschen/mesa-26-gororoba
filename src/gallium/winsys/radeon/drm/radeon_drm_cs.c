@@ -844,7 +844,7 @@ static bool radeon_init_cs_context(struct radeon_cs_context *csc,
                                    struct radeon_drm_winsys *ws)
 {
 
-   csc->fd = ws->fd;
+   csc->fd = ws->ioctl_fd;
 
    csc->chunks[0].chunk_id = RADEON_CHUNK_ID_IB;
    csc->chunks[0].length_dw = 0;
@@ -914,7 +914,7 @@ radeon_drm_cs_create(struct radeon_cmdbuf *rcs,
    struct radeon_drm_winsys *ws = ((struct radeon_ctx*)ctx)->ws;
    struct radeon_drm_cs *cs;
 
-   cs = CALLOC_STRUCT(radeon_drm_cs);
+   cs = CALLOC_STRUCT_CL(radeon_drm_cs);
    if (!cs) {
       return false;
    }
@@ -929,7 +929,7 @@ radeon_drm_cs_create(struct radeon_cmdbuf *rcs,
       if (!radeon_init_cs_context(&cs->csc[i], cs->ws)) {
          for (int j = 0; j < i; j++)
             radeon_destroy_cs_context(&ws->base, &cs->csc[j]);
-         FREE(cs);
+         FREE_CL(cs);
          return false;
       }
    }
@@ -1584,7 +1584,7 @@ static void radeon_drm_cs_destroy(struct radeon_cmdbuf *rcs)
    for (int i = 0; i < 3; i++)
       radeon_destroy_cs_context(&cs->ws->base, &cs->csc[i]);
    radeon_fence_reference(&cs->ws->base, &cs->next_fence, NULL);
-   FREE(cs);
+   FREE_CL(cs);
 }
 
 static bool radeon_bo_is_referenced(struct radeon_cmdbuf *rcs,
