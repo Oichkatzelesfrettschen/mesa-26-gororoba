@@ -765,6 +765,7 @@ def main():
 #include "terascale_format.h"
 
 #include "util/format/u_format.h"
+#include "util/u_endian.h"
 
 #define TERASCALE_FORMAT_INFO_INIT( \\
    arg_format, \\

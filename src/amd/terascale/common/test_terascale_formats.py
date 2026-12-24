@@ -61,6 +61,18 @@ def test_each_table_slot_has_one_entry():
     assert len(host_order + fixed_le) == len(formats)
 
 
+def test_generated_table_defines_the_endian_macro(capsys, monkeypatch):
+    # An undefined macro reads as zero in #if and drops the section in silence.
+    monkeypatch.setattr(
+        sys, "argv", [_module_path, os.path.join(_format_dir, "u_format.yaml")]
+    )
+    _terascale_formats.main()
+    lines = capsys.readouterr().out.splitlines()
+    assert lines.index('#include "util/u_endian.h"') < lines.index(
+        "#if UTIL_ARCH_BIG_ENDIAN"
+    )
+
+
 if __name__ == "__main__":
     import pytest
 
