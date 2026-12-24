@@ -147,7 +147,7 @@ bool r300_is_only_used_as_float(const nir_alu_instr *instr);
 
 char *r300_check_control_flow(nir_shader *s);
 
-char *r300_check_fs_inputs(nir_shader *s);
+char *r300_check_fs_inputs(nir_shader *s, bool face_uses_coord);
 
 void r300_optimize_nir(struct nir_shader *s,
                        const struct r300_capabilities *caps);

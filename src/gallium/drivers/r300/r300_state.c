@@ -1466,7 +1466,8 @@ void *r300_create_fs_state_internal(struct pipe_context *pipe,
         /* An inlined uniform cannot reduce the varying count, so an input
          * overflow is final at create time. */
         if (!msg)
-            msg = r300_check_fs_inputs(fs->state.ir.nir);
+            msg = r300_check_fs_inputs(fs->state.ir.nir,
+                                       r300_fs_face_via_draw(r300->screen));
 
         if (msg && shader->report_compile_error) {
             fprintf(stderr, "r300 FP: Compiler error: %s\n", msg);

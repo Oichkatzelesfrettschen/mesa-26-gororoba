@@ -2068,6 +2068,9 @@ static void r300_swtcl_draw_vbo(struct pipe_context* pipe,
         }
         derivative_via_draw = gate != 0;
     }
+    /* The gradient streams appear or disappear with the reduced primitive. */
+    if (derivative_via_draw != r300->derivative_via_draw)
+        r300_mark_atom_dirty(r300, &r300->rs_block_state);
     r300->derivative_via_draw = derivative_via_draw;
 
     r300_update_pstipple_draw(r300, info->mode);

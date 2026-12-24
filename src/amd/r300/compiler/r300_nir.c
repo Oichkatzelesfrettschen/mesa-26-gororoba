@@ -482,8 +482,10 @@ r300_check_control_flow(nir_shader *s)
    return NULL;
 }
 
+/* face_uses_coord names the route that delivers gl_FrontFacing from Draw
+ * through a texture coordinate instead of a color interpolator. */
 char *
-r300_check_fs_inputs(nir_shader *s)
+r300_check_fs_inputs(nir_shader *s, bool face_uses_coord)
 {
    uint64_t coord_inputs =
       s->info.inputs_read &
@@ -498,6 +500,11 @@ r300_check_fs_inputs(nir_shader *s)
 
    if ((s->info.inputs_read & VARYING_BIT_PNTC) ||
        BITSET_TEST(s->info.system_values_read, SYSTEM_VALUE_POINT_COORD))
+      num_coord_inputs++;
+
+   if (face_uses_coord &&
+       ((s->info.inputs_read & VARYING_BIT_FACE) ||
+        BITSET_TEST(s->info.system_values_read, SYSTEM_VALUE_FRONT_FACE)))
       num_coord_inputs++;
 
    if (num_coord_inputs > 8) {

@@ -284,12 +284,12 @@ case_tex_targets(void)
 }
 
 /* An NPOT 3D sampler draws both its texscale factor and the factor's upper
- * bound from the state table.  Five of them need ten entries, and each
- * coordinate rewrite has to find its constant. */
+ * bound from the state table.  Every texture unit in use needs 32 entries,
+ * and each coordinate rewrite has to find its constant. */
 static void
 case_npot_3d_state_constants(void)
 {
-   enum { NUM_SAMPLERS = 5 };
+   enum { NUM_SAMPLERS = R300_MAX_TEXTURE_UNITS };
    void *ctx = ralloc_context(NULL);
    nir_builder b = fs_builder("classic_npot_3d");
    nir_variable *in = add_varying(&b, "in_uvw");
@@ -566,6 +566,25 @@ case_mrt_data1_export(void)
    ralloc_free(ctx);
 }
 
+/* Draw delivers gl_FrontFacing through a texture coordinate on a part without
+ * hardware TCL, so eight varyings and the face exceed the eight units. */
+static void
+case_face_counts_as_coordinate(void)
+{
+   nir_builder b = fs_builder("face_coordinate_limit");
+   b.shader->info.inputs_read =
+      BITFIELD64_RANGE(VARYING_SLOT_VAR0, 8) | VARYING_BIT_FACE;
+   CHECK(r300_check_fs_inputs(b.shader, false) == NULL,
+         "eight varyings and a color-routed face fit");
+   CHECK(r300_check_fs_inputs(b.shader, true) != NULL,
+         "eight varyings and a coordinate-routed face are refused");
+   b.shader->info.inputs_read =
+      BITFIELD64_RANGE(VARYING_SLOT_VAR0, 7) | VARYING_BIT_FACE;
+   CHECK(r300_check_fs_inputs(b.shader, true) == NULL,
+         "seven varyings and a coordinate-routed face fit");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -576,6 +595,7 @@ main(void)
    case_tex();
    case_tex_targets();
    case_npot_3d_state_constants();
+   case_face_counts_as_coordinate();
    case_wpos_face_semantics();
    case_wpos_reconstruction();
    case_mrt_data1_export();
