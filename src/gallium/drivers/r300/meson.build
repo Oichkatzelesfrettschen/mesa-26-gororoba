@@ -610,6 +610,24 @@ if with_tests
   )
 
   test(
+    'r300-pack-float24',
+    executable(
+      'r300_pack_float24_test',
+      files('tests/r300_pack_float24_test.c'),
+      c_args : r300_test_c_args,
+      include_directories : [
+        inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+        inc_amd_r300_common,
+        inc_amd_r300_compiler,
+      ],
+      link_with : [libr300, libgallium, libgalliumvl],
+      dependencies : [dep_llvm, idep_mesautil, idep_nir, idep_xmlconfig],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['r300'],
+  )
+
+  test(
     'r300-nir-to-rc',
     executable(
       'r300_nir_to_rc_test',

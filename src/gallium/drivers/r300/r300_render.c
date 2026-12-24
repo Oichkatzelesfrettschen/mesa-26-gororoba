@@ -2043,8 +2043,11 @@ static void r300_swtcl_draw_vbo(struct pipe_context* pipe,
     /* draw_enable_frontface_injection flushes the draw module, so only call it on
      * a transition -- otherwise every triangle draw pays an unconditional flush in
      * the SWTCL hot path. */
-    if (frontface_via_draw != r300->frontface_via_draw)
+    if (frontface_via_draw != r300->frontface_via_draw) {
         draw_enable_frontface_injection(r300->draw, frontface_via_draw);
+        /* The FACE stream entry appears or disappears with the injection. */
+        r300_mark_atom_dirty(r300, &r300->rs_block_state);
+    }
     r300->frontface_via_draw = frontface_via_draw;
 
     /* SWTCL analytic derivatives on an R300-class part. dFdx/dFdy have no

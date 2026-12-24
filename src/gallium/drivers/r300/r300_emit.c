@@ -246,8 +246,8 @@ static void get_rc_constant_state(
  * bits 15:0 = top 16 bits of the IEEE 754 mantissa.  frexpf normalizes to
  * [0.5, 1.0), so the effective bias against the [1, 2.0) IEEE convention is 63.
  *
- * Normal finite IEEE inputs whose frexpf exponent is in [-61, 65]
- * (stored_exp 1..127) are encoded directly.  stored_exp=0 with zero mantissa
+ * Normal finite IEEE inputs whose frexpf exponent is in [-61, 64]
+ * (stored_exp 1..126) are encoded directly.  stored_exp=0 with zero mantissa
  * bits collides with the zero encoding, so underflowing finite inputs,
  * including IEEE subnormals, are flushed to zero.  Overflowing finite inputs
  * are saturated to the largest representable float24.  Inf and NaN are not
@@ -273,17 +273,17 @@ uint32_t pack_float24(float f)
     frexpf(f, &exponent);
     exponent += 62;
 
-    /* The r300 float24 exponent is a 7-bit biased field with a stored range
-     * of [1,127] (bias 62), so the representable magnitude is about 2^-61 to
-     * 2^65.  A non-zero constant outside that range -- e.g. a tiny polynomial
+    /* The r300 float24 exponent is a 7-bit biased field with a finite range
+     * of [1,126] (bias 62), so the representable magnitude is 2^-62 to just
+     * under 2^64.  RS485M delivers stored exponent 127 altered.  A non-zero constant outside that range -- e.g. a tiny polynomial
      * coefficient from atan/asin lowering -- must not pack a wrapped exponent.
      * Flush an underflowing magnitude to zero (the hardware has no float24
      * denormals) and saturate an overflowing one to the largest representable
      * float24, preserving sign. */
     if (exponent < 1)
         return 0;
-    if (exponent > 127)
-        return float24 | (127u << 16) | 0xFFFFu;
+    if (exponent >= 127)
+        return float24 | 0x7effffu;
 
     float24 |= (uint32_t)((unsigned)exponent << 16);
     float24 |= (u.u & 0x7FFFFFu) >> 7;

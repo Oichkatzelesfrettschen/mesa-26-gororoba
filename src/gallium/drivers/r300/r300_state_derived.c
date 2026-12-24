@@ -539,18 +539,23 @@ static void r300_update_rs_block(struct r300_context *r300)
         tex_ptr += 4;
         DBG(r300, DBG_RS, "r300: Draw-injected FACE written to FS in texcoord.\n");
     } else if (frontface_via_draw && fs_inputs->face != ATTR_UNUSED) {
+        /* Skip the FS input register so the generics keep their registers. */
+        fp_offset++;
         /* frontface_via_draw is on and FACE is used, but the prior branch needed a
          * free texcoord slot (tex_count < 8); reaching here means all eight are
          * taken, so the draw-injected FACE has nowhere to land and the FS face
          * input stays unassigned -- report it rather than fail silently. */
         fprintf(stderr, "r300: ERROR: FS input FACE unassigned, "
                 "no free texcoord slot.\n");
-    } else if (fs_inputs->face != ATTR_UNUSED && !r300->frontface_via_draw) {
+    } else if (fs_inputs->face != ATTR_UNUSED) {
+        /* Skip the FS input register so the generics keep their registers. */
+        fp_offset++;
         /* When frontface_via_draw is set, the draw-generated FACE output does
          * not exist yet at this draw-prepare build; r300_render_get_vertex_info
          * rebuilds the layout once the unfilled stage has allocated it, so this
          * is not an error in that case. */
-        fprintf(stderr, "r300: ERROR: FS input FACE unassigned.\n");
+        if (!r300->frontface_via_draw)
+            fprintf(stderr, "r300: ERROR: FS input FACE unassigned.\n");
     }
 
     /* Reuse color varyings for generics if possible.

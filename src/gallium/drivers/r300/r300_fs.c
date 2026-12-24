@@ -78,12 +78,6 @@ static rc_wrap_mode r300_get_npot_wrap_mode(enum pipe_tex_wrap wrap)
     }
 }
 
-static bool r300_npot_wrap_clamps_to_edge(enum pipe_tex_wrap wrap)
-{
-    return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
-           wrap == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE;
-}
-
 bool r300_fs_face_via_draw(const struct r300_screen *screen)
 {
     static int gate = -1;
@@ -162,13 +156,13 @@ void r300_fragment_program_get_external_state(
             }
 
             if (t->b.target == PIPE_TEXTURE_3D) {
+                /* The padding past the logical size holds undefined texels and
+                 * the sampler sees only the padded size, so the border modes
+                 * stop at the last logical texel center as well. */
                 state->unit[i].clamp_and_scale_before_fetch = true;
-                state->unit[i].clamp_to_edge_s =
-                    r300_npot_wrap_clamps_to_edge(s->state.wrap_s);
-                state->unit[i].clamp_to_edge_t =
-                    r300_npot_wrap_clamps_to_edge(s->state.wrap_t);
-                state->unit[i].clamp_to_edge_r =
-                    r300_npot_wrap_clamps_to_edge(s->state.wrap_r);
+                state->unit[i].clamp_to_edge_s = true;
+                state->unit[i].clamp_to_edge_t = true;
+                state->unit[i].clamp_to_edge_r = true;
             }
         }
 

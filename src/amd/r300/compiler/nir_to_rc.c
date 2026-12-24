@@ -2036,13 +2036,10 @@ ntr_lower_backend_tex_instr(nir_builder *b, nir_tex_instr *tex, void *data)
    b->cursor = nir_before_instr(&tex->instr);
    nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
    bool emulate_wrap = false;
-   bool project_wrap = false;
 
    for (unsigned i = 0;
         i < MIN2(coord->num_components, ARRAY_SIZE(wrapmode)); i++) {
       emulate_wrap |= wrapmode[i] != RC_WRAP_NONE;
-      project_wrap |= wrapmode[i] == RC_WRAP_REPEAT ||
-                      wrapmode[i] == RC_WRAP_MIRRORED_REPEAT;
    }
 
    /* R300 cannot sample from rectangles, and the wrap fallback needs
@@ -2063,9 +2060,10 @@ ntr_lower_backend_tex_instr(nir_builder *b, nir_tex_instr *tex, void *data)
    }
 
    /* When we emulate wrap or clamp/scale in ALU, projection has to happen
-    * before that emulation.
+    * before that emulation. Mirrored clamp needs it as well: abs(u) / q
+    * changes sign with a negative projector where abs(u / q) does not.
     */
-   if (project_wrap || clamp_scale || scale_cube) {
+   if (emulate_wrap || clamp_scale || scale_cube) {
       nir_def *projector = nir_steal_tex_src(tex, nir_tex_src_projector);
       if (projector) {
          coord = nir_fmul(b, coord, nir_frcp(b, projector));
