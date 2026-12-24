@@ -77,6 +77,21 @@ else
   driver_swrast = declare_dependency()
 endif
 
+# The plane ownership of a video buffer needs no rasterizer.
+if with_tests
+  test('vl-video-buffer-release',
+    executable(
+      'vl_video_buffer_release_test',
+      'auxiliary/vl/tests/vl_video_buffer_release_test.c',
+      include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux,
+                             include_directories('auxiliary/vl')],
+      link_with : [libgalliumvl, libgallium],
+      dependencies : [idep_nir, idep_mesautil, dep_thread],
+    ),
+    suite: 'gallium',
+  )
+endif
+
 # Video-path regression tests on a software screen.  Placed here, after the sw
 # rasterizer is in scope: each test creates a softpipe screen over the null
 # winsys directly, avoiding the full pipe-loader driver matrix while linking
