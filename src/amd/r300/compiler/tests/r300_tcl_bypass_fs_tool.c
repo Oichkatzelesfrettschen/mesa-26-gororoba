@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "util/macros.h"
+#include "util/mesa-blake3.h"
 
 #include "nir.h"
 #include "nir_builder.h"
@@ -397,14 +398,15 @@ struct fs_program {
    uint32_t golden_us_temporaries;
    /* Set when the checked-in block is a silicon-qualified program that the
     * compiler no longer emits; --check then compares the compiler with this
-    * record. */
+    * record and the checked-in block with its digest. */
    const uint32_t *compiler_output;
    unsigned compiler_output_size;
+   const char *qualified_blake3;
 };
 
 /* The retained RS485M receipts of these two cells qualify the checked-in
- * blocks, so the driver keeps those words.  The compiler emits different words
- * for the same shaders, pinned here: a change of either side fails --check.
+ * blocks, so the driver keeps those words and --check holds them to a digest.
+ * The compiler emits different words for the same shaders, pinned here.
  */
 static const uint32_t noperspective_q_lane_compiler_output[] = {
    0x00001180, 0x00000000, 0x00001181, 0x00000001,
@@ -497,6 +499,8 @@ static const struct fs_program fs_programs[] = {
       .golden_us_out_w = R300_NOPERSPECTIVE_Q_LANE_FS_US_OUT_W,
       .compiler_output = noperspective_q_lane_compiler_output,
       .compiler_output_size = ARRAY_SIZE(noperspective_q_lane_compiler_output),
+      .qualified_blake3 =
+         "d52b5e1bb6cbca629b781de1f0cf483bdca214caf8520f7045cc7587166b2d08",
    },
    {
       .option = "noperspective-mixed-carrier",
@@ -519,6 +523,8 @@ static const struct fs_program fs_programs[] = {
       .compiler_output = noperspective_mixed_carrier_compiler_output,
       .compiler_output_size =
          ARRAY_SIZE(noperspective_mixed_carrier_compiler_output),
+      .qualified_blake3 =
+         "b4ce165226c2abc484b7ae6ca1ef8edbdee62c7fce9e7b9c25263594691e8b60",
    },
 };
 
@@ -615,6 +621,20 @@ main(int argc, char **argv)
    }
 
    const bool qualified_block = program->compiler_output != NULL;
+   if (qualified_block) {
+      blake3_hash hash;
+      char hex[BLAKE3_HEX_LEN];
+      _mesa_blake3_compute(program->golden,
+                           program->golden_size * sizeof(uint32_t), hash);
+      _mesa_blake3_format(hex, hash);
+      if (strcmp(hex, program->qualified_blake3) != 0) {
+         fprintf(stderr,
+                 "FAIL: the checked-in %s block differs from the words its "
+                 "RS485M receipts qualify\n",
+                 program->option);
+         return 1;
+      }
+   }
    const uint32_t *expected =
       qualified_block ? program->compiler_output : program->golden;
    const unsigned expected_size =
@@ -624,9 +644,11 @@ main(int argc, char **argv)
               expected_size * sizeof(uint32_t)) != 0) {
       fprintf(stderr,
               "FAIL: regenerated %s block (%u dwords) differs from the "
-              "checked-in %s (%u dwords); rerun --emit=%s and review\n",
+              "checked-in %s (%u dwords); %s --emit=%s and review\n",
               program->option, shader.cb_code_size,
               qualified_block ? "compiler record" : "golden", expected_size,
+              qualified_block ? "keep the header, update the record from"
+                              : "rerun",
               program->option);
       return 1;
    }
