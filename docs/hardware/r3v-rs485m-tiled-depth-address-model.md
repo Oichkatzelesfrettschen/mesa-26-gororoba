@@ -93,8 +93,8 @@ the matrix's coverage and provenance; passing the checker establishes neither
 an implemented public operation nor CTS conformance.
 
 The acceptance baseline is Vulkan 1.0 without maintenance1. The checked-in
-registry is version 1.4.354, imported by
-`8d17c7e282a7b292534931d6ea0063e4223a8c4b`;
+registry is version 1.4.370, imported by
+`e038bee871d61a95afe98b7a9141f22a1655dde8`;
 `src/vulkan/registry/vk.xml` has SHA256
 `c063bcdbd06e9df7285044913bee4ac1588246141ababe7dec7028e89aa68b09`.
 The registry identifies entrypoints and enums; normative behavior comes from
