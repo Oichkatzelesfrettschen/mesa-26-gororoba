@@ -51,11 +51,14 @@ def test_each_table_slot_has_one_entry():
     formats = _terascale_formats.u_format_parse.parse(
         os.path.join(_format_dir, "u_format.yaml")
     )
-    slots = [
-        fmt.name.removesuffix("_LE") for fmt in _terascale_formats.table_formats(formats)
-    ]
-    assert any(fmt.le_byte_order for fmt in formats)
-    assert len(slots) == len(set(slots))
+    host_order = [fmt.name for fmt in _terascale_formats.table_formats(formats, False)]
+    fixed_le = [fmt.name for fmt in _terascale_formats.table_formats(formats, True)]
+    assert fixed_le
+    # A little-endian host resolves each fixed name to its host-order slot.
+    assert len(host_order) == len({name.removesuffix("_LE") for name in host_order})
+    assert {name.removesuffix("_LE") for name in fixed_le} <= set(host_order)
+    # A big-endian host owns one slot per name across both sections.
+    assert len(host_order + fixed_le) == len(formats)
 
 
 if __name__ == "__main__":
