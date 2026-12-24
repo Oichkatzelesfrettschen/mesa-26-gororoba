@@ -61,7 +61,7 @@ r300_emit_fs_code_to_buffer takes r300_context only to read capability flags. Ex
 
 ### Quantify the fragment precision deviation
 
-Sweep the FP24 host model for add, multiply, reciprocal, exponent and logarithm against two bounds: correctly rounded binary32 and the weaker RelaxedPrecision bound. Include the negative-source predecessor law. Then confirm selected worst cases on silicon and measure the unmodelled constant, texture and presubtract source reads.
+Sweep the FP24 host model for add, multiply, reciprocal, exponent and logarithm against two bounds: correctly rounded binary32 and the weaker RelaxedPrecision bound. Include the negative-source predecessor law. Then confirm selected worst cases on silicon and measure the unmodeled constant, texture and presubtract source reads.
 
 - Prediction: Undecorated add and multiply fail the binary32 bound for almost all inputs whose exact result needs more than 17 significant bits. RelaxedPrecision add and multiply pass, since FP24 has more mantissa than half precision.
 - Falsifier: A RelaxedPrecision operation exceeds its bound, or silicon disagrees with the model on a sampled value.
@@ -187,7 +187,7 @@ Store a composed image as up to four tiles with an offset table. Copies split at
 
 ### Admit vertex formats in pipelines first, then advertise them
 
-Fetch every mandatory vertex-buffer format on the CPU, including integer formats, then grant the format bit in the same change that makes pipeline creation accept it. Honor instance divisors already modelled in the shared vertex stream.
+Fetch every mandatory vertex-buffer format on the CPU, including integer formats, then grant the format bit in the same change that makes pipeline creation accept it. Honor instance divisors already modeled in the shared vertex stream.
 
 - Prediction: The 213 cases that turned to Fail in the earlier grant-only experiment stay out of Fail, because pipeline creation now accepts the formats.
 - Falsifier: Any of those 213 cases fails at vkCreateGraphicsPipelines after the grant.
