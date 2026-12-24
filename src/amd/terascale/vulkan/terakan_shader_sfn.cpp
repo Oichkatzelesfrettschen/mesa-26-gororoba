@@ -52,7 +52,7 @@
 #include <cstring>
 
 
-/* ---------------------------------------------------------------------------
+/*
  * TERAKAN_DEBUG=shaders / TERAKAN_DEBUG=perf
  *
  * After r600_bytecode_build the linked-list CF/ALU structure is still intact.
@@ -63,7 +63,6 @@
  *
  * Activated via TERAKAN_DEBUG_SHADERS (always) or TERAKAN_DEBUG_PERF
  * (only when utilisation falls below TERAKAN_VLIW_WARN_THRESHOLD).
- * ---------------------------------------------------------------------------
  */
 
 #define TERAKAN_VLIW_SLOTS_MAX 5
@@ -177,7 +176,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    r600_lower_and_optimize_nir(nir, key, gfx_level, &so_info, true);
 
-   /* -------------------------------------------------------------------
+   /*
     * Post-SFN iterative convergence loop.
     *
     * r600_lower_and_optimize_nir runs SFN's own optimize_once loop and
@@ -198,7 +197,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
     *    for VLIW5 bundle packing.  SFN's C4 packer relies on explicit
     *    vector dependency graphs to fill X,Y,Z,W slots efficiently;
     *    scalarized ops force costly heuristic reconstruction.
-    * ------------------------------------------------------------------- */
+    */
    {
       bool opt_progress;
       do {
@@ -349,7 +348,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
       fflush(stderr);
    }
 
-   /* --- TERAKAN_DEBUG: ISA + VLIW analysis (linked list still valid here) --- */
+   /* TERAKAN_DEBUG: ISA + VLIW analysis (linked list still valid here) */
    {
       struct terakan_physical_device const * const phys_dev =
          terakan_device_physical_device(device);
@@ -551,7 +550,10 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
       shader->static_state.stage.ps.spi_ps_in_control[1] = 0;
       if (face_and_sample_mask_gpr != UINT32_MAX) {
          shader->static_state.stage.ps.spi_ps_in_control[1] |=
-            S_0286D0_FRONT_FACE_ENA(1) | S_0286D0_FRONT_FACE_ADDR(face_and_sample_mask_gpr);
+            S_0286D0_FRONT_FACE_ENA(1) |
+            /* The shader reads the front face as a 32-bit NIR boolean. */
+            S_0286D0_FRONT_FACE_ALL_BITS(1) |
+            S_0286D0_FRONT_FACE_ADDR(face_and_sample_mask_gpr);
       }
       if (sample_id_gpr != UINT32_MAX) {
          shader->static_state.stage.ps.spi_ps_in_control[1] |=

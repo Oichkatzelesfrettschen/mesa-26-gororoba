@@ -736,10 +736,17 @@ def print_format_info(pipe_format, is_r8xx):
         ])))
 
 
+def table_formats(pipe_formats):
+    # A fixed little-endian format shares the enum value of its host-order
+    # counterpart on the little-endian hosts Terakan supports, so a second
+    # entry would initialize the same table slot.
+    return [pipe_format for pipe_format in pipe_formats if not pipe_format.le_byte_order]
+
+
 def print_format_infos(pipe_formats, is_r8xx):
     print('const struct terascale_format_info terascale_format_info_r{0}xx[PIPE_FORMAT_COUNT] = {{'.format(
         8 if is_r8xx else 6))
-    for pipe_format in pipe_formats:
+    for pipe_format in table_formats(pipe_formats):
         print_format_info(pipe_format, is_r8xx)
     print('};')
 

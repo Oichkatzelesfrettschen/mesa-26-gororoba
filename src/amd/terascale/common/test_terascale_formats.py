@@ -47,6 +47,17 @@ def test_number_type_info_is_equal_ignoring_sign_no_opposite():
     assert info.is_equal_ignoring_sign("UNORM") is False
 
 
+def test_each_table_slot_has_one_entry():
+    formats = _terascale_formats.u_format_parse.parse(
+        os.path.join(_format_dir, "u_format.yaml")
+    )
+    slots = [
+        fmt.name.removesuffix("_LE") for fmt in _terascale_formats.table_formats(formats)
+    ]
+    assert any(fmt.le_byte_order for fmt in formats)
+    assert len(slots) == len(set(slots))
+
+
 if __name__ == "__main__":
     import pytest
 
