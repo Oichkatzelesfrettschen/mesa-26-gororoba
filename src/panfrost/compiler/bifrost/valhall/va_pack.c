@@ -481,6 +481,14 @@ va_pack_alu(const bi_instr *I, unsigned arch)
          hex |= 1ull << 11;
       break;
 
+   /* Add fp16 submatrix selectors */
+   case BI_OPCODE_MMUL_V2F16:
+      pack_assert(I, I->sub_a != BI_SUB_A_ANONE);
+      pack_assert(I, I->sub_b != BI_SUB_B_BNONE);
+      hex |= (uint64_t)I->sub_a << 28;
+      hex |= (uint64_t)I->sub_b << 26;
+      break;
+
    /* Add mux type */
    case BI_OPCODE_MUX_I32:
    case BI_OPCODE_MUX_V2I16:
@@ -1188,12 +1196,15 @@ va_lower_blend(bi_context *ctx)
       assert(bi_is_equiv(I->dest[0], bi_register(bi_preload_reg(
                                         BI_PRELOAD_BLEND_LINK, ctx->arch))));
 
-      if (I->flow == VA_FLOW_END)
-         bi_iadd_imm_i32_to(&b, I->dest[0], va_zero_lut(), 0);
-      else
-         bi_iadd_imm_i32_to(&b, I->dest[0], pc, prolog_length - 8);
+      bi_instr *link =
+         (I->flow == VA_FLOW_END)
+            ? bi_iadd_imm_i32_to(&b, I->dest[0], va_zero_lut(), 0)
+            : bi_iadd_imm_i32_to(&b, I->dest[0], pc, prolog_length - 8);
 
-      bi_branchzi(&b, va_zero_lut(), I->src[3], BI_CMPF_EQ);
+      bi_instr *call = bi_branchzi(&b, va_zero_lut(), I->src[3], BI_CMPF_EQ);
+
+      link->is_blend_prologue = true;
+      call->is_blend_prologue = true;
 
       /* For fixed function: skip the prologue, or return */
       if (I->flow != VA_FLOW_END)
@@ -1212,6 +1223,31 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
    if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend)
       va_lower_blend(ctx);
 
+   bool has_pool = false;
+   unsigned num_instrs = 0;
+
+   bi_foreach_block(ctx, block) {
+      bi_foreach_instr_in_block(block, I) {
+         has_pool |= I->patch_imm_const_offset;
+         num_instrs++;
+      }
+   }
+
+   unsigned pool_offset = ALIGN_POT(num_instrs * 8 + 8, 128);
+
+   if (has_pool) {
+      assert(ctx->nir->constant_data_size);
+
+      unsigned idx = 0;
+      bi_foreach_block(ctx, block) {
+         bi_foreach_instr_in_block(block, I) {
+            if (I->patch_imm_const_offset)
+               I->index += pool_offset - (idx + 1) * 8;
+            idx++;
+         }
+      }
+   }
+
    bi_foreach_block(ctx, block) {
       bi_foreach_instr_in_block(block, I) {
          if (I->op == BI_OPCODE_BRANCHZ_I16)
@@ -1220,6 +1256,16 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
          uint64_t hex = va_pack_instr(I, ctx->arch);
          util_dynarray_append(emission, hex);
       }
+   }
+
+   if (has_pool) {
+      unsigned pad = (orig_size + pool_offset) - emission->size;
+      util_dynarray_grow_zero(emission, uint8_t, pad);
+      memcpy(
+         util_dynarray_grow(emission, uint8_t, ctx->nir->constant_data_size),
+         ctx->nir->constant_data, ctx->nir->constant_data_size);
+      ctx->constant_pool_size_B = ctx->nir->constant_data_size;
+      ctx->constant_pool_offset_B = pool_offset;
    }
 
    /* Pad with zeroes, but keep empty programs empty so they may be omitted
@@ -1235,6 +1281,6 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
       unsigned aligned = ALIGN_POT(emission->size + 16, 128);
       unsigned count = aligned - emission->size;
 
-      memset(util_dynarray_grow(emission, uint8_t, count), 0, count);
+      util_dynarray_grow_zero(emission, uint8_t, count);
    }
 }

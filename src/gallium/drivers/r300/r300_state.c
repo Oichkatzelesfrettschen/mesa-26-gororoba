@@ -459,6 +459,7 @@ static void* r300_create_blend_state(struct pipe_context* pipe,
     uint32_t alpha_blend_control_intensity = 0; /* R300_RB3D_ABLEND: 0x4e08 */
     uint32_t rop = 0;                 /* R300_RB3D_ROPCNTL: 0x4e18 */
     uint32_t dither = 0;              /* R300_RB3D_DITHER_CTL: 0x4e50 */
+    uint32_t masked_write_blend_control;
     int i;
 
     const unsigned eqRGB = state->rt[0].rgb_func;
@@ -492,6 +493,13 @@ static void* r300_create_blend_state(struct pipe_context* pipe,
     CB_LOCALS;
 
     blend->state = *state;
+    masked_write_blend_control =
+        R300_ALPHA_BLEND_ENABLE |
+        R300_READ_ENABLE |
+        (r300_translate_blend_factor(PIPE_BLENDFACTOR_ONE) <<
+         R300_SRC_BLEND_SHIFT) |
+        (r300_translate_blend_factor(PIPE_BLENDFACTOR_ZERO) <<
+         R300_DST_BLEND_SHIFT);
 
     /* Get blending register values. */
     if (state->rt[0].blend_enable) {
@@ -635,6 +643,15 @@ static void* r300_create_blend_state(struct pipe_context* pipe,
             OUT_CB(func[i](state->rt[0].colormask));
             OUT_CB_REG(R300_RB3D_DITHER_CTL, dither);
             END_CB;
+
+            BEGIN_CB(blend->cb_clamp_masked_write[i], 8);
+            OUT_CB_REG(R300_RB3D_ROPCNTL, 0);
+            OUT_CB_REG_SEQ(R300_RB3D_CBLEND, 3);
+            OUT_CB(masked_write_blend_control);
+            OUT_CB(0);
+            OUT_CB(func[i](state->rt[0].colormask));
+            OUT_CB_REG(R300_RB3D_DITHER_CTL, dither);
+            END_CB;
         }
     }
 
@@ -760,7 +777,11 @@ static void r300_set_blend_color(struct pipe_context* pipe,
             break;
 
 #if UTIL_ARCH_BIG_ENDIAN
+        /* R500 packs components into two registers, so BE swizzles differ. */
         case PIPE_FORMAT_A8R8G8B8_UNORM: {
+            if (r300->screen->caps.is_r500)
+                break;
+
             /* A8R8G8B8 constant-color blending consumes the register lanes
              * in a different order from pipe RGBA. Program the inverse
              * order so GL_CONSTANT_COLOR sees pipe RGBA.
@@ -788,6 +809,11 @@ static void r300_set_blend_color(struct pipe_context* pipe,
             float g = c.color[1];
             float b = c.color[2];
             float a = c.color[3];
+            if (r300->screen->caps.is_r500) {
+                c.color[0] = b;
+                c.color[2] = r;
+                break;
+            }
             c.color[0] = g;
             c.color[1] = b;
             c.color[2] = a;
@@ -795,8 +821,13 @@ static void r300_set_blend_color(struct pipe_context* pipe,
             break;
         }
 
+        case PIPE_FORMAT_B4G4R4A4_UNORM:
+        case PIPE_FORMAT_B4G4R4X4_UNORM:
         case PIPE_FORMAT_B5G5R5A1_UNORM:
         case PIPE_FORMAT_B5G5R5X1_UNORM: {
+            if (r300->screen->caps.is_r500)
+                break;
+
             /* 1555 colorbuffer blending consumes the constant color in
              * colorbuffer-lane order. Match the B5G5R5* output swizzle so
              * GL_CONSTANT_COLOR blending sees pipe RGBA.
@@ -1417,26 +1448,32 @@ void *r300_create_fs_state_internal(struct pipe_context *pipe,
      * fails if the loop still cannot be resolved. */
     if (!r300->screen->caps.is_r500) {
         char *msg = r300_check_control_flow(fs->state.ir.nir);
-        if (msg) {
-            if (fs->state.ir.nir->info.num_inlinable_uniforms > 0) {
-                /* Deferral rests on the state tracker calling
-                 * set_inlinable_constants before the first draw's
-                 * r300_pick_fragment_shader: st_update_constants pushes the
-                 * values during st_validate_state, ahead of draw_vbo ->
-                 * update_derived_state -> pick, and set_inlinable_constants
-                 * marks the FS dirty so validate re-picks. A deferred variant
-                 * reaching translate with fs_num_inlinable == 0 would carry the
-                 * loop into nir_to_rc; r300_translate_fragment_shader's
-                 * post-inline control-flow re-check dummies it out rather than
-                 * spin. */
-                defer_inlinable = true;
-            } else if (shader->report_compile_error) {
-                fprintf(stderr, "r300 FP: Compiler error: %s\n", msg);
-                ((struct pipe_shader_state *)shader)->error_message = strdup(msg);
-                ralloc_free(fs->state.ir.nir);
-                FREE(fs);
-                return NULL;
-            }
+        if (msg && fs->state.ir.nir->info.num_inlinable_uniforms > 0) {
+            /* Deferral rests on the state tracker calling
+             * set_inlinable_constants before the first draw's
+             * r300_pick_fragment_shader: st_update_constants pushes the
+             * values during st_validate_state, ahead of draw_vbo ->
+             * update_derived_state -> pick, and set_inlinable_constants
+             * marks the FS dirty so validate re-picks. A deferred variant
+             * reaching translate with fs_num_inlinable == 0 would carry the
+             * loop into nir_to_rc; r300_translate_fragment_shader's
+             * post-inline control-flow re-check dummies it out rather than
+             * spin. */
+            defer_inlinable = true;
+            msg = NULL;
+        }
+
+        /* An inlined uniform cannot reduce the varying count, so an input
+         * overflow is final at create time. */
+        if (!msg)
+            msg = r300_check_fs_inputs(fs->state.ir.nir,
+                                       r300_fs_face_via_draw(r300->screen));
+
+        if (msg && shader->report_compile_error) {
+            fprintf(stderr, "r300 FP: Compiler error: %s\n", msg);
+            ((struct pipe_shader_state *)shader)->error_message = strdup(msg);
+            r300_delete_fs_state(pipe, fs);
+            return NULL;
         }
     }
 
@@ -1447,13 +1484,17 @@ void *r300_create_fs_state_internal(struct pipe_context *pipe,
     memset(&precompile_state, 0, sizeof(precompile_state));
 
     if (fs->state.type == PIPE_SHADER_IR_NIR) {
-        /* Pick something for the shadow samplers so that we have somewhat reliable shader stats later. */
+        /* Record sampler metadata and pick something for the shadow samplers
+         * so that we have somewhat reliable shader stats later. */
         nir_foreach_function_impl(impl, fs->state.ir.nir) {
             nir_foreach_block_safe(block, impl) {
                 nir_foreach_instr_safe(instr, block) {
                     if (instr->type != nir_instr_type_tex)
                         continue;
                     nir_tex_instr *tex = nir_instr_as_tex(instr);
+
+                    if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D)
+                        fs->samplers_2d |= 1u << tex->sampler_index;
 
                     if (tex->is_shadow) {
                         precompile_state.unit[tex->sampler_index].compare_mode_enabled = true;
@@ -1915,7 +1956,10 @@ static void r300_bind_rs_state(struct pipe_context* pipe, void* state)
     bool last_scissor_enabled = r300->scissor_enabled;
 
     if (r300->draw && rs) {
-        draw_set_rasterizer_state(r300->draw, &rs->rs_draw, state);
+        bool frontface_emul = r300->vs_state.state &&
+                              r300_vs(r300)->shader->key.frontface;
+        rs->rs_draw.light_twoside = rs->rs.light_twoside || frontface_emul;
+        draw_set_rasterizer_state(r300->draw, &rs->rs_draw, rs);
     }
 
     if (rs) {
@@ -2002,6 +2046,7 @@ static void*
     struct r300_context* r300 = r300_context(pipe);
     struct r300_sampler_state* sampler = CALLOC_STRUCT(r300_sampler_state);
     bool is_r500 = r300->screen->caps.is_r500;
+    int lod_bias_correction = 1;
     int lod_bias;
 
     sampler->state = *state;
@@ -2055,18 +2100,28 @@ static void*
      * r300_nir_lower_frac_lod_clamp), which needs the integer window
      * widened to floor/ceil so both blend levels of the fractional target
      * stay reachable.  The same fractional predicate drives the
-     * external-state bit in r300_fragment_program_get_external_state. */
+     * external-state bit in r300_fragment_program_get_external_state.
+     *
+     * Clamp before conversion because GL allows LOD values beyond UINT_MAX. */
     if (!r300->screen->caps.has_tcl &&
         state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
         (state->min_lod != floorf(state->min_lod) ||
          state->max_lod != ceilf(state->max_lod))) {
-        sampler->min_lod = (unsigned)MAX2(floorf(state->min_lod), 0);
+        sampler->min_lod = (unsigned)CLAMP(floorf(state->min_lod), 0,
+                                          R300_MAX_TEXTURE_LEVELS - 1);
     } else {
-        sampler->min_lod = (unsigned)MAX2(state->min_lod + 0.5f, 0);
+        sampler->min_lod = (unsigned)CLAMP(state->min_lod + 0.5f, 0,
+                                          R300_MAX_TEXTURE_LEVELS - 1);
     }
-    sampler->max_lod = (unsigned)MAX2(ceilf(state->max_lod), 0);
+    sampler->max_lod = (unsigned)CLAMP(ceilf(state->max_lod), 0,
+                                      R300_MAX_TEXTURE_LEVELS - 1);
 
-    lod_bias = CLAMP((int)(state->lod_bias * 32 + 1), -(1 << 9), (1 << 9) - 1);
+    /* Fine-tune the existing empirical LOD bias correction for mip-nearest. */
+    if (state->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST)
+        lod_bias_correction += is_r500 ? 2 : 1;
+
+    lod_bias = CLAMP((int)(state->lod_bias * 32 + lod_bias_correction),
+                     -(1 << 9), (1 << 9) - 1);
 
     sampler->filter1 |= (lod_bias << R300_LOD_BIAS_SHIFT) & R300_LOD_BIAS_MASK;
 
@@ -2178,10 +2233,12 @@ static void r300_set_sampler_views(struct pipe_context* pipe,
         /* A new sampler view (= texture)... */
         dirty_tex = true;
 
-        /* Set the texrect factor in the fragment shader.
-             * Needed for RECT and NPOT fallback. */
+        /* Set texture size factors in the fragment shader.
+         * Needed for RECT, unnormalized coordinates, and NPOT fallback. */
         texture = r300_resource(views[i]->texture);
-        if (texture->tex.is_npot) {
+        if (texture->tex.is_npot || views[i]->target == PIPE_TEXTURE_RECT ||
+            (i < state->sampler_state_count && state->sampler_states[i] &&
+             state->sampler_states[i]->state.unnormalized_coords)) {
             r300_mark_atom_dirty(r300, &r300->fs_rc_constant_state);
         }
 
@@ -2311,6 +2368,14 @@ static void r300_set_viewport_states(struct pipe_context* pipe,
         (struct r300_viewport_state*)r300->viewport_state.state;
 
     r300->viewport = *state;
+    /* The viewport atom carries VAP_VTE_CNTL, which selects how the VAP
+     * interprets vertex coordinates (window-space VTX_XY/Z_FMT vs clip-space
+     * VTX_W0_FMT plus optional VPORT scale/bias).  The SWTCL program is
+     * constant, but the atom must still be re-emitted when switching between
+     * HWTCL and SWTCL paths: a util_blitter clear can leave the previous
+     * path's VAP_VTE_CNTL live, and a stale interpretation stalls the vertex
+     * frontend. */
+    r300_mark_atom_dirty(r300, &r300->viewport_state);
 
     /* WINDOW-space R2VB transform FS bakes scale/bias as immediates. */
     if (r300->r2vb_transform_fs_vp_valid) {
@@ -2340,14 +2405,6 @@ static void r300_set_viewport_states(struct pipe_context* pipe,
     if (r300->draw) {
         draw_set_viewport_states(r300->draw, start_slot, num_viewports, state);
         viewport->vte_control = R300_VTX_XY_FMT | R300_VTX_Z_FMT;
-        /* The viewport atom carries VAP_VTE_CNTL, which selects how the VAP
-         * interprets vertex coordinates (window-space VTX_XY/Z_FMT vs
-         * clip-space VTX_W0_FMT plus optional VPORT scale/bias).  The SWTCL
-         * program is constant, but the atom must still be re-emitted when
-         * switching between HWTCL and SWTCL paths: a util_blitter clear can
-         * leave the previous path's VAP_VTE_CNTL live, and a stale
-         * interpretation stalls the vertex frontend. */
-        r300_mark_atom_dirty(r300, &r300->viewport_state);
         return;
     }
 
@@ -2379,7 +2436,6 @@ static void r300_set_viewport_states(struct pipe_context* pipe,
         viewport->vte_control |= R300_VPORT_Z_OFFSET_ENA;
     }
 
-    r300_mark_atom_dirty(r300, &r300->viewport_state);
     if (r300->fs.state && r300_fs(r300)->shader &&
         r300_fs(r300)->shader->inputs.wpos != ATTR_UNUSED) {
         r300_mark_atom_dirty(r300, &r300->fs_rc_constant_state);
@@ -2456,8 +2512,8 @@ static void r300_vertex_psc(struct r300_vertex_element_state *velems)
         swizzle = r300_translate_vertex_data_swizzle(format);
 
         if (i & 1) {
-            vstream->vap_prog_stream_cntl[i >> 1] |= type << 16;
-            vstream->vap_prog_stream_cntl_ext[i >> 1] |= (uint32_t)swizzle << 16;
+            vstream->vap_prog_stream_cntl[i >> 1] |= (uint32_t)(type) << 16;
+            vstream->vap_prog_stream_cntl_ext[i >> 1] |= (uint32_t)(swizzle) << 16;
         } else {
             vstream->vap_prog_stream_cntl[i >> 1] |= type;
             vstream->vap_prog_stream_cntl_ext[i >> 1] |= swizzle;
@@ -2553,6 +2609,8 @@ static void r300_delete_vertex_elements_state(struct pipe_context *pipe, void *s
     FREE(state);
 }
 
+static bool r300_can_emulate_frontface(nir_shader *nir);
+
 static void* r300_create_vs_state(struct pipe_context* pipe,
                                   const struct pipe_shader_state* shader)
 {
@@ -2596,6 +2654,8 @@ static void* r300_create_vs_state(struct pipe_context* pipe,
      * normalizes it for the direct Draw NIR executor; HW-TCL consumes it in
      * r300_translate_vertex_shader.  r300_delete_vs_state owns the original. */
 
+    vs->can_emulate_frontface = r300_can_emulate_frontface(vs->state.ir.nir);
+
     vs->first = vs->shader = CALLOC_STRUCT(r300_vertex_shader_code);
     if (r300->screen->caps.has_tcl) {
         r300_translate_vertex_shader(r300, vs);
@@ -2619,6 +2679,25 @@ static void* r300_create_vs_state(struct pipe_context* pipe,
     return vs;
 }
 
+static bool r300_can_emulate_frontface(nir_shader *nir)
+{
+    /* FACE emulation uses the two-sided color path, so it cannot coexist
+     * with regular front/back color outputs. */
+    nir_foreach_shader_out_variable(var, nir) {
+        switch (var->data.location) {
+        case VARYING_SLOT_COL0:
+        case VARYING_SLOT_COL1:
+        case VARYING_SLOT_BFC0:
+        case VARYING_SLOT_BFC1:
+            return false;
+        default:
+            break;
+        }
+    }
+
+    return true;
+}
+
 void r300_mark_vs_code_dirty(struct r300_context *r300)
 {
     struct r300_vertex_shader *vs = r300_vs(r300);
@@ -2640,6 +2719,26 @@ void r300_mark_vs_code_dirty(struct r300_context *r300)
     r300_mark_atom_dirty(r300, &r300->pvs_flush);
 }
 
+void r300_bind_vertex_shader_variant(struct r300_context *r300)
+{
+    if (r300->screen->caps.has_tcl) {
+        r300_mark_vs_code_dirty(r300);
+    } else {
+        draw_bind_vertex_shader(r300->draw,
+                (struct draw_vertex_shader*)r300_vs(r300)->shader->draw_vs);
+
+        struct r300_rs_state *rs = r300->rs_state.state;
+        bool frontface_emul = r300_vs(r300)->shader->key.frontface;
+        bool light_twoside = rs &&
+            (rs->rs.light_twoside || frontface_emul);
+
+        if (rs && rs->rs_draw.light_twoside != light_twoside) {
+            rs->rs_draw.light_twoside = light_twoside;
+            draw_set_rasterizer_state(r300->draw, &rs->rs_draw, rs);
+        }
+    }
+}
+
 static void r300_bind_vs_state(struct pipe_context* pipe, void* shader)
 {
     struct r300_context* r300 = r300_context(pipe);
@@ -2657,26 +2756,22 @@ static void r300_bind_vs_state(struct pipe_context* pipe, void* shader)
     /* The majority of the RS block bits is dependent on the vertex shader. */
     r300_mark_atom_dirty(r300, &r300->rs_block_state); /* Will be updated before the emission. */
 
-    if (r300->screen->caps.has_tcl) {
-        r300_mark_vs_code_dirty(r300);
-    } else {
-        draw_bind_vertex_shader(r300->draw,
-                (struct draw_vertex_shader*)vs->draw_vs);
-    }
+    r300_bind_vertex_shader_variant(r300);
 }
 
 static void r300_delete_vs_state(struct pipe_context* pipe, void* shader)
 {
     struct r300_context* r300 = r300_context(pipe);
     struct r300_vertex_shader* vs = (struct r300_vertex_shader*)shader;
+    struct r300_vertex_shader_code *code;
 
     /* Drop every live reference to this shader before freeing it.  The GL state
      * tracker unbinds a shader before deleting it, so vs_state.state never aliases
      * the CSO being deleted on that path; a pipe consumer that deletes a still-bound
      * VS does, and the SW-TCL path keeps a second reference inside the draw module.
      * util_blitter_save_vertex_shader() snapshots r300->vs_state.state on the next
-     * clear and restores it through r300_bind_vs_state(), which hands vs->draw_vs to
-     * draw_bind_vertex_shader() and calls through its prepare() pointer -- a
+     * clear and restores it through r300_bind_vs_state(), which hands the variant's
+     * draw_vs to draw_bind_vertex_shader() and calls through its prepare() pointer -- a
      * use-after-free if the shader was freed in the meantime. */
     if (r300->vs_state.state == vs) {
         if (!r300->screen->caps.has_tcl)
@@ -2684,19 +2779,19 @@ static void r300_delete_vs_state(struct pipe_context* pipe, void* shader)
         r300->vs_state.state = NULL;
     }
 
-    if (r300->screen->caps.has_tcl) {
-        while (vs->shader) {
-            rc_constants_destroy(&vs->shader->code.constants);
-            FREE(vs->shader->code.constants_remap_table);
-            free(vs->shader->error);
-            vs->shader = vs->shader->next;
-            FREE(vs->first);
-            vs->first = vs->shader;
-	}
-    } else {
-        draw_delete_vertex_shader(r300->draw,
-                (struct draw_vertex_shader*)vs->draw_vs);
-        FREE(vs->first);
+    while ((code = vs->first)) {
+        vs->first = code->next;
+
+        if (r300->screen->caps.has_tcl) {
+            rc_constants_destroy(&code->code.constants);
+            FREE(code->code.constants_remap_table);
+        } else if (code->draw_vs) {
+            draw_delete_vertex_shader(r300->draw,
+                    (struct draw_vertex_shader*)code->draw_vs);
+        }
+
+        free(code->error);
+        FREE(code);
     }
 
     r300_r2vb_telemetry_cell_remove(vs);

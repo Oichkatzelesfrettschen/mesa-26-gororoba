@@ -11,7 +11,7 @@
 
 /* Validatation doesn't make sense in release builds */
 #ifndef NDEBUG
-#define NUM_VALIDATE_FILES (UACCUM + 1)
+#define NUM_VALIDATE_FILES (J_ADDRESS + 1)
 
 struct regfile {
    /* For each register in each file, records the SSA index currently stored
@@ -26,11 +26,6 @@ struct regfile {
 static uint32_t *
 reg(struct regfile *rf, enum jay_file file, uint32_t reg)
 {
-   /* FLAG and UFLAG share their registers */
-   if (file == UFLAG) {
-      file = FLAG;
-   }
-
    assert(file < NUM_VALIDATE_FILES);
    assert(reg < rf->n[file]);
    return &rf->r[file][reg];
@@ -168,16 +163,22 @@ validate_block(jay_function *func, jay_block *block, struct regfile *blocks)
           I->src[0].file < NUM_VALIDATE_FILES &&
           jay_channel(I->src[0], 0) == JAY_SENTINEL) {
 
-         /* Lowered shuffles don't have SSA indices, handle as registers */
-         assert(jay_num_values(I->dst) == jay_num_values(I->src[0]));
-
+         /* Lowered shuffles don't have SSA indices, handle as registers. Also
+          * handle unbalanced moves for 16-bit memory loads that clobber the
+          * full 32-bit.
+          */
          jay_foreach_comp(I->dst, c) {
-            *def_reg(rf, I->dst, c) = *def_reg(rf, I->src[0], c);
+            *def_reg(rf, I->dst, c) =
+               c < jay_num_values(I->src[0]) ? *def_reg(rf, I->src[0], c) : 0;
+         }
+      } else if (I->op == JAY_OPCODE_SWAP) {
+         jay_foreach_comp(I->src[0], c) {
+            SWAP(*def_reg(rf, I->src[0], c), *def_reg(rf, I->src[1], c));
          }
       }
 
       if (!ok) {
-         jay_print_inst(stderr, I);
+         jay_print_inst(stderr, func, I);
          print_regfile(rf, stderr);
       }
 
@@ -200,9 +201,7 @@ jay_validate_ra(jay_function *func)
       assert(block->index < func->num_blocks);
 
       for (unsigned file = 0; file < NUM_VALIDATE_FILES; ++file) {
-         b->n[file] = file == ACCUM  ? 8 / jay_grf_per_gpr(func->shader) :
-                      file == UACCUM ? 4 * jay_ugpr_per_grf(func->shader) :
-                                       jay_num_regs(func->shader, file);
+         b->n[file] = func->shader->num_regs[file];
          b->r[file] = linear_zalloc_array(lin_ctx, uint32_t, b->n[file]);
       }
    }

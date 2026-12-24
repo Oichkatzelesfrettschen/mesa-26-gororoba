@@ -31,9 +31,12 @@ struct r300_shader_semantics;
 struct r300_fragment_program_external_state;
 
 /* Driver-updated state constants the selection materialized (viewport
- * scale/offset for the frag-coord reconstruction); emission adds them as
- * RC_CONSTANT_STATE entries the same way nir_to_rc's state table lands. */
-#define R300_CLASSIC_MAX_STATE_CONSTANTS 8
+ * scale/offset for the frag-coord reconstruction, texture coordinate
+ * factors); emission adds them as RC_CONSTANT_STATE entries the same way
+ * nir_to_rc's state table lands.  A sampler draws at most two factors, the
+ * texscale factor and its upper bound, so every unit beside the viewport
+ * pair fits and the texture lowering always gets its constant. */
+#define R300_CLASSIC_MAX_STATE_CONSTANTS (2 * R300_MAX_TEXTURE_UNITS + 2)
 struct r300_classic_state_constants {
    unsigned count;
    struct {

@@ -22,7 +22,6 @@
  *  1. Indexed consts  + ARL
  *  3. NV_vp11, NV_vp2, NV_vp3 features
  *       - extra arith opcodes
- *       - branching
  *       - texture sampling
  *       - indexed attribs
  *       - indexed results
@@ -32,9 +31,14 @@
 #include "nv30/nv30_vertprog.h"
 #include "nv30/nv40_vertprog.h"
 
+struct nvfx_if_entry {
+   unsigned location;
+   unsigned else_location; /* valid if != location */
+};
+
 struct nvfx_loop_entry {
-   unsigned brk_target;
    unsigned cont_target;
+   struct util_dynarray brk_fixups;
 };
 
 struct nvfx_vpc {
@@ -46,6 +50,8 @@ struct nvfx_vpc {
 
    unsigned r_temps;
    unsigned r_temps_discard;
+   unsigned num_requested_tmps;
+
    struct nvfx_reg r_result[PIPE_MAX_SHADER_OUTPUTS];
    struct nvfx_reg *r_address;
    struct nvfx_reg *r_temp;
@@ -60,14 +66,16 @@ struct nvfx_vpc {
 
    unsigned is_nv4x;
 
-   struct util_dynarray label_relocs;
+   struct util_dynarray if_stack;
    struct util_dynarray loop_stack;
+   struct util_dynarray end_locations;
 };
 
 static struct nvfx_reg
 temp(struct nvfx_vpc *vpc)
 {
    int idx = ffs(~vpc->r_temps) - 1;
+   vpc->num_requested_tmps++;
 
    if (idx < 0 || (!vpc->is_nv4x && idx >= 16)) {
       NOUVEAU_ERR("out of temps!!\n");
@@ -461,7 +469,6 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
 {
    struct nvfx_src src[3], tmp;
    struct nvfx_reg dst;
-   struct nvfx_reg final_dst;
    struct nvfx_src none = nvfx_src(nvfx_reg(NVFXSR_NONE, 0));
    struct nvfx_insn insn;
    struct nvfx_relocation reloc;
@@ -537,15 +544,14 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
       finst->Instruction.Opcode != TGSI_OPCODE_ARL)
       return false;
 
-   final_dst = dst  = tgsi_dst(vpc, &finst->Dst[0]);
+   dst  = tgsi_dst(vpc, &finst->Dst[0]);
    mask = tgsi_mask(finst->Dst[0].Register.WriteMask);
    if(finst->Instruction.Saturate) {
       assert(finst->Instruction.Opcode != TGSI_OPCODE_ARL);
       if (vpc->is_nv4x)
          sat = true;
       else
-      if(dst.type != NVFXSR_TEMP)
-         dst = temp(vpc);
+         NOUVEAU_ERR("SAT should have been lowered.\n");
    }
 
    switch (finst->Instruction.Opcode) {
@@ -556,22 +562,38 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
       nvfx_vp_emit(vpc, arith(0, VEC, ARL, dst, mask, src[0], none, none));
       break;
    case TGSI_OPCODE_CEIL:
-      tmp = nvfx_src(temp(vpc));
-      nvfx_vp_emit(vpc, arith(0, VEC, FLR, tmp.reg, mask, neg(src[0]), none, none));
-      nvfx_vp_emit(vpc, arith(sat, VEC, MOV, dst, mask, neg(tmp), none, none));
+      NOUVEAU_ERR("CEIL should have been lowered.\n");
       break;
    case TGSI_OPCODE_CMP:
-      insn = arith(0, VEC, MOV, none.reg, mask, src[0], none, none);
-      insn.cc_update = 1;
-      nvfx_vp_emit(vpc, insn);
+       /* we need to preserve original source for second operation */
+       if(dst.index == src[1].reg.index && dst.type == src[1].reg.type) {
+           tmp = nvfx_src(temp(vpc));
+           insn = arith(0, VEC, MOV, none.reg, mask, src[0], none, none);
+           insn.cc_update = 1;
+           nvfx_vp_emit(vpc, insn);
 
-      insn = arith(sat, VEC, MOV, dst, mask, src[2], none, none);
-      insn.cc_test = NVFX_COND_GE;
-      nvfx_vp_emit(vpc, insn);
+           insn = arith(sat, VEC, MOV, tmp.reg, NVFX_VP_MASK_ALL, src[2], none, none);
+           nvfx_vp_emit(vpc, insn);
 
-      insn = arith(sat, VEC, MOV, dst, mask, src[1], none, none);
-      insn.cc_test = NVFX_COND_LT;
-      nvfx_vp_emit(vpc, insn);
+           insn = arith(sat, VEC, MOV, tmp.reg, NVFX_VP_MASK_ALL, src[1], none, none);
+           insn.cc_test = NVFX_COND_LT;
+           nvfx_vp_emit(vpc, insn);
+
+           insn = arith(sat, VEC, MOV, dst, mask, tmp, none, none);
+           nvfx_vp_emit(vpc, insn);
+       } else {
+           tmp = nvfx_src(temp(vpc));
+           insn = arith(0, VEC, MOV, none.reg, mask, src[0], none, none);
+           insn.cc_update = 1;
+           nvfx_vp_emit(vpc, insn);
+
+           insn = arith(sat, VEC, MOV, dst, mask, src[2], none, none);
+           nvfx_vp_emit(vpc, insn);
+
+           insn = arith(sat, VEC, MOV, dst, mask, src[1], none, none);
+           insn.cc_test = NVFX_COND_LT;
+           nvfx_vp_emit(vpc, insn);
+       }
       break;
    case TGSI_OPCODE_COS:
       nvfx_vp_emit(vpc, arith(sat, SCA, COS, dst, mask, none, none, src[0]));
@@ -587,14 +609,8 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
    case TGSI_OPCODE_DP4:
       nvfx_vp_emit(vpc, arith(sat, VEC, DP4, dst, mask, src[0], src[1], none));
       break;
-   case TGSI_OPCODE_DST:
-      nvfx_vp_emit(vpc, arith(sat, VEC, DST, dst, mask, src[0], src[1], none));
-      break;
    case TGSI_OPCODE_EX2:
       nvfx_vp_emit(vpc, arith(sat, SCA, EX2, dst, mask, none, none, src[0]));
-      break;
-   case TGSI_OPCODE_EXP:
-      nvfx_vp_emit(vpc, arith(sat, SCA, EXP, dst, mask, none, none, src[0]));
       break;
    case TGSI_OPCODE_FLR:
       nvfx_vp_emit(vpc, arith(sat, VEC, FLR, dst, mask, src[0], none, none));
@@ -605,16 +621,8 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
    case TGSI_OPCODE_LG2:
       nvfx_vp_emit(vpc, arith(sat, SCA, LG2, dst, mask, none, none, src[0]));
       break;
-   case TGSI_OPCODE_LIT:
-      nvfx_vp_emit(vpc, arith(sat, SCA, LIT, dst, mask, none, none, src[0]));
-      break;
-   case TGSI_OPCODE_LOG:
-      nvfx_vp_emit(vpc, arith(sat, SCA, LOG, dst, mask, none, none, src[0]));
-      break;
    case TGSI_OPCODE_LRP:
-      tmp = nvfx_src(temp(vpc));
-      nvfx_vp_emit(vpc, arith(0, VEC, MAD, tmp.reg, mask, neg(src[0]), src[2], src[2]));
-      nvfx_vp_emit(vpc, arith(sat, VEC, MAD, dst, mask, src[0], src[1], tmp));
+      NOUVEAU_ERR("LRP should have been lowered.\n");
       break;
    case TGSI_OPCODE_MAD:
       nvfx_vp_emit(vpc, arith(sat, VEC, MAD, dst, mask, src[0], src[1], src[2]));
@@ -634,10 +642,7 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
    case TGSI_OPCODE_NOP:
       break;
    case TGSI_OPCODE_POW:
-      tmp = nvfx_src(temp(vpc));
-      nvfx_vp_emit(vpc, arith(0, SCA, LG2, tmp.reg, NVFX_VP_MASK_X, none, none, swz(src[0], X, X, X, X)));
-      nvfx_vp_emit(vpc, arith(0, VEC, MUL, tmp.reg, NVFX_VP_MASK_X, swz(tmp, X, X, X, X), swz(src[1], X, X, X, X), none));
-      nvfx_vp_emit(vpc, arith(sat, SCA, EX2, dst, mask, none, none, swz(tmp, X, X, X, X)));
+      NOUVEAU_ERR("POW should have been lowered.\n");
       break;
    case TGSI_OPCODE_RCP:
       nvfx_vp_emit(vpc, arith(sat, SCA, RCP, dst, mask, none, none, src[0]));
@@ -683,29 +688,40 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
       nvfx_vp_emit(vpc, insn);
       break;
    case TGSI_OPCODE_IF:
-      insn = arith(0, VEC, MOV, none.reg, NVFX_VP_MASK_X, src[0], none, none);
-      insn.cc_update = 1;
-      nvfx_vp_emit(vpc, insn);
+      {
+         struct nvfx_if_entry current_if;
 
-      reloc.location = vpc->vp->nr_insns;
-      reloc.target = finst->Label.Label + 1;
-      util_dynarray_append(&vpc->label_relocs, reloc);
+         insn = arith(0, VEC, MOV, none.reg, NVFX_VP_MASK_X, src[0], none, none);
+         insn.cc_update = 1;
+         nvfx_vp_emit(vpc, insn);
 
-      insn = arith(0, SCA, BRA, none.reg, 0, none, none, none);
-      insn.cc_test = NVFX_COND_EQ;
-      insn.cc_swz[0] = insn.cc_swz[1] = insn.cc_swz[2] = insn.cc_swz[3] = 0;
-      nvfx_vp_emit(vpc, insn);
+         current_if.location = vpc->vp->nr_insns;
+         current_if.else_location = vpc->vp->nr_insns;
+         util_dynarray_append(&vpc->if_stack, current_if);
+
+         insn = arith(0, SCA, BRA, none.reg, 0, none, none, none);
+         insn.cc_test = NVFX_COND_EQ;
+         insn.cc_swz[0] = insn.cc_swz[1] = insn.cc_swz[2] = insn.cc_swz[3] = 0;
+         nvfx_vp_emit(vpc, insn);
+      }
       break;
    case TGSI_OPCODE_ELSE:
+      {
+         struct nvfx_if_entry *current_if = util_dynarray_top_ptr(&vpc->if_stack, struct nvfx_if_entry);
+
+         /* Delay emitting relocation until ENDIF when target is known */
+         current_if->else_location = vpc->vp->nr_insns;
+
+         insn = arith(0, SCA, BRA, none.reg, 0, none, none, none);
+         nvfx_vp_emit(vpc, insn);
+      }
+      break;
    case TGSI_OPCODE_CAL:
       reloc.location = vpc->vp->nr_insns;
+      /* TODO: Target fixup should be in nv4x instructions, but Label is counted in TGSI ops. Exercise left for reader to fix */
       reloc.target = finst->Label.Label;
-      util_dynarray_append(&vpc->label_relocs, reloc);
-
-      if(finst->Instruction.Opcode == TGSI_OPCODE_CAL)
-         insn = arith(0, SCA, CAL, none.reg, 0, none, none, none);
-      else
-         insn = arith(0, SCA, BRA, none.reg, 0, none, none, none);
+      util_dynarray_append(&vpc->vp->branch_relocs, reloc);
+      insn = arith(0, SCA, CAL, none.reg, 0, none, none, none);
       nvfx_vp_emit(vpc, insn);
       break;
    case TGSI_OPCODE_RET:
@@ -714,9 +730,9 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
          tmp.swz[0] = tmp.swz[1] = tmp.swz[2] = tmp.swz[3] = 0;
          nvfx_vp_emit(vpc, arith(0, SCA, RET, none.reg, 0, none, none, tmp));
       } else {
-         reloc.location = vpc->vp->nr_insns;
-         reloc.target = vpc->info->num_instructions;
-         util_dynarray_append(&vpc->label_relocs, reloc);
+         /* Delay emitting relocation until end of program is known */
+         util_dynarray_append(&vpc->end_locations, vpc->vp->nr_insns);
+
          nvfx_vp_emit(vpc, arith(0, SCA, BRA, none.reg, 0, none, none, none));
       }
       break;
@@ -727,11 +743,33 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
       --sub_depth;
       break;
    case TGSI_OPCODE_ENDIF:
-      /* nothing to do here */
+      {
+         struct nvfx_if_entry current_if = util_dynarray_pop(&vpc->if_stack, struct nvfx_if_entry);
+
+         reloc.location = current_if.location;
+         if (current_if.else_location == current_if.location) {
+            reloc.target = vpc->vp->nr_insns;
+         }
+         else {
+            /* When there is an else the if not condition jump needs to go to
+               the else clause instructions rather than endif, after the else
+               jump instruction. The else jump then terminates the if true
+               condition. */
+            reloc.target = current_if.else_location + 1;
+         }
+
+         util_dynarray_append(&vpc->vp->branch_relocs, reloc);
+
+         if (current_if.else_location != current_if.location) {
+            reloc.location = current_if.else_location;
+            reloc.target = vpc->vp->nr_insns;
+            util_dynarray_append(&vpc->vp->branch_relocs, reloc);
+         }
+      }
       break;
    case TGSI_OPCODE_BGNLOOP:
-      loop.cont_target = idx;
-      loop.brk_target = finst->Label.Label + 1;
+      loop.cont_target = vpc->vp->nr_insns;
+      util_dynarray_init(&loop.brk_fixups, NULL);
       util_dynarray_append(&vpc->loop_stack, loop);
       break;
    case TGSI_OPCODE_ENDLOOP:
@@ -739,35 +777,34 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
 
       reloc.location = vpc->vp->nr_insns;
       reloc.target = loop.cont_target;
-      util_dynarray_append(&vpc->label_relocs, reloc);
+      util_dynarray_append(&vpc->vp->branch_relocs, reloc);
 
-      nvfx_vp_emit(vpc, arith(0, SCA, BRA, none.reg, 0, none, none, none));
-      break;
-   case TGSI_OPCODE_CONT:
-      loop = util_dynarray_top(&vpc->loop_stack, struct nvfx_loop_entry);
-
-      reloc.location = vpc->vp->nr_insns;
-      reloc.target = loop.cont_target;
-      util_dynarray_append(&vpc->label_relocs, reloc);
+      /* emit relocations for BRK instructions now that target location is known */
+      util_dynarray_foreach (&loop.brk_fixups, unsigned, fixup) {
+         reloc.location = *fixup;
+         reloc.target = vpc->vp->nr_insns + 1;
+         util_dynarray_append(&vpc->vp->branch_relocs, reloc);
+      }
+      util_dynarray_fini(&loop.brk_fixups);
 
       nvfx_vp_emit(vpc, arith(0, SCA, BRA, none.reg, 0, none, none, none));
       break;
    case TGSI_OPCODE_BRK:
-      loop = util_dynarray_top(&vpc->loop_stack, struct nvfx_loop_entry);
+      {
+         struct nvfx_loop_entry *loop_ptr = util_dynarray_top_ptr(&vpc->loop_stack, struct nvfx_loop_entry);
 
-      reloc.location = vpc->vp->nr_insns;
-      reloc.target = loop.brk_target;
-      util_dynarray_append(&vpc->label_relocs, reloc);
+         /* Delay emitting fixup until ENDLOOP where target is known */
+         util_dynarray_append(&loop_ptr->brk_fixups, vpc->vp->nr_insns);
 
-      nvfx_vp_emit(vpc, arith(0, SCA, BRA, none.reg, 0, none, none, none));
+         nvfx_vp_emit(vpc, arith(0, SCA, BRA, none.reg, 0, none, none, none));
+      }
       break;
    case TGSI_OPCODE_END:
       assert(!sub_depth);
       if(vpc->vp->enabled_ucps) {
          if(idx != (vpc->info->num_instructions - 1)) {
-            reloc.location = vpc->vp->nr_insns;
-            reloc.target = vpc->info->num_instructions;
-            util_dynarray_append(&vpc->label_relocs, reloc);
+            /* Delay emitting relocation until end of program known */
+            util_dynarray_append(&vpc->end_locations, vpc->vp->nr_insns);
             nvfx_vp_emit(vpc, arith(0, SCA, BRA, none.reg, 0, none, none, none));
          }
       } else {
@@ -780,13 +817,6 @@ nvfx_vertprog_parse_instruction(struct nvfx_vpc *vpc,
    default:
       NOUVEAU_ERR("invalid opcode %d\n", finst->Instruction.Opcode);
       return false;
-   }
-
-   if(finst->Instruction.Saturate && !vpc->is_nv4x) {
-      if (!vpc->r_0_1.type)
-         vpc->r_0_1 = constant(vpc, -1, 0, 1, 0, 0);
-      nvfx_vp_emit(vpc, arith(0, VEC, MAX, dst, mask, nvfx_src(dst), swz(nvfx_src(vpc->r_0_1), X, X, X, X), none));
-      nvfx_vp_emit(vpc, arith(0, VEC, MIN, final_dst, mask, nvfx_src(dst), swz(nvfx_src(vpc->r_0_1), Y, Y, Y, Y), none));
    }
 
    release_temps(vpc);
@@ -953,13 +983,13 @@ nvfx_vertprog_prepare(struct nvfx_vpc *vpc)
 DEBUG_GET_ONCE_BOOL_OPTION(nvfx_dump_vp, "NVFX_DUMP_VP", false)
 
 bool
-_nvfx_vertprog_translate(uint16_t oclass, struct nv30_vertprog *vp)
+_nvfx_vertprog_translate(uint16_t oclass, struct nv30_vertprog *vp, struct util_debug_callback *debug)
 {
    struct tgsi_parse_context parse;
    struct nvfx_vpc *vpc = NULL;
    struct nvfx_src none = nvfx_src(nvfx_reg(NVFXSR_NONE, 0));
-   struct util_dynarray insns;
    int i, ucps;
+   unsigned num_tgsi_insns;
 
    vp->translated = false;
    vp->nr_insns = 0;
@@ -989,9 +1019,10 @@ _nvfx_vertprog_translate(uint16_t oclass, struct nv30_vertprog *vp)
       vpc->cvtx_idx = vpc->hpos_idx;
    }
 
-   insns = UTIL_DYNARRAY_INIT;
+   num_tgsi_insns = 0;
 
    tgsi_parse_init(&parse, vp->pipe.tokens);
+
    while (!tgsi_parse_end_of_tokens(&parse)) {
       tgsi_parse_token(&parse);
 
@@ -1014,11 +1045,10 @@ _nvfx_vertprog_translate(uint16_t oclass, struct nv30_vertprog *vp)
       case TGSI_TOKEN_TYPE_INSTRUCTION:
       {
          const struct tgsi_full_instruction *finst;
-         unsigned idx = insns.size >> 2;
-         util_dynarray_append(&insns, vp->nr_insns);
          finst = &parse.FullToken.FullInstruction;
-         if (!nvfx_vertprog_parse_instruction(vpc, idx, finst))
+         if (!nvfx_vertprog_parse_instruction(vpc, num_tgsi_insns, finst))
             goto out;
+         num_tgsi_insns ++;
       }
          break;
       default:
@@ -1026,21 +1056,14 @@ _nvfx_vertprog_translate(uint16_t oclass, struct nv30_vertprog *vp)
       }
    }
 
-   util_dynarray_append(&insns, vp->nr_insns);
-
-   for(unsigned i = 0; i < vpc->label_relocs.size; i += sizeof(struct nvfx_relocation))
-   {
-      struct nvfx_relocation* label_reloc = (struct nvfx_relocation*)((char*)vpc->label_relocs.data + i);
-      struct nvfx_relocation hw_reloc;
-
-      hw_reloc.location = label_reloc->location;
-      hw_reloc.target = ((unsigned*)insns.data)[label_reloc->target];
-
-      //debug_printf("hw %u -> tgsi %u = hw %u\n", hw_reloc.location, label_reloc->target, hw_reloc.target);
-
-      util_dynarray_append(&vp->branch_relocs, hw_reloc);
+   /* Emit END instruction relocs */
+   util_dynarray_foreach(&vpc->end_locations, unsigned, end_insn) {
+      struct nvfx_relocation reloc;
+      reloc.location = *end_insn;
+      reloc.target = vp->nr_insns;
+      util_dynarray_append(&vp->branch_relocs, reloc);
    }
-   util_dynarray_fini(&insns);
+
    util_dynarray_trim(&vp->branch_relocs);
 
    /* XXX: what if we add a RET before?!  make sure we jump here...*/
@@ -1096,11 +1119,19 @@ _nvfx_vertprog_translate(uint16_t oclass, struct nv30_vertprog *vp)
 
    vp->translated = true;
 
+   util_debug_message(debug, SHADER_INFO,
+                      "%s shader: %u inst, %u const, %u requested_temps",
+                      "VP", vp->nr_insns, vp->nr_consts, vpc->num_requested_tmps);
+
 out:
    tgsi_parse_free(&parse);
    if (vpc) {
-      util_dynarray_fini(&vpc->label_relocs);
+      util_dynarray_foreach(&vpc->loop_stack, struct nvfx_loop_entry, entry) {
+         util_dynarray_fini(&entry->brk_fixups);
+      }
+      util_dynarray_fini(&vpc->if_stack);
       util_dynarray_fini(&vpc->loop_stack);
+      util_dynarray_fini(&vpc->end_locations);
       FREE(vpc->r_temp);
       FREE(vpc->r_address);
       FREE(vpc->r_const);

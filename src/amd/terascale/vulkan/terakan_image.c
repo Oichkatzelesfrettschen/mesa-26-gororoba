@@ -832,8 +832,8 @@ terakan_image_fill_memory_requirements_pnext(
    pMemoryRequirements->memoryRequirements.memoryTypeBits =
       ((uint32_t)1 << physical_device->memory_properties.memoryTypeCount) - 1;
 
-   vk_foreach_struct (ext, pMemoryRequirements->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct (stype, ext, pMemoryRequirements->pNext) {
+      switch (stype) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements * const dedicated_requirements =
             (VkMemoryDedicatedRequirements *)ext;

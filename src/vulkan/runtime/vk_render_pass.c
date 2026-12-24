@@ -99,8 +99,8 @@ vk_common_CreateRenderPass(VkDevice _device,
 
    const VkRenderPassMultiviewCreateInfo *multiview_info = NULL;
    const VkRenderPassInputAttachmentAspectCreateInfo *aspect_info = NULL;
-   vk_foreach_struct_const(ext, pCreateInfo->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct_const(sType, ext, pCreateInfo->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO:
          aspect_info = (const VkRenderPassInputAttachmentAspectCreateInfo *)ext;
          /* We don't care about this information */
@@ -115,7 +115,7 @@ vk_common_CreateRenderPass(VkDevice _device,
          break;
 
       default:
-         mesa_logd("%s: ignored VkStructureType %u\n", __func__, ext->sType);
+         mesa_logd("%s: ignored VkStructureType %u\n", __func__, sType);
          break;
       }
    }
@@ -466,6 +466,11 @@ vk_common_CreateRenderPass2(VkDevice _device,
 
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2);
 
+   if (vk_android_is_efr_rp(device, pCreateInfo)) {
+      return vk_android_create_efr_rp(device, pCreateInfo, pAllocator,
+                                      pRenderPass);
+   }
+
    VK_MULTIALLOC(ma);
    VK_MULTIALLOC_DECL(&ma, struct vk_render_pass, pass, 1);
    VK_MULTIALLOC_DECL(&ma, struct vk_render_pass_attachment, attachments,
@@ -619,7 +624,8 @@ vk_common_CreateRenderPass2(VkDevice _device,
                                                subpass->depth_stencil_resolve_attachment,
                                                pCreateInfo);
          }
-         if (subpass->depth_stencil_resolve_attachment || mrtss) {
+         if (subpass->depth_stencil_resolve_attachment ||
+             (mrtss && subpass->depth_stencil_attachment)) {
             /* From the Vulkan 1.3.204 spec:
              *
              *    VUID-VkSubpassDescriptionDepthStencilResolve-pDepthStencilResolveAttachment-03178
@@ -1269,7 +1275,7 @@ vk_get_command_buffer_rendering_attachment_location_info(
    if (pBeginInfo->pInheritanceInfo->renderPass != VK_NULL_HANDLE)
       return NULL;
 
-   return vk_find_struct_const(pBeginInfo,
+   return vk_find_struct_const(pBeginInfo->pInheritanceInfo,
                                RENDERING_ATTACHMENT_LOCATION_INFO_KHR);
 }
 
@@ -1490,6 +1496,18 @@ transition_image_range(const struct vk_image_view *image_view,
                        uint32_t max_barrier_count,
                        VkImageMemoryBarrier2 *barriers)
 {
+   /* Combine depth and stencil transitions that are equivalent. Combined Z+S
+    * transitions are faster on some drivers.
+    */
+   if (new_layout != old_layout &&
+       range.aspectMask == (VK_IMAGE_ASPECT_DEPTH_BIT |
+                            VK_IMAGE_ASPECT_STENCIL_BIT) &&
+       vk_depth_and_stencil_layouts_equal(old_layout, old_stencil_layout) &&
+       vk_depth_and_stencil_layouts_equal(new_layout, new_stencil_layout)) {
+      old_layout = old_stencil_layout = vk_depth_to_depth_stencil_layout(old_layout);
+      new_layout = new_stencil_layout = vk_depth_to_depth_stencil_layout(new_layout);
+   }
+
    VkImageAspectFlags aspects_left = range.aspectMask;
    while (aspects_left) {
       range.aspectMask = aspects_left;
@@ -2706,8 +2724,19 @@ vk_common_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
        *    chain must be a VkImageView of an image created with a value of
        *    VkImageViewCreateInfo::format equal to the corresponding value of
        *    VkAttachmentDescription::format in renderPass"
+       *
+       * VK_ANDROID_external_format_resolve is an exception:
+       * - nullColorAttachmentWithExternalFormatResolve == VK_FALSE
+       *   - image_view->format is RGB
+       *   - pass_att->format is VK_FORMAT_UNDEFINED
+       *   - has_external_format is true
+       * - nullColorAttachmentWithExternalFormatResolve == VK_TRUE
+       *   - image_view->format is YUV
+       *   - pass_att->format is RGB
+       *   - has_external_format is false
        */
-      if (!pass_att->has_external_format)
+      if (!pass_att->has_external_format &&
+          !vk_format_get_ycbcr_info(image_view->format))
          assert(image_view->format == pass_att->format);
 
       /* From the Vulkan 1.3.204 spec:
@@ -2786,7 +2815,8 @@ vk_common_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
              (att_state->image_view->image->create_flags &
               VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT)) {
             for (uint32_t v = 0; v < MESA_VK_MAX_MULTIVIEW_VIEW_COUNT; v++)
-               att_state->views[v].sample_locations = &att_sl->sampleLocationsInfo;
+               att_state->views[v].sample_locations =
+                  &cmd_buffer->pass_sample_locations->pAttachmentInitialSampleLocations[i].sampleLocationsInfo;
          }
       }
    }

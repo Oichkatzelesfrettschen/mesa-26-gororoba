@@ -65,8 +65,26 @@ void r300_emit_blend_state(struct r300_context* r300,
         } else if (cb->format == PIPE_FORMAT_R16G16B16X16_FLOAT) {
             WRITE_CS_TABLE(blend->cb_noclamp_noalpha, size);
         } else {
+            struct r300_resource *tex = r300_resource(cb->texture);
+            unsigned colormask = blend->state.rt[0].colormask;
             unsigned swz = r300_surface(cb)->colormask_swizzle;
-            WRITE_CS_TABLE(blend->cb_clamp[swz], size);
+
+            /* Pre-R5xx can lose parts of unblended masked writes to microtiled
+             * color buffers. An identity blend with colorbuffer reads enabled
+             * makes the cache preserve untouched channels and pixels through
+             * read-modify-write.
+             */
+            if (!r300->screen->caps.is_r500 &&
+                tex->tex.microtile != RADEON_LAYOUT_LINEAR &&
+                cb->texture->nr_samples <= 1 &&
+                r300_is_blending_supported(r300->screen, cb->format) &&
+                !blend->state.rt[0].blend_enable &&
+                !blend->state.logicop_enable &&
+                colormask != 0 &&
+                colormask != PIPE_MASK_RGBA)
+                WRITE_CS_TABLE(blend->cb_clamp_masked_write[swz], size);
+            else
+                WRITE_CS_TABLE(blend->cb_clamp[swz], size);
         }
     } else {
         WRITE_CS_TABLE(blend->cb_no_readwrite, size);
@@ -185,13 +203,16 @@ static void get_rc_constant_state(
             vec[3] = 1;
             break;
 
-        case RC_STATE_R300_TEXEDGE_FACTOR:
+        case RC_STATE_R300_TEXSCALE_UPPER:
             tex = r300_resource(texstate->sampler_views[constant->u.State[1]]->base.texture);
-            /* Half a texel in the logical texture's normalized space. */
-            vec[0] = 0.5f / tex->b.width0;
-            vec[1] = 0.5f / tex->b.height0;
-            vec[2] = 0.5f / tex->b.depth0;
-            vec[3] = 0;
+            /* NPOT 3D and cube textures occupy the beginning of a POT
+             * allocation. Unlike the general scale above, this must be the
+             * exact center of the last logical texel; biasing it further
+             * inward can change filtering results at the edge. */
+            vec[0] = (tex->b.width0  - 0.5f) / tex->tex.width0;
+            vec[1] = (tex->b.height0 - 0.5f) / tex->tex.height0;
+            vec[2] = (tex->b.depth0  - 0.5f) / tex->tex.depth0;
+            vec[3] = 1;
             break;
 
         case RC_STATE_R300_VIEWPORT_SCALE:
@@ -225,8 +246,8 @@ static void get_rc_constant_state(
  * bits 15:0 = top 16 bits of the IEEE 754 mantissa.  frexpf normalizes to
  * [0.5, 1.0), so the effective bias against the [1, 2.0) IEEE convention is 63.
  *
- * Normal finite IEEE inputs whose frexpf exponent is in [-61, 65]
- * (stored_exp 1..127) are encoded directly.  stored_exp=0 with zero mantissa
+ * Normal finite IEEE inputs whose frexpf exponent is in [-61, 64]
+ * (stored_exp 1..126) are encoded directly.  stored_exp=0 with zero mantissa
  * bits collides with the zero encoding, so underflowing finite inputs,
  * including IEEE subnormals, are flushed to zero.  Overflowing finite inputs
  * are saturated to the largest representable float24.  Inf and NaN are not
@@ -252,17 +273,17 @@ uint32_t pack_float24(float f)
     frexpf(f, &exponent);
     exponent += 62;
 
-    /* The r300 float24 exponent is a 7-bit biased field with a stored range
-     * of [1,127] (bias 62), so the representable magnitude is about 2^-61 to
-     * 2^65.  A non-zero constant outside that range -- e.g. a tiny polynomial
+    /* The r300 float24 exponent is a 7-bit biased field with a finite range
+     * of [1,126] (bias 62), so the representable magnitude is 2^-62 to just
+     * under 2^64.  RS485M delivers stored exponent 127 altered.  A non-zero constant outside that range -- e.g. a tiny polynomial
      * coefficient from atan/asin lowering -- must not pack a wrapped exponent.
      * Flush an underflowing magnitude to zero (the hardware has no float24
      * denormals) and saturate an overflowing one to the largest representable
      * float24, preserving sign. */
     if (exponent < 1)
         return 0;
-    if (exponent > 127)
-        return float24 | (127u << 16) | 0xFFFFu;
+    if (exponent >= 127)
+        return float24 | 0x7effffu;
 
     float24 |= (uint32_t)((unsigned)exponent << 16);
     float24 |= (u.u & 0x7FFFFFu) >> 7;
@@ -760,7 +781,6 @@ void r300_emit_query_start(struct r300_context *r300, unsigned size, void*state)
         (struct pipe_framebuffer_state *)r300->fb_state.state;
     struct r300_surface *surf = NULL;
     bool use_dummy_z = false;
-    UNUSED unsigned dwords = 4;
     CS_LOCALS(r300);
 
     if (!query)
@@ -778,11 +798,7 @@ void r300_emit_query_start(struct r300_context *r300, unsigned size, void*state)
         }
     }
 
-    if (use_dummy_z) {
-        dwords += 10;
-    }
-
-    BEGIN_CS(dwords);
+    BEGIN_CS(4 + (use_dummy_z ? 10 : 0));
     if (r300->screen->caps.family == CHIP_RV530) {
         OUT_CS_REG(RV530_FG_ZBREG_DEST, RV530_FG_ZBREG_DEST_PIPE_SELECT_ALL);
     } else {
@@ -1525,10 +1541,11 @@ void r300_emit_vs_constants(struct r300_context* r300,
         if (buf->remap_table){
             uint32_t *data = buf->ptr;
             for (i = 0; i < count; i++) {
-                uint32_t constant[4];
+                uint32_t constant[4] = {0};
                 for (unsigned chan = 0; chan < 4; chan++) {
-                    constant[chan] = data[buf->remap_table[i].index[chan] * 4 +
-                                           buf->remap_table[i].swizzle[chan]];
+                    unsigned swizzle = buf->remap_table[i].swizzle[chan];
+                    if (swizzle != RC_SWIZZLE_UNUSED)
+                        constant[chan] = data[buf->remap_table[i].index[chan] * 4 + swizzle];
                 }
                 OUT_CS_TABLE(constant, 4);
             }

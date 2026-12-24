@@ -458,7 +458,7 @@ lower_ms_set_vertex_and_primitive_count(nir_builder *b,
    /* Remember if the output vertex and primitive counts are both workgroup-uniform.
     * This assumes that the divergence info contains workgroup divergence.
     */
-   s->output_counts_workgroup_uniform =
+   s->output_counts_workgroup_uniform &=
       !nir_src_is_divergent(&intrin->src[0]) && !nir_src_is_divergent(&intrin->src[1]);
 
    /* If either the number of vertices or primitives is zero, set both of them to zero. */
@@ -659,6 +659,14 @@ set_ms_final_output_counts(nir_builder *b,
                            nir_def **out_num_prm,
                            nir_def **out_num_vtx)
 {
+   if (s->options->rasterizer_discard) {
+      nir_def *zero = nir_imm_int(b, 0);
+
+      ac_nir_ngg_alloc_vertices_and_primitives(b, zero, zero, false);
+      *out_num_vtx = *out_num_prm = zero;
+      return;
+   }
+
    /* The spec allows the numbers to be divergent, and in that case we need to
     * use the values from the first invocation. Also the HW requires us to set
     * both to 0 if either was 0.
@@ -762,7 +770,11 @@ ms_emit_attribute_ring_output_stores(nir_builder *b, const uint64_t outputs_mask
       if (s->vs_output_param_offset[slot] > AC_EXP_PARAM_OFFSET_31)
          continue;
 
-      nir_def *soffset = nir_iadd_imm(b, off, s->vs_output_param_offset[slot] * 16 * 32);
+      /* GFX13: The swizzled addressing would amplify the soffset by index_stride=32.
+       * GFX11-12: Multiply by 512.
+       */
+      unsigned attr_granularity = s->ac->gfx_level >= GFX13 ? 16 : 16 * 32;
+      nir_def *soffset = nir_iadd_imm(b, off, s->vs_output_param_offset[slot] * attr_granularity);
       nir_def *store_val = nir_undef(b, 4, 32);
       unsigned store_val_components = 0;
       for (unsigned c = 0; c < 4; ++c) {
@@ -968,6 +980,9 @@ emit_ms_outputs(nir_builder *b, nir_def *invocation_index, nir_def *row_start,
                            uint64_t, lower_ngg_ms_state *),
                 lower_ngg_ms_state *s)
 {
+   if (s->options->rasterizer_discard)
+      return;
+
    if (cb == &emit_ms_primitive ? s->prim_multirow_export : s->vert_multirow_export) {
       assert(s->hw_workgroup_size % s->wave_size == 0);
       const unsigned num_waves = s->hw_workgroup_size / s->wave_size;
@@ -1015,8 +1030,10 @@ emit_ms_finale(nir_builder *b, lower_ngg_ms_state *s)
    nir_block *last_block = nir_impl_last_block(b->impl);
    b->cursor = nir_after_block(last_block);
 
-   nir_barrier(b, .execution_scope=SCOPE_WORKGROUP, .memory_scope=SCOPE_WORKGROUP,
-                         .memory_semantics=NIR_MEMORY_ACQ_REL, .memory_modes=nir_var_shader_out|nir_var_mem_shared);
+   if (!s->options->rasterizer_discard) {
+      nir_barrier(b, .execution_scope=SCOPE_WORKGROUP, .memory_scope=SCOPE_WORKGROUP,
+                     .memory_semantics=NIR_MEMORY_ACQ_REL, .memory_modes=nir_var_shader_out | nir_var_mem_shared);
+   }
 
    nir_def *num_prm;
    nir_def *num_vtx;
@@ -1131,23 +1148,24 @@ handle_smaller_ms_api_workgroup(nir_builder *b,
                continue;
 
             nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-            bool is_workgroup_barrier =
-               intrin->intrinsic == nir_intrinsic_barrier &&
-               nir_intrinsic_execution_scope(intrin) == SCOPE_WORKGROUP;
-
-            if (!is_workgroup_barrier)
+            if (intrin->intrinsic != nir_intrinsic_barrier)
                continue;
 
-            if (can_shrink_barriers) {
-               /* Every API invocation runs in the first wave.
-                * In this case, we can change the barriers to subgroup scope
-                * and avoid adding additional barriers.
-                */
-               nir_intrinsic_set_memory_scope(intrin, SCOPE_SUBGROUP);
+            /* Every API invocation runs in the first wave.
+             * In this case, we can change the barriers to subgroup scope
+             * and avoid adding additional barriers.
+             */
+            if (can_shrink_barriers &&
+                nir_intrinsic_execution_scope(intrin) == SCOPE_WORKGROUP) {
                nir_intrinsic_set_execution_scope(intrin, SCOPE_SUBGROUP);
-            } else {
-               has_any_workgroup_barriers = true;
             }
+            if (can_shrink_barriers &&
+                nir_intrinsic_memory_scope(intrin) == SCOPE_WORKGROUP) {
+               nir_intrinsic_set_memory_scope(intrin, SCOPE_SUBGROUP);
+            }
+
+            if (nir_intrinsic_execution_scope(intrin) == SCOPE_WORKGROUP)
+               has_any_workgroup_barriers = true;
          }
       }
 
@@ -1418,6 +1436,7 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
       .ac = options->compiler_info,
       .vert_multirow_export = fast_launch_2 && max_vertices > hw_workgroup_size,
       .prim_multirow_export = fast_launch_2 && max_primitives > hw_workgroup_size,
+      .output_counts_workgroup_uniform = true,
       .vs_output_param_offset = options->vs_output_param_offset,
       .has_param_exports = options->has_param_exports,
    };

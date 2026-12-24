@@ -27,8 +27,6 @@
 #include <unistd.h>
 #include <fcntl.h>
 
-#include <xf86drm.h>
-
 #include "anv_private.h"
 #include "anv_measure.h"
 
@@ -38,6 +36,9 @@
 #include "genxml/genX_bits.h"
 
 #include "util/perf/u_trace.h"
+
+#include "perf/intel_perf.h"
+#include "perf/intel_perf_metrics_library.h"
 
 /** \file anv_batch_chain.c
  *
@@ -70,6 +71,7 @@ anv_reloc_list_init_clone(struct anv_reloc_list *list,
                           const struct anv_reloc_list *other_list)
 {
    list->dep_words = other_list->dep_words;
+   list->uses_relocs = other_list->uses_relocs;
 
    if (list->dep_words > 0) {
       list->deps =
@@ -144,6 +146,9 @@ VkResult
 anv_reloc_list_append(struct anv_reloc_list *list,
                       struct anv_reloc_list *other)
 {
+   if (!list->uses_relocs)
+      return VK_SUCCESS;
+
    anv_reloc_list_grow_deps(list, other->dep_words);
    for (uint32_t w = 0; w < other->dep_words; w++)
       list->deps[w] |= other->deps[w];
@@ -366,7 +371,8 @@ anv_batch_bo_link(struct anv_cmd_buffer *cmd_buffer,
    assert(((*bb_start >> 23) & 0x3f) == 49);
 
    uint64_t *map = prev_bbo->bo->map + bb_start_offset + 4;
-   *map = intel_canonical_address(next_bbo->bo->offset + next_bbo_offset);
+   *map = intel_canonical_address(cmd_buffer->device->info,
+                                  next_bbo->bo->offset + next_bbo_offset);
 
 #ifdef SUPPORT_INTEL_INTEGRATED_GPUS
    if (cmd_buffer->device->physical->memory.need_flush &&
@@ -533,6 +539,7 @@ anv_cmd_buffer_record_chain_submit(struct anv_cmd_buffer *cmd_buffer_from,
       .BatchBufferStartAddress   = (struct anv_address) { first_bbo->bo, 0 },
    };
    struct anv_batch local_batch = {
+      .devinfo = cmd_buffer_from->device->info,
       .start  = last_bbo->bo->map,
       .end    = last_bbo->bo->map + last_bbo->bo->size,
       .relocs = &last_bbo->relocs,
@@ -572,7 +579,7 @@ anv_cmd_buffer_chain_batch(struct anv_batch *batch, uint32_t size, void *_data)
    const uint32_t batch_padding = GFX9_MI_BATCH_BUFFER_START_length * 4;
    /* Cap reallocation to chunk. */
    uint32_t alloc_size = MIN2(
-      MAX2(batch->allocated_batch_size, size + batch_padding),
+      MAX3(batch->allocated_batch_size, size + batch_padding, ANV_MIN_CMD_BUFFER_BATCH_SIZE),
       ANV_MAX_CMD_BUFFER_BATCH_SIZE);
 
    VkResult result = anv_batch_bo_create(cmd_buffer, alloc_size, &new_bbo);
@@ -588,7 +595,9 @@ anv_cmd_buffer_chain_batch(struct anv_batch *batch, uint32_t size, void *_data)
 
    batch->allocated_batch_size += new_bbo->bo->size;
 
-   cmd_buffer_chain_to_batch_bo(cmd_buffer, new_bbo, ANV_CMD_BUFFER_BATCH_MAIN);
+   if (!list_is_empty(&cmd_buffer->batch_bos)) {
+      cmd_buffer_chain_to_batch_bo(cmd_buffer, new_bbo, ANV_CMD_BUFFER_BATCH_MAIN);
+   }
 
    list_addtail(&new_bbo->link, &cmd_buffer->batch_bos);
 
@@ -773,20 +782,6 @@ anv_cmd_buffer_alloc_dynamic_state(struct anv_cmd_buffer *cmd_buffer,
    return state;
 }
 
-struct anv_state
-anv_cmd_buffer_alloc_general_state(struct anv_cmd_buffer *cmd_buffer,
-                                   uint32_t size, uint32_t alignment)
-{
-   if (size == 0)
-      return ANV_STATE_NULL;
-   struct anv_state state =
-      anv_state_stream_alloc(&cmd_buffer->general_state_stream,
-                             size, alignment);
-   if (state.map == NULL)
-      anv_batch_set_error(&cmd_buffer->batch, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   return state;
-}
-
 /** Allocate space associated with a command buffer
  *
  * Some commands like vkCmdBuildAccelerationStructuresKHR() can end up needing
@@ -877,31 +872,22 @@ anv_cmd_buffer_new_binding_table_block(struct anv_cmd_buffer *cmd_buffer)
 VkResult
 anv_cmd_buffer_init_batch_bo_chain(struct anv_cmd_buffer *cmd_buffer)
 {
-   struct anv_batch_bo *batch_bo = NULL;
    VkResult result;
 
    list_inithead(&cmd_buffer->batch_bos);
 
    cmd_buffer->total_batch_size = 0;
 
-   result = anv_batch_bo_create(cmd_buffer,
-                                ANV_MIN_CMD_BUFFER_BATCH_SIZE,
-                                &batch_bo);
-   if (result != VK_SUCCESS)
-      return result;
-
-   list_addtail(&batch_bo->link, &cmd_buffer->batch_bos);
-
+   anv_batch_set_storage(&cmd_buffer->batch, ANV_NULL_ADDRESS, NULL, 0);
+   cmd_buffer->batch.devinfo = cmd_buffer->device->info;
    cmd_buffer->batch.alloc = &cmd_buffer->vk.pool->alloc;
    cmd_buffer->batch.user_data = cmd_buffer;
-   cmd_buffer->batch.allocated_batch_size = ANV_MIN_CMD_BUFFER_BATCH_SIZE;
+   cmd_buffer->batch.allocated_batch_size = 0;
 
    cmd_buffer->batch.extend_cb = anv_cmd_buffer_chain_batch;
    cmd_buffer->batch.engine_class = cmd_buffer->queue_family->engine_class;
    cmd_buffer->batch.trace = &cmd_buffer->trace;
-
-   anv_batch_bo_start(batch_bo, &cmd_buffer->batch,
-                      GFX9_MI_BATCH_BUFFER_START_length * 4);
+   cmd_buffer->batch.relocs = NULL;
 
    /* Generation batch is initialized empty since it's possible it won't be
     * used.
@@ -909,6 +895,7 @@ anv_cmd_buffer_init_batch_bo_chain(struct anv_cmd_buffer *cmd_buffer)
    list_inithead(&cmd_buffer->generation.batch_bos);
 
    cmd_buffer->generation.batch.alloc = &cmd_buffer->vk.pool->alloc;
+   cmd_buffer->generation.batch.devinfo = cmd_buffer->device->info;
    cmd_buffer->generation.batch.user_data = cmd_buffer;
    cmd_buffer->generation.batch.allocated_batch_size = 0;
    cmd_buffer->generation.batch.extend_cb = anv_cmd_buffer_chain_generation_batch;
@@ -918,14 +905,14 @@ anv_cmd_buffer_init_batch_bo_chain(struct anv_cmd_buffer *cmd_buffer)
    int success = u_vector_init_pow2(&cmd_buffer->seen_bbos, 8,
                                     sizeof(struct anv_bo *));
    if (!success)
-      goto fail_batch_bo;
-
-   *(struct anv_batch_bo **)u_vector_add(&cmd_buffer->seen_bbos) = batch_bo;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    success = u_vector_init(&cmd_buffer->bt_block_states, 8,
                            sizeof(struct anv_state));
-   if (!success)
+   if (!success) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_seen_bbos;
+   }
 
    const bool uses_relocs = cmd_buffer->device->physical->uses_relocs;
    result = anv_reloc_list_init(&cmd_buffer->surface_relocs,
@@ -939,9 +926,6 @@ anv_cmd_buffer_init_batch_bo_chain(struct anv_cmd_buffer *cmd_buffer)
    u_vector_finish(&cmd_buffer->bt_block_states);
  fail_seen_bbos:
    u_vector_finish(&cmd_buffer->seen_bbos);
- fail_batch_bo:
-   anv_batch_bo_destroy(batch_bo, cmd_buffer);
-
    return result;
 }
 
@@ -980,19 +964,6 @@ anv_cmd_buffer_fini_batch_bo_chain(struct anv_cmd_buffer *cmd_buffer)
 void
 anv_cmd_buffer_reset_batch_bo_chain(struct anv_cmd_buffer *cmd_buffer)
 {
-   /* Delete all but the first batch bo */
-   assert(!list_is_empty(&cmd_buffer->batch_bos));
-   while (cmd_buffer->batch_bos.next != cmd_buffer->batch_bos.prev) {
-      struct anv_batch_bo *bbo = anv_cmd_buffer_current_batch_bo(cmd_buffer);
-      list_del(&bbo->link);
-      anv_batch_bo_destroy(bbo, cmd_buffer);
-   }
-   assert(!list_is_empty(&cmd_buffer->batch_bos));
-
-   anv_batch_bo_start(anv_cmd_buffer_current_batch_bo(cmd_buffer),
-                      &cmd_buffer->batch,
-                      GFX9_MI_BATCH_BUFFER_START_length * 4);
-
    while (u_vector_length(&cmd_buffer->bt_block_states) > 0) {
       struct anv_state *bt_block = u_vector_remove(&cmd_buffer->bt_block_states);
       anv_binding_table_pool_free(cmd_buffer->device, *bt_block);
@@ -1005,18 +976,33 @@ anv_cmd_buffer_reset_batch_bo_chain(struct anv_cmd_buffer *cmd_buffer)
    cmd_buffer->seen_bbos.head = 0;
    cmd_buffer->seen_bbos.tail = 0;
 
-   struct anv_batch_bo *first_bbo = anv_cmd_buffer_current_batch_bo(cmd_buffer);
-
-   *(struct anv_batch_bo **)u_vector_add(&cmd_buffer->seen_bbos) = first_bbo;
-
-   assert(first_bbo->bo->size == ANV_MIN_CMD_BUFFER_BATCH_SIZE);
-   cmd_buffer->batch.allocated_batch_size = first_bbo->bo->size;
-
    /* Delete all generation batch bos */
    list_for_each_entry_safe(struct anv_batch_bo, bbo,
                             &cmd_buffer->generation.batch_bos, link) {
       list_del(&bbo->link);
       anv_batch_bo_destroy(bbo, cmd_buffer);
+   }
+
+   /* Delete all but the first batch bo if we ever allocated one */
+   if (!list_is_empty(&cmd_buffer->batch_bos)) {
+      while (cmd_buffer->batch_bos.next != cmd_buffer->batch_bos.prev) {
+         struct anv_batch_bo *bbo = anv_cmd_buffer_current_batch_bo(cmd_buffer);
+         list_del(&bbo->link);
+         anv_batch_bo_destroy(bbo, cmd_buffer);
+      }
+      assert(!list_is_empty(&cmd_buffer->batch_bos));
+      anv_batch_bo_start(anv_cmd_buffer_current_batch_bo(cmd_buffer),
+                         &cmd_buffer->batch,
+                         GFX9_MI_BATCH_BUFFER_START_length * 4);
+
+      struct anv_batch_bo *first_bbo = anv_cmd_buffer_current_batch_bo(cmd_buffer);
+      *(struct anv_batch_bo **)u_vector_add(&cmd_buffer->seen_bbos) = first_bbo;
+      assert(first_bbo->bo->size == ANV_MIN_CMD_BUFFER_BATCH_SIZE);
+      cmd_buffer->batch.allocated_batch_size = first_bbo->bo->size;
+   } else {
+      anv_batch_set_storage(&cmd_buffer->batch, ANV_NULL_ADDRESS, NULL, 0);
+      cmd_buffer->batch.allocated_batch_size = 0;
+      cmd_buffer->batch.relocs = NULL;
    }
 
    /* And reset generation batch */
@@ -1038,6 +1024,9 @@ anv_cmd_buffer_reset_batch_bo_chain(struct anv_cmd_buffer *cmd_buffer)
 void
 anv_cmd_buffer_end_batch_buffer(struct anv_cmd_buffer *cmd_buffer)
 {
+   if (list_is_empty(&cmd_buffer->batch_bos))
+      return;
+
    const struct intel_device_info *devinfo = cmd_buffer->device->info;
    struct anv_batch_bo *batch_bo = anv_cmd_buffer_current_batch_bo(cmd_buffer);
 
@@ -1369,9 +1358,27 @@ anv_queue_exec_locked(struct anv_queue *queue,
       }
    }
 
-   if (perf_query_pool && device->perf_queue != queue)
-      debug_warn_once("Mismatch between queue that OA stream was open and "
-                      "queue were query will be executed.");
+   /* Latch resolvable OAG boundary reports before this submission adds
+    * more, so back-to-back perf-query submissions cannot wrap the ring.
+    */
+   if (perf_query_pool && device->physical->perf->oag_global_enable)
+      anv_oag_resolve_all_pools(device);
+
+   /* The OA stream is opened against a single queue, but any queue of a
+    * perf-capable family may legally submit performance queries, so a
+    * mismatch is not a reason to lose an otherwise valid device. With no
+    * stream open at all (INTEL_DEBUG=no-oaconfig) there is nothing to warn
+    * about, and in OAG mode it is not even suspect: the stream is global and
+    * the metric-set reconfiguration targets the submitting queue's exec
+    * queue.
+    */
+   if (perf_query_pool && device->perf_queue &&
+       device->perf_queue != queue &&
+       !device->physical->perf->oag_global_enable) {
+      debug_warn_once("Mismatch between the queue the OA stream was opened "
+                      "against and the queue the performance query is "
+                      "executed on.");
+   }
 
    result =
       device->kmd_backend->queue_exec_locked(
@@ -1520,7 +1527,17 @@ anv_queue_submit_cmd_buffers_locked(struct anv_queue *queue,
 {
    VkResult result;
 
-   if (submit->command_buffer_count == 0) {
+   /* Filter out empty command buffers */
+   uint32_t cmd_buffer_count = 0;
+   STACK_ARRAY(struct anv_cmd_buffer *, cmd_buffers, submit->command_buffer_count);
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      struct anv_cmd_buffer *cmd_buffer = (void *)submit->command_buffers[i];
+      if (!list_is_empty(&cmd_buffer->batch_bos)) {
+         cmd_buffers[cmd_buffer_count++] = cmd_buffer;
+      }
+   }
+
+   if (cmd_buffer_count == 0) {
       result = anv_queue_exec_locked(queue, submit->wait_count, submit->waits,
                                      0 /* cmd_buffer_count */,
                                      NULL /* cmd_buffers */,
@@ -1531,12 +1548,8 @@ anv_queue_submit_cmd_buffers_locked(struct anv_queue *queue,
       if (result != VK_SUCCESS)
          goto fail;
    } else {
-      /* Everything's easier if we don't have to bother with container_of() */
-      STATIC_ASSERT(offsetof(struct anv_cmd_buffer, vk) == 0);
-      struct vk_command_buffer **vk_cmd_buffers = submit->command_buffers;
-      struct anv_cmd_buffer **cmd_buffers = (void *)vk_cmd_buffers;
       uint32_t start = 0;
-      uint32_t end = submit->command_buffer_count;
+      uint32_t end = cmd_buffer_count;
       struct anv_query_pool *perf_query_pool =
          cmd_buffers[start]->perf_query_pool;
       for (uint32_t n = 0; n < end; n++) {
@@ -1578,6 +1591,7 @@ anv_queue_submit_cmd_buffers_locked(struct anv_queue *queue,
    }
 
  fail:
+   STACK_ARRAY_FINISH(cmd_buffers);
    return result;
 }
 
@@ -1627,6 +1641,9 @@ anv_queue_submit(struct vk_queue *vk_queue,
       return VK_SUCCESS;
    }
 
+   /* Assigns queue->ds.submission_id, used by the utrace flush below. */
+   uint64_t start_ts = intel_ds_begin_submit(&queue->ds);
+
    /* Flush the trace points first before taking the lock as the flushing
     * might try to take that same lock.
     */
@@ -1639,17 +1656,22 @@ anv_queue_submit(struct vk_queue *vk_queue,
    if (result != VK_SUCCESS)
       return result;
 
-   uint64_t start_ts = intel_ds_begin_submit(&queue->ds);
+   if (device->physical->perf && device->physical->perf->use_metrics_library && queue->metrics_library_configuration) {
+      if (!intel_perf_metrics_library_activate_configuration(device->physical->perf,
+                                                             queue->metrics_library_configuration)) {
+         return VK_ERROR_UNKNOWN;
+      }
+   }
 
    if (submit->buffer_bind_count ||
        submit->image_opaque_bind_count ||
        submit->image_bind_count) {
       result = anv_queue_submit_sparse_bind(queue, submit);
    } else {
-      pthread_mutex_lock(&device->mutex);
+      simple_mtx_lock(&device->mutex);
       result = anv_queue_submit_cmd_buffers_locked(queue, submit,
                                                    utrace_submit);
-      pthread_mutex_unlock(&device->mutex);
+      simple_mtx_unlock(&device->mutex);
    }
 
    intel_ds_end_submit(&queue->ds, start_ts);
@@ -1739,6 +1761,7 @@ anv_async_submit_init(struct anv_async_submit *submit,
       return result;
 
    submit->batch = (struct anv_batch) {
+      .devinfo = device->info,
       .alloc = &device->vk.alloc,
       .relocs = &submit->relocs,
       .user_data = submit,

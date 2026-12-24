@@ -9,6 +9,8 @@
 
 #include "tu_queue.h"
 
+#include <inttypes.h>
+
 #include "vk_util.h"
 
 #include "tu_buffer.h"
@@ -109,7 +111,7 @@ get_vis_stream_patchpoint_cs(struct tu_cmd_buffer *cmd,
    util_dynarray_foreach (&cmd->vis_stream_cs_bos,
                           struct tu_vis_stream_patchpoint_cs,
                           patchpoint_cs) {
-      uint32_t *fence = (uint32_t *)patchpoint_cs->fence_bo.bo->map;
+      uint32_t *fence = static_cast<uint32_t *>(tu_suballoc_bo_map(&patchpoint_cs->fence_bo));
       if (*fence == 1) {
          *fence = 0;
          tu_cs_init_suballoc(cs, cmd->device, &patchpoint_cs->cs_bo);
@@ -286,6 +288,7 @@ resolve_vis_stream_patchpoints(struct tu_queue *queue,
 
          struct tu_cs_entry entry = tu_cs_end_sub_stream(&cs, &sub_cs);
          submit_add_entries(queue->device, submit, dump_cmds, &entry, 1);
+         tu_cs_finish(&cs);
       }
 
       render_pass_idx += cmd_buffers[i]->state.tile_render_pass_count;
@@ -342,7 +345,7 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    struct tu_queue *queue = list_entry(_queue, struct tu_queue, vk);
    struct tu_device *device = queue->device;
 
-   pthread_mutex_lock(&device->submit_mutex);
+   mtx_lock(&device->submit_mutex);
 
    void *submit = tu_submit_create(device);
    if (!submit)
@@ -395,14 +398,14 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                       NULL);
 
    if (result != VK_SUCCESS) {
-      pthread_mutex_unlock(&device->submit_mutex);
+      mtx_unlock(&device->submit_mutex);
       goto out;
    }
 
    device->submit_count++;
 
-   pthread_mutex_unlock(&device->submit_mutex);
-   pthread_cond_broadcast(&queue->device->timeline_cond);
+   mtx_unlock(&device->submit_mutex);
+   u_cnd_monotonic_broadcast(&queue->device->timeline_cond);
 
 out:
    tu_submit_finish(device, submit);
@@ -433,10 +436,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    if (TU_DEBUG(LOG_SKIP_GMEM_OPS))
       tu_dbg_log_gmem_load_store_skips(device);
 
-   pthread_mutex_lock(&device->submit_mutex);
+   mtx_lock(&device->submit_mutex);
 
    struct tu_cmd_buffer **cmd_buffers =
-      (struct tu_cmd_buffer **) vk_submit->command_buffers;
+      reinterpret_cast<struct tu_cmd_buffer **>(vk_submit->command_buffers);
    uint32_t cmdbuf_count = vk_submit->command_buffer_count;
 
    VkResult result =
@@ -527,7 +530,12 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
          uint32_t buf[3] = { iova, bo->size, iova >> 32 };
          fd_rd_output_write_section(rd_output, RD_GPUADDR, buf, 12);
          if (bo->dump || FD_RD_DUMP(FULL)) {
-            tu_bo_map(device, bo, NULL); /* note: this would need locking to be safe */
+            const VkResult result = tu_bo_map(device, bo, NULL); /* note: this would need locking to be safe */
+            if (result != VK_SUCCESS) {
+               mesa_loge("FD_RD_DUMP: failed to map BO '%s' (iova 0x%" PRIx64 ", size %" PRIu64 "): %d",
+                         bo->name ? bo->name : "<unnamed>", iova, bo->size, result);
+               continue;
+            }
             fd_rd_output_write_section(rd_output, RD_BUFFER_CONTENTS, bo->map, bo->size);
          }
       }
@@ -559,7 +567,7 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                       u_trace_submission_data);
 
    if (result != VK_SUCCESS) {
-      pthread_mutex_unlock(&device->submit_mutex);
+      mtx_unlock(&device->submit_mutex);
       goto out;
    }
 
@@ -588,8 +596,8 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    device->submit_count++;
 
-   pthread_mutex_unlock(&device->submit_mutex);
-   pthread_cond_broadcast(&queue->device->timeline_cond);
+   mtx_unlock(&device->submit_mutex);
+   u_cnd_monotonic_broadcast(&queue->device->timeline_cond);
 
    u_trace_context_process(&device->trace_context, false);
 
@@ -597,7 +605,7 @@ out:
    tu_submit_finish(device, submit);
 
 fail_create_submit:
-   if (cmd_buffers != (struct tu_cmd_buffer **) vk_submit->command_buffers)
+   if (cmd_buffers != reinterpret_cast<struct tu_cmd_buffer **>(vk_submit->command_buffers))
       vk_free(&queue->device->vk.alloc, cmd_buffers);
 
    return result;

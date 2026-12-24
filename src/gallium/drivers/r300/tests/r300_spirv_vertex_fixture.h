@@ -172,7 +172,6 @@ r300_spirv_fixture_prepare_vertex(
    NIR_PASS(_, nir, nir_opt_deref);
    nir_remove_non_cmat_call_entrypoints(nir);
    NIR_PASS(_, nir, nir_lower_variable_initializers, ~0);
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_per_member_structs);
    NIR_PASS(_, nir, nir_remove_dead_variables,
             nir_var_shader_in | nir_var_shader_out | nir_var_system_value,

@@ -1,6 +1,6 @@
 [wrap-file]
 directory = zerocopy-0.8.48
-source_url = https://crates.io/api/v1/crates/zerocopy/0.8.48/download
+source_url = https://static.crates.io/crates/zerocopy/0.8.48/download
 source_filename = zerocopy-0.8.48.tar.gz
 source_hash = eed437bf9d6692032087e337407a86f04cd8d6a16a37199ed57949d415bd68e9
 patch_directory = zerocopy-0.8-rs

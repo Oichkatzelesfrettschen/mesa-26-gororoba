@@ -39,7 +39,6 @@
 #include "gallium/drivers/r600/sfn/sfn_assembler.h"
 #include "gallium/drivers/r600/sfn/sfn_memorypool.h"
 #include "gallium/drivers/r600/sfn/sfn_nir.h"
-#include "gallium/include/pipe/p_shader_tokens.h"
 #include "gallium/include/pipe/p_state.h"
 #include "util/u_math.h"
 #include "amd_family.h"
@@ -53,7 +52,7 @@
 #include <cstring>
 
 
-/* ---------------------------------------------------------------------------
+/*
  * TERAKAN_DEBUG=shaders / TERAKAN_DEBUG=perf
  *
  * After r600_bytecode_build the linked-list CF/ALU structure is still intact.
@@ -64,7 +63,6 @@
  *
  * Activated via TERAKAN_DEBUG_SHADERS (always) or TERAKAN_DEBUG_PERF
  * (only when utilisation falls below TERAKAN_VLIW_WARN_THRESHOLD).
- * ---------------------------------------------------------------------------
  */
 
 #define TERAKAN_VLIW_SLOTS_MAX 5
@@ -178,7 +176,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    r600_lower_and_optimize_nir(nir, key, gfx_level, &so_info, true);
 
-   /* -------------------------------------------------------------------
+   /*
     * Post-SFN iterative convergence loop.
     *
     * r600_lower_and_optimize_nir runs SFN's own optimize_once loop and
@@ -199,7 +197,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
     *    for VLIW5 bundle packing.  SFN's C4 packer relies on explicit
     *    vector dependency graphs to fill X,Y,Z,W slots efficiently;
     *    scalarized ops force costly heuristic reconstruction.
-    * ------------------------------------------------------------------- */
+    */
    {
       bool opt_progress;
       do {
@@ -286,7 +284,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
 
    sfn_shader->get_shader_info(&shader->shader);
    /* Pre-applied during binding lowering. */
-   shader->shader.rat_base = 0;
+   shader->shader.dynamic.rat_base = 0;
 
    /* All Terakan-supported chips (CHIP_CEDAR through CHIP_ARUBA) are EVERGREEN or CAYMAN,
     * both of which have compressed MSAA texturing (mirrors r600_pipe.c line 715-718).
@@ -350,7 +348,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
       fflush(stderr);
    }
 
-   /* --- TERAKAN_DEBUG: ISA + VLIW analysis (linked list still valid here) --- */
+   /* TERAKAN_DEBUG: ISA + VLIW analysis (linked list still valid here) */
    {
       struct terakan_physical_device const * const phys_dev =
          terakan_device_physical_device(device);
@@ -499,23 +497,23 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
             interpolator_count = MAX2(input.lds_pos + 1, interpolator_count);
             shader->static_state.stage.ps.spi_ps_input_cntl[input.lds_pos] =
                S_028644_SEMANTIC(input.spi_sid) |
-               S_028644_FLAT_SHADE(input.interpolate == TGSI_INTERPOLATE_CONSTANT) |
+               S_028644_FLAT_SHADE(input.interpolate == INTERP_MODE_FLAT) |
                S_028644_PT_SPRITE_TEX(input.varying_slot == VARYING_SLOT_PNTC);
-            bool const interpolator_is_linear = input.interpolate == TGSI_INTERPOLATE_LINEAR;
-            if (interpolator_is_linear || input.interpolate == TGSI_INTERPOLATE_PERSPECTIVE ||
-                input.interpolate == TGSI_INTERPOLATE_COLOR) {
+            bool const interpolator_is_linear = input.interpolate == INTERP_MODE_NOPERSPECTIVE;
+            if (interpolator_is_linear || input.interpolate == INTERP_MODE_NONE ||
+                input.interpolate == INTERP_MODE_SMOOTH) {
                switch (input.interpolate_location) {
-               case TGSI_INTERPOLATE_LOC_CENTER:
+               case R600_INTERP_LOC_CENTER:
                   shader->static_state.stage.ps.spi_baryc_cntl |= interpolator_is_linear
                                                                      ? S_0286E0_LINEAR_CENTER_ENA(1)
                                                                      : S_0286E0_PERSP_CENTER_ENA(1);
                   break;
-               case TGSI_INTERPOLATE_LOC_CENTROID:
+               case R600_INTERP_LOC_CENTROID:
                   shader->static_state.stage.ps.spi_baryc_cntl |=
                      interpolator_is_linear ? S_0286E0_LINEAR_CENTROID_ENA(1)
                                             : S_0286E0_PERSP_CENTROID_ENA(1);
                   break;
-               case TGSI_INTERPOLATE_LOC_SAMPLE:
+               case R600_INTERP_LOC_SAMPLE:
                   shader->static_state.stage.ps.spi_baryc_cntl |= interpolator_is_linear
                                                                      ? S_0286E0_LINEAR_SAMPLE_ENA(1)
                                                                      : S_0286E0_PERSP_SAMPLE_ENA(1);
@@ -544,15 +542,18 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
          shader->static_state.stage.ps.spi_ps_in_control[0] |=
             S_0286CC_POSITION_ENA(1) |
             S_0286CC_POSITION_CENTROID(position_input->interpolate_location ==
-                                       TGSI_INTERPOLATE_LOC_CENTROID) |
+                                       R600_INTERP_LOC_CENTROID) |
             S_0286CC_POSITION_SAMPLE(position_input->interpolate_location ==
-                                     TGSI_INTERPOLATE_LOC_SAMPLE) |
+                                     R600_INTERP_LOC_SAMPLE) |
             S_0286CC_POSITION_ADDR(position_input->gpr);
       }
       shader->static_state.stage.ps.spi_ps_in_control[1] = 0;
       if (face_and_sample_mask_gpr != UINT32_MAX) {
          shader->static_state.stage.ps.spi_ps_in_control[1] |=
-            S_0286D0_FRONT_FACE_ENA(1) | S_0286D0_FRONT_FACE_ADDR(face_and_sample_mask_gpr);
+            S_0286D0_FRONT_FACE_ENA(1) |
+            /* The shader reads the front face as a 32-bit NIR boolean. */
+            S_0286D0_FRONT_FACE_ALL_BITS(1) |
+            S_0286D0_FRONT_FACE_ADDR(face_and_sample_mask_gpr);
       }
       if (sample_id_gpr != UINT32_MAX) {
          shader->static_state.stage.ps.spi_ps_in_control[1] |=

@@ -9,10 +9,9 @@
 #include "tu_query_pool.h"
 #include "perfcntrs/freedreno_perfcntr.h"
 
-#include <fcntl.h>
-
 #include "nir/nir_builder.h"
 #include "util/os_time.h"
+#include "util/ralloc.h"
 #include "vk_acceleration_structure.h"
 #include "vk_util.h"
 
@@ -26,7 +25,7 @@
 
 #define NSEC_PER_SEC 1000000000ull
 #define WAIT_TIMEOUT 5
-#define __COUNTER_REG(CHIP, name) __RBBM_PIPESTAT_ ## name <CHIP>({}).reg
+#define __COUNTER_REG(CHIP, name) __RBBM_PIPESTAT_ ## name <CHIP>({})
 #define COUNTER_REG(name) __COUNTER_REG(CHIP, name)
 
 /* Note: gen8 changes the order of the pipestat regs, but in either case
@@ -38,13 +37,13 @@
  * Depending on how/if they shuffle around in the future, we might need
  * to shift to reading them individually, like gallium does.
  */
-#define STAT_COUNT ((__COUNTER_REG(A6XX, CSINVOCATIONS) - __COUNTER_REG(A6XX, IAVERTICES)) / 2 + 1)
+#define STAT_COUNT ((__COUNTER_REG(A6XX, CSINVOCATIONS).reg - __COUNTER_REG(A6XX, IAVERTICES).reg) / 2 + 1)
 
-struct PACKED query_slot {
-   uint64_t available;
-};
+struct alignas(8) query_slot {
+   alignas(8) uint64_t available;
+} PACKED;
 
-struct PACKED occlusion_query_slot {
+struct alignas(8) occlusion_query_slot {
    struct query_slot common;
    uint64_t _padding0;
 
@@ -52,26 +51,26 @@ struct PACKED occlusion_query_slot {
    uint64_t result;
    uint64_t end;
    uint64_t _padding1;
-};
+} PACKED;
 
-struct PACKED timestamp_query_slot {
+struct alignas(8) timestamp_query_slot {
    struct query_slot common;
    uint64_t result;
-};
+} PACKED;
 
-struct PACKED primitive_slot_value {
+struct alignas(8) primitive_slot_value {
    uint64_t values[2];
-};
+} PACKED;
 
-struct PACKED pipeline_stat_query_slot {
+struct alignas(8) pipeline_stat_query_slot {
    struct query_slot common;
    uint64_t results[STAT_COUNT];
 
    uint64_t begin[STAT_COUNT];
    uint64_t end[STAT_COUNT];
-};
+} PACKED;
 
-struct PACKED primitive_query_slot {
+struct alignas(8) primitive_query_slot {
    struct query_slot common;
    /* The result of transform feedback queries is two integer values:
     *   results[0] is the count of primitives written,
@@ -85,41 +84,43 @@ struct PACKED primitive_query_slot {
 
    struct primitive_slot_value begin[4];
    struct primitive_slot_value end[4];
-};
+} PACKED;
 
-struct PACKED perfcntr_query_slot {
+struct alignas(8) perfcntr_query_slot {
    uint64_t result;
    uint64_t begin;
    uint64_t end;
-};
+} PACKED;
 
-struct PACKED perf_query_raw_slot {
+struct alignas(8) perf_query_raw_slot {
    struct query_slot common;
    struct perfcntr_query_slot perfcntr;
-};
+} PACKED;
 
-struct PACKED primitives_generated_query_slot {
+struct alignas(8) primitives_generated_query_slot {
    struct query_slot common;
    uint64_t result;
    uint64_t begin;
    uint64_t end;
-};
+} PACKED;
 
-struct PACKED accel_struct_slot {
+struct alignas(8) accel_struct_slot {
    struct query_slot common;
    uint64_t result;
-};
+} PACKED;
 
 /* Returns the IOVA or mapped address of a given uint64_t field
  * in a given slot of a query pool. */
 #define query_iova(type, pool, query, field)                               \
    pool->bo->iova + pool->query_stride * (query) + offsetof(type, field)
 #define query_addr(type, pool, query, field)                               \
-   (uint64_t *) ((char *) pool->bo->map + pool->query_stride * (query) +   \
+   reinterpret_cast<uint64_t *>(static_cast<char *>(pool->bo->map) + pool->query_stride * (query) +   \
                  offsetof(type, field))
 
 #define occlusion_query_iova(pool, query, field)                           \
    query_iova(struct occlusion_query_slot, pool, query, field)
+#define occlusion_query_slot_iova(pool, query)                             \
+   (pool->bo->iova + pool->query_stride * (query))
 #define occlusion_query_addr(pool, query, field)                           \
    query_addr(struct occlusion_query_slot, pool, query, field)
 
@@ -146,7 +147,7 @@ struct PACKED accel_struct_slot {
    offsetof(struct perfcntr_query_slot, field)
 
 #define perf_query_derived_perfcntr_addr(pool, query, field, i)            \
-   (uint64_t *) ((char *) pool->bo->map + pool->query_stride * (query) +   \
+   reinterpret_cast<uint64_t *>(static_cast<char *>(pool->bo->map) + pool->query_stride * (query) +   \
                  sizeof(struct query_slot) +                               \
                  sizeof(uint64_t) * pool->perf_query.derived.counter_index_count + \
                  sizeof(struct perfcntr_query_slot) * (i) +                \
@@ -163,10 +164,10 @@ struct PACKED accel_struct_slot {
    sizeof(struct query_slot) + sizeof(type) * (i)
 
 #define query_result_addr(pool, query, type, i)                            \
-   (uint64_t *) ((char *) pool->bo->map + pool->query_stride * (query) +   \
+   reinterpret_cast<uint64_t *>(static_cast<char *>(pool->bo->map) + pool->query_stride * (query) +   \
                  sizeof(struct query_slot) + sizeof(type) * (i))
 
-#define query_is_available(slot) slot->available
+#define query_is_available(slot) p_atomic_read(&slot->available)
 
 static const VkPerformanceCounterUnitKHR
 fd_perfcntr_type_to_vk_unit[] = {
@@ -213,8 +214,8 @@ fd_perfcntr_type_to_vk_storage[] = {
 static struct query_slot *
 slot_address(struct tu_query_pool *pool, uint32_t query)
 {
-   return (struct query_slot *) ((char *) pool->bo->map +
-                                 query * pool->query_stride);
+   return reinterpret_cast<struct query_slot *>(static_cast<char *>(pool->bo->map) +
+                                                query * pool->query_stride);
 }
 
 static bool
@@ -231,6 +232,15 @@ is_perf_query_derived(struct tu_query_pool *pool)
           pool->perf_query_type == TU_PERF_QUERY_TYPE_DERIVED;
 }
 
+static bool
+raw_perfcntr_group_is_exposed(const struct fd_perfcntr_group *group)
+{
+   /* Doesn't make sense to expose BV counters in perfcraw queries since they correspond
+    * to the work that is done in parallel to measured commands.
+    */
+   return strncmp(group->name, "BV_", 3) != 0;
+}
+
 static void
 perfcntr_index(const struct fd_perfcntr_group *group, uint32_t group_count,
                uint32_t index, uint32_t *gid, uint32_t *cid)
@@ -239,6 +249,9 @@ perfcntr_index(const struct fd_perfcntr_group *group, uint32_t group_count,
    uint32_t i;
 
    for (i = 0; i < group_count; i++) {
+      if (!raw_perfcntr_group_is_exposed(&group[i]))
+         continue;
+
       if (group[i].num_countables > index) {
          *gid = i;
          *cid = index;
@@ -253,9 +266,28 @@ perfcntr_index(const struct fd_perfcntr_group *group, uint32_t group_count,
 static int
 compare_perfcntr_pass(const void *a, const void *b)
 {
-   return ((struct tu_perf_query_raw_data *)a)->pass -
-          ((struct tu_perf_query_raw_data *)b)->pass;
+   return static_cast<const struct tu_perf_query_raw_data *>(a)->pass -
+          static_cast<const struct tu_perf_query_raw_data *>(b)->pass;
 }
+
+static uint32_t
+perfcntr_query_capacity(const struct fd_perfcntr_group *group)
+{
+   /* Keep raw perf queries off the CP slots reserved by autotune latency optimization.
+    * TODO: This should be handled in a better way, but we need this info at
+    *       GetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR where we have only physical device.
+    */
+   uint32_t autotune_counters = strcmp(group->name, "CP") == 0 ? 2 : 0;
+
+   return group->num_counters -
+          MIN2(group->num_counters, autotune_counters);
+}
+
+struct perfcntr_query_group_state {
+   uint32_t next_counter;
+   uint32_t pass;
+   const struct fd_perfcntr_counter **counters;
+};
 
 static void
 tu_query_pool_destroy(struct tu_device *device, struct tu_query_pool *pool,
@@ -264,8 +296,11 @@ tu_query_pool_destroy(struct tu_device *device, struct tu_query_pool *pool,
    if (is_perf_query_raw(pool)) {
       struct tu_perf_query_raw *perf_query = &pool->perf_query.raw;
 
-      for (uint32_t i = 0; i < perf_query->counter_index_count; i++)
-         fd_perfcntr_release(device->perfcntrs, perf_query->data[i].counter);
+      for (uint32_t i = 0; i < perf_query->counter_index_count; i++) {
+         /* Later passes alias the physical registers reserved by pass 0. */
+         if (perf_query->data[i].pass == 0)
+            fd_perfcntr_release(device->perfcntrs, perf_query->data[i].counter);
+      }
    } else if (is_perf_query_raw(pool)) {
       struct tu_perf_query_derived *perf_query = &pool->perf_query.derived;
       struct fd_derived_counter_collection *collection = perf_query->collection;
@@ -345,9 +380,9 @@ tu_CreateQueryPool(VkDevice _device,
       UNREACHABLE("Invalid query type");
    }
 
-   struct tu_query_pool *pool = (struct tu_query_pool *)
+   struct tu_query_pool *pool = static_cast<struct tu_query_pool *>(
          vk_query_pool_create(&device->vk, pCreateInfo,
-                              pAllocator, pool_size);
+                              pAllocator, pool_size));
    if (!pool)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -359,6 +394,12 @@ tu_CreateQueryPool(VkDevice _device,
                                             &perf_query->perf_group_count);
 
       perf_query->counter_index_count = perf_query_info->counterIndexCount;
+      struct perfcntr_query_group_state *group_state =
+         rzalloc_array(NULL, struct perfcntr_query_group_state, perf_query->perf_group_count);
+      for (uint32_t i = 0; i < perf_query->perf_group_count; i++) {
+         group_state[i].counters = rzalloc_array(group_state, const struct fd_perfcntr_counter *,
+                                                 perfcntr_query_capacity(&perf_query->perf_group[i]));
+      }
 
       for (uint32_t i = 0; i < perf_query->counter_index_count; i++) {
          uint32_t gid = 0, cid = 0;
@@ -370,12 +411,28 @@ tu_CreateQueryPool(VkDevice _device,
 
          const struct fd_perfcntr_group *group = &perf_query->perf_group[gid];
          const struct fd_perfcntr_countable *countable = &group->countables[cid];
+         uint32_t available_counters = perfcntr_query_capacity(group);
 
          perf_query->data[i].countable = countable;
-         perf_query->data[i].counter =
-            fd_perfcntr_reserve(device->perfcntrs, group, countable);
+
+         struct perfcntr_query_group_state &state = group_state[gid];
+         if (state.next_counter == available_counters) {
+            state.next_counter = 0;
+            state.pass++;
+         }
+
+         const uint32_t counter_idx = state.next_counter++;
+
+         perf_query->data[i].pass = state.pass;
+         if (state.pass == 0) {
+            state.counters[counter_idx] =
+               fd_perfcntr_reserve(device->perfcntrs, group, NULL);
+         }
+
+         perf_query->data[i].counter = state.counters[counter_idx];
 
          if (!perf_query->data[i].counter) {
+            ralloc_free(group_state);
             tu_query_pool_destroy(device, pool, pAllocator);
             return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT, "No raw perf counters available in group %s",
                              group->name);
@@ -388,6 +445,7 @@ tu_CreateQueryPool(VkDevice _device,
       qsort(perf_query->data, perf_query->counter_index_count,
             sizeof(perf_query->data[0]),
             compare_perfcntr_pass);
+      ralloc_free(group_state);
    }
 
    if (is_perf_query_derived(pool)) {
@@ -484,7 +542,7 @@ statistics_index(uint32_t *statistics)
    uint32_t stat;
    stat = u_bit_scan(statistics);
 
-#define COUNTER_OFFSET(name) ((COUNTER_REG(name) - COUNTER_REG(IAVERTICES)) / 2)
+#define COUNTER_OFFSET(name) ((COUNTER_REG(name).reg - COUNTER_REG(IAVERTICES).reg) / 2)
 
    switch (1 << stat) {
    case VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT:
@@ -581,9 +639,9 @@ write_query_value_cpu(char *base,
                       VkQueryResultFlags flags)
 {
    if (flags & VK_QUERY_RESULT_64_BIT) {
-      *(uint64_t*)(base + (offset * sizeof(uint64_t))) = *query_value_address;
+      *reinterpret_cast<uint64_t*>(base + (offset * sizeof(uint64_t))) = *query_value_address;
    } else {
-      *(uint32_t*)(base + (offset * sizeof(uint32_t))) = *query_value_address;
+      *reinterpret_cast<uint32_t*>(base + (offset * sizeof(uint32_t))) = *query_value_address;
    }
 }
 
@@ -593,26 +651,26 @@ write_performance_query_value_cpu(char *base,
                                   VkPerformanceCounterStorageKHR storage,
                                   uint64_t *query_value_address)
 {
-   VkPerformanceCounterResultKHR *result = &((VkPerformanceCounterResultKHR *)base)[offset];
+   VkPerformanceCounterResultKHR *result = &reinterpret_cast<VkPerformanceCounterResultKHR *>(base)[offset];
 
    switch (storage) {
    case VK_PERFORMANCE_COUNTER_STORAGE_INT32_KHR:
-      result->int32 = *((int32_t *)query_value_address);
+      result->int32 = *reinterpret_cast<int32_t *>(query_value_address);
       break;
    case VK_PERFORMANCE_COUNTER_STORAGE_INT64_KHR:
-      result->int64 = *((int64_t *)query_value_address);
+      result->int64 = *reinterpret_cast<int64_t *>(query_value_address);
       break;
    case VK_PERFORMANCE_COUNTER_STORAGE_UINT32_KHR:
-      result->uint32 = *((uint32_t *)query_value_address);
+      result->uint32 = *reinterpret_cast<uint32_t *>(query_value_address);
       break;
    case VK_PERFORMANCE_COUNTER_STORAGE_UINT64_KHR:
-      result->uint64 = *((uint64_t *)query_value_address);
+      result->uint64 = *query_value_address;
       break;
    case VK_PERFORMANCE_COUNTER_STORAGE_FLOAT32_KHR:
-      result->float32 = *((float *)query_value_address);
+      result->float32 = *reinterpret_cast<float *>(query_value_address);
       break;
    case VK_PERFORMANCE_COUNTER_STORAGE_FLOAT64_KHR:
-      result->float64 = *((double *)query_value_address);
+      result->float64 = *reinterpret_cast<double *>(query_value_address);
       break;
    }
 }
@@ -628,7 +686,7 @@ get_query_pool_results(struct tu_device *device,
                        VkDeviceSize stride,
                        VkQueryResultFlags flags)
 {
-   char *result_base = (char *) pData;
+   char *result_base = static_cast<char *>(pData);
    VkResult result = VK_SUCCESS;
    for (uint32_t i = 0; i < queryCount; i++) {
       uint32_t query = firstQuery + i;
@@ -800,9 +858,6 @@ emit_copy_query_pool_results(struct tu_cmd_buffer *cmdbuf,
                              VkDeviceSize stride,
                              VkQueryResultFlags flags)
 {
-   /* Flush cache for the buffer to copy to. */
-   tu_emit_cache_flush<CHIP>(cmdbuf);
-
    /* From the Vulkan 1.1.130 spec:
     *
     *    vkCmdCopyQueryPoolResults is guaranteed to see the effect of previous
@@ -812,7 +867,12 @@ emit_copy_query_pool_results(struct tu_cmd_buffer *cmdbuf,
     * To ensure that previous writes to the available bit are coherent, first
     * wait for all writes to complete.
     */
-   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   cmdbuf->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_MEM_WRITES |
+                                     /* For CP_COND_EXEC */
+                                     TU_CMD_FLAG_WAIT_FOR_ME;
+
+   /* Flush cache for the buffer to copy to. */
+   tu_emit_cache_flush<CHIP>(cmdbuf);
 
    for (uint32_t i = 0; i < queryCount; i++) {
       uint32_t query = firstQuery + i;
@@ -884,6 +944,9 @@ emit_copy_query_pool_results(struct tu_cmd_buffer *cmdbuf,
                               result_count /* offset */, flags);
       }
    }
+
+   /* Make sure the result of this copy is visible to others. */
+   tu_flush_for_access<CHIP>(cmdbuf->device, &cmdbuf->state.cache, TU_ACCESS_CP_WRITE, TU_ACCESS_NONE);
 }
 
 template <chip CHIP>
@@ -924,22 +987,15 @@ tu_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
 }
 TU_GENX(tu_CmdCopyQueryPoolResults);
 
-template <chip CHIP>
+template <chip CHIP, typename ResetIova>
 static void
-emit_reset_query_pool(struct tu_cmd_buffer *cmdbuf,
-                      struct tu_query_pool *pool,
-                      uint32_t firstQuery,
-                      uint32_t queryCount)
+reset_query_pool(struct tu_query_pool *pool, uint32_t firstQuery, uint32_t queryCount, ResetIova reset_iova)
 {
-   struct tu_cs *cs = &cmdbuf->cs;
-
    for (uint32_t i = 0; i < queryCount; i++) {
       uint32_t query = firstQuery + i;
       uint32_t statistics = pool->vk.pipeline_statistics;
 
-      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
-      tu_cs_emit_qw(cs, query_available_iova(pool, query));
-      tu_cs_emit_qw(cs, 0x0);
+      reset_iova(query_available_iova(pool, query));
 
       for (uint32_t k = 0; k < get_result_count(pool); k++) {
          uint64_t result_iova;
@@ -957,9 +1013,7 @@ emit_reset_query_pool(struct tu_cmd_buffer *cmdbuf,
             result_iova = query_result_iova(pool, query, uint64_t, k);
          }
 
-         tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
-         tu_cs_emit_qw(cs, result_iova);
-         tu_cs_emit_qw(cs, 0x0);
+         reset_iova(result_iova);
       }
 
       if (is_perf_query_derived(pool)) {
@@ -970,13 +1024,31 @@ emit_reset_query_pool(struct tu_cmd_buffer *cmdbuf,
 
          for (uint32_t j = 0; j < perf_query->collection->num_enabled_perfcntrs; ++j) {
             uint64_t perfcntr_result_iova = perf_query_derived_perfcntr_iova(pool, query, result, j);
-            tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
-            tu_cs_emit_qw(cs, perfcntr_result_iova);
-            tu_cs_emit_qw(cs, 0x00);
+            reset_iova(perfcntr_result_iova);
          }
       }
    }
+}
 
+template <chip CHIP>
+static void
+emit_reset_query_pool(struct tu_cmd_buffer *cmdbuf, struct tu_query_pool *pool, uint32_t firstQuery, uint32_t queryCount)
+{
+   struct tu_cs *cs = &cmdbuf->cs;
+
+   /* The result and availability of a previous occlusion query are written
+    * asynchronously by ZPASS_DONE and RB_DONE_TS, make sure they have landed.
+    */
+   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION &&
+       cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
+      tu7_wait_for_rb_done(cs, CP_SET_THREAD_BR, true);
+   }
+
+   reset_query_pool<CHIP>(pool, firstQuery, queryCount, [cs](uint64_t result_iova) {
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+      tu_cs_emit_qw(cs, result_iova);
+      tu_cs_emit_qw(cs, 0x0);
+   });
 }
 
 template <chip CHIP>
@@ -1008,6 +1080,7 @@ tu_CmdResetQueryPool(VkCommandBuffer commandBuffer,
 }
 TU_GENX(tu_CmdResetQueryPool);
 
+template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_ResetQueryPool(VkDevice device,
                   VkQueryPool queryPool,
@@ -1016,37 +1089,53 @@ tu_ResetQueryPool(VkDevice device,
 {
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
 
-   for (uint32_t i = 0; i < queryCount; i++) {
-      struct query_slot *slot = slot_address(pool, i + firstQuery);
-      slot->available = 0;
+   reset_query_pool<CHIP>(pool, firstQuery, queryCount, [pool](uint64_t result_iova) {
+      uint64_t *result = reinterpret_cast<uint64_t *>(static_cast<char *>(pool->bo->map) +
+                                                      result_iova - pool->bo->iova);
+      *result = 0;
+   });
+}
+TU_GENX(tu_ResetQueryPool);
 
-      for (uint32_t k = 0; k < get_result_count(pool); k++) {
-         uint64_t *res;
+/* Resume counting samples into the occlusion query slot at slot_iova: the
+ * begin half of a ZPASS_DONE event pair, which emit_occlusion_query_pause()
+ * closes and adds to the slot's result. The pair is emitted around draws that
+ * run on one tile at a time (draw_cs, or each tile's call of it), so each
+ * tile's samples are added on their own.
+ */
+template <chip CHIP>
+static void
+emit_occlusion_query_resume(struct tu_cmd_buffer *cmdbuf,
+                            struct tu_cs *cs,
+                            uint64_t slot_iova)
+{
+   uint64_t begin_iova = slot_iova + offsetof(struct occlusion_query_slot, begin);
 
-         if (is_perf_query_raw(pool)) {
-            res = query_result_addr(pool, i + firstQuery,
-                                    struct perfcntr_query_slot, k);
-         } else if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION) {
-            assert(k == 0);
-            res = occlusion_query_addr(pool, i + firstQuery, result);
-         } else {
-            res = query_result_addr(pool, i + firstQuery, uint64_t, k);
-         }
+   tu_cs_emit_regs(cs,
+                   A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
 
-         *res = 0;
+   if (!cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
+      tu_cs_emit_regs(cs,
+                        A6XX_RB_SAMPLE_COUNTER_BASE(.qword = begin_iova));
+      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
+      tu_cs_emit(cs, ZPASS_DONE);
+      if (CHIP == A7XX) {
+         /* Copied from blob's cmdstream, not sure why it is done. */
+         tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
+         tu_cs_emit(cs, CCU_CLEAN_DEPTH);
       }
+   } else {
+      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
+      tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = ZPASS_DONE,
+                                       .write_sample_count = true).value);
+      tu_cs_emit_qw(cs, begin_iova);
 
-      if (is_perf_query_derived(pool)) {
-         /* For perf queries with derived counters, we also zero out every used
-          * perfcntr's result field into which counter value deltas are accumulated.
-          */
-         struct tu_perf_query_derived *perf_query = &pool->perf_query.derived;
-
-         for (uint32_t j = 0; j < perf_query->collection->num_enabled_perfcntrs; ++j) {
-            uint64_t *perfcntr_res = perf_query_derived_perfcntr_addr(pool, i + firstQuery, result, j);
-            *perfcntr_res = 0;
-         }
-      }
+      /* ZPASS_DONE events should come in begin-end pairs. The corresponding
+       * ZPASS_DONE event will be emitted in emit_occlusion_query_pause(). We
+       * note the use of ZPASS_DONE on the state object, enabling autotuner to
+       * optimize its own events.
+       */
+      cmdbuf->state.rp.has_zpass_done_sample_count_write_in_rp = true;
    }
 }
 
@@ -1069,51 +1158,15 @@ emit_begin_occlusion_query(struct tu_cmd_buffer *cmdbuf,
     * is then run on every tile during render, so we just need to accumulate
     * sample counts in slot->result to compute the query result.
     */
-   struct tu_cs *cs = cmdbuf->state.pass ? &cmdbuf->draw_cs : &cmdbuf->cs;
    cmdbuf->state.occlusion_query_may_be_running = true;
    cmdbuf->state.dirty |= TU_CMD_DIRTY_DISABLE_FS | TU_CMD_DIRTY_LRZ;
 
-   uint64_t begin_iova = occlusion_query_iova(pool, query, begin);
-
-   tu_cs_emit_regs(cs,
-                   A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
-
-   if (!cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
-      tu_cs_emit_regs(cs,
-                        A6XX_RB_SAMPLE_COUNTER_BASE(.qword = begin_iova));
-      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
-      tu_cs_emit(cs, ZPASS_DONE);
-      if (CHIP == A7XX) {
-         /* Copied from blob's cmdstream, not sure why it is done. */
-         tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
-         tu_cs_emit(cs, CCU_CLEAN_DEPTH);
-      }
+   if (cmdbuf->state.pass) {
+      emit_occlusion_query_resume<CHIP>(cmdbuf, &cmdbuf->draw_cs,
+                                        occlusion_query_slot_iova(pool, query));
    } else {
-      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
-      tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = ZPASS_DONE,
-                                       .write_sample_count = true).value);
-      tu_cs_emit_qw(cs, begin_iova);
-
-      /* ZPASS_DONE events should come in begin-end pairs. When emitting and
-       * occlusion query outside of a renderpass, we emit a fake end event that
-       * closes the previous one since the autotuner's ZPASS_DONE use could end
-       * up causing problems. This events writes into the end field of the query
-       * slot, but it will be overwritten by events in emit_end_occlusion_query
-       * with the proper value.
-       * When inside a renderpass, the corresponding ZPASS_DONE event will be
-       * emitted in emit_end_occlusion_query. We note the use of ZPASS_DONE on
-       * the state object, enabling autotuner to optimize its own events.
-       */
-      if (!cmdbuf->state.pass) {
-         tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
-         tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = ZPASS_DONE,
-                                          .write_sample_count = true,
-                                          .sample_count_end_offset = true,
-                                          .write_accum_sample_count_diff = true).value);
-         tu_cs_emit_qw(cs, begin_iova);
-      } else {
-         cmdbuf->state.rp.has_zpass_done_sample_count_write_in_rp = true;
-      }
+      cmdbuf->state.outside_occlusion_query_pool = pool;
+      cmdbuf->state.outside_occlusion_query = query;
    }
 }
 
@@ -1179,11 +1232,10 @@ emit_begin_stat_query(struct tu_cmd_buffer *cmdbuf,
 
    emit_counter_barrier<CHIP>(cs);
 
-   tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-   tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(COUNTER_REG(IAVERTICES)) |
-                  CP_REG_TO_MEM_0_CNT(STAT_COUNT * 2) |
-                  CP_REG_TO_MEM_0_64B);
-   tu_cs_emit_qw(cs, begin_iova);
+   cs->reg_to_mem(begin_iova, COUNTER_REG(IAVERTICES), {
+      .cnt = STAT_COUNT * 2,
+      .is_64b = true,
+   });
 }
 
 template <chip CHIP>
@@ -1288,10 +1340,7 @@ emit_begin_perf_query_raw(struct tu_cmd_buffer *cmdbuf,
 
       uint64_t begin_iova = perf_query_iova(pool, query, begin, data->app_idx);
 
-      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(counter->counter_reg_lo) |
-                     CP_REG_TO_MEM_0_64B);
-      tu_cs_emit_qw(cs, begin_iova);
+      cs->reg_to_mem(begin_iova, {.reg = counter->counter_reg_lo}, {.is_64b = true});
    }
    tu_cond_exec_end(cs);
 }
@@ -1342,20 +1391,14 @@ emit_begin_perf_query_derived(struct tu_cmd_buffer *cmdbuf,
       if (i == 0 && perf_query->collection->cp_always_count_enabled)
          continue;
 
-      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(counter->counter_reg_lo) |
-                     CP_REG_TO_MEM_0_64B);
-      tu_cs_emit_qw(cs, begin_iova);
+      cs->reg_to_mem(begin_iova, {.reg = counter->counter_reg_lo}, {.is_64b = true});
    }
 
    if (perf_query->collection->cp_always_count_enabled) {
       const struct fd_perfcntr_counter *counter = perf_query->collection->enabled_perfcntrs[0].counter;
       uint64_t begin_iova = perf_query_derived_perfcntr_iova(pool, query, begin, 0);
 
-      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(counter->counter_reg_lo) |
-                     CP_REG_TO_MEM_0_64B);
-      tu_cs_emit_qw(cs, begin_iova);
+      cs->reg_to_mem(begin_iova, {.reg = counter->counter_reg_lo}, {.is_64b = true});
    }
 }
 
@@ -1406,11 +1449,10 @@ emit_begin_prim_generated_query(struct tu_cmd_buffer *cmdbuf,
 
    emit_counter_barrier<CHIP>(cs);
 
-   tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-   tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(COUNTER_REG(CINVOCATIONS)) |
-                  CP_REG_TO_MEM_0_CNT(2) |
-                  CP_REG_TO_MEM_0_64B);
-   tu_cs_emit_qw(cs, begin_iova);
+   cs->reg_to_mem(begin_iova, COUNTER_REG(CINVOCATIONS), {
+      .cnt = 2,
+      .is_64b = true,
+   });
 
    if (cmdbuf->state.pass) {
       tu_cond_exec_end(cs);
@@ -1461,13 +1503,17 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
 }
 TU_GENX(tu_CmdBeginQueryIndexedEXT);
 
+/* Pause counting samples into the occlusion query slot at slot_iova, closing
+ * the pair that emit_occlusion_query_resume() began, and add the samples
+ * counted between them to the slot's result.
+ */
 template <chip CHIP>
 static void
-emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
-                         struct tu_query_pool *pool,
-                         uint32_t query)
+emit_occlusion_query_pause(struct tu_cmd_buffer *cmdbuf,
+                           struct tu_cs *cs,
+                           uint64_t slot_iova)
 {
-   /* Ending an occlusion query happens in a few steps:
+   /* Pausing happens in a few steps:
     *    1) Set the slot->end to UINT64_MAX.
     *    2) Set up the SAMPLE_COUNT registers and trigger a CP_EVENT_WRITE to
     *       write the current sample count value into slot->end.
@@ -1475,29 +1521,10 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
     *       UINT64_MAX before continuing via CP_WAIT_REG_MEM.
     *    4) Accumulate the results of the query (slot->end - slot->begin) into
     *       slot->result.
-    *    5) If vkCmdEndQuery is *not* called from within the scope of a render
-    *       pass, set the slot's available bit since the query is now done.
-    *    6) If vkCmdEndQuery *is* called from within the scope of a render
-    *       pass, we cannot mark as available yet since the commands in
-    *       draw_cs are not run until vkCmdEndRenderPass.
     */
-   const struct tu_render_pass *pass = cmdbuf->state.pass;
-   struct tu_cs *cs = pass ? &cmdbuf->draw_cs : &cmdbuf->cs;
-
-   struct tu_cs *epilogue_cs = &cmdbuf->cs;
-   if (pass)
-      /* Technically, queries should be tracked per-subpass, but here we track
-       * at the render pass level to simply the code a bit. This is safe
-       * because the only commands that use the available bit are
-       * vkCmdCopyQueryPoolResults and vkCmdResetQueryPool, both of which
-       * cannot be invoked from inside a render pass scope.
-       */
-      epilogue_cs = &cmdbuf->draw_epilogue_cs;
-
-   uint64_t available_iova = query_available_iova(pool, query);
-   uint64_t begin_iova = occlusion_query_iova(pool, query, begin);
-   uint64_t result_iova = occlusion_query_iova(pool, query, result);
-   uint64_t end_iova = occlusion_query_iova(pool, query, end);
+   uint64_t begin_iova = slot_iova + offsetof(struct occlusion_query_slot, begin);
+   uint64_t result_iova = slot_iova + offsetof(struct occlusion_query_slot, result);
+   uint64_t end_iova = slot_iova + offsetof(struct occlusion_query_slot, end);
 
    if (!cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
       tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
@@ -1539,20 +1566,6 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
 
       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
    } else {
-      /* When outside of renderpass, potential autotuner activity can cause
-       * interference between ZPASS_DONE event pairs. In that case, like at the
-       * beginning of the occlusion query, a fake ZPASS_DONE event is emitted to
-       * compose a begin-end event pair. The first event will write into the end
-       * field, but that will be overwritten by the second ZPASS_DONE which will
-       * also handle the diff accumulation.
-       */
-      if (!cmdbuf->state.pass) {
-         tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
-         tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = ZPASS_DONE,
-                                          .write_sample_count = true).value);
-         tu_cs_emit_qw(cs, end_iova);
-      }
-
       tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
       tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = ZPASS_DONE,
                                        .write_sample_count = true,
@@ -1561,25 +1574,217 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
       tu_cs_emit_qw(cs, begin_iova);
 
       emit_counter_barrier<CHIP>(cs);
+   }
+}
 
-      if (cmdbuf->device->physical_device->info->props.has_generic_clear) {
-         /* If the next renderpass uses the same depth attachment, clears it
-          * with generic clear - ZPASS_DONE may somehow read stale values that
-          * are apparently invalidated by CCU_INVALIDATE_DEPTH.
-          * See dEQP-VK.fragment_operations.early_fragment.sample_count_early_fragment_tests_depth_*
-          */
-         tu_emit_event_write<CHIP>(cmdbuf, epilogue_cs,
-                                   FD_CCU_INVALIDATE_DEPTH);
-      }
+template <chip CHIP>
+static void
+emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
+                         struct tu_query_pool *pool,
+                         uint32_t query)
+{
+   /* If vkCmdEndQuery is *not* called from within the scope of a render pass,
+    * the render passes the query contained have counted its samples, and the
+    * slot's available bit can be set since the query is now done. If it *is*
+    * called from within the scope of a render pass, we cannot mark it as
+    * available yet since the commands in draw_cs are not run until
+    * vkCmdEndRenderPass.
+    */
+   struct tu_cs *cs = &cmdbuf->cs;
+   if (cmdbuf->state.pass) {
+      emit_occlusion_query_pause<CHIP>(cmdbuf, &cmdbuf->draw_cs,
+                                       occlusion_query_slot_iova(pool, query));
+
+      /* Technically, queries should be tracked per-subpass, but here we track
+       * at the render pass level to simply the code a bit. This is safe
+       * because the only commands that use the available bit are
+       * vkCmdCopyQueryPoolResults and vkCmdResetQueryPool, both of which
+       * cannot be invoked from inside a render pass scope.
+       */
+      cs = &cmdbuf->draw_epilogue_cs;
+   } else {
+      assert(cmdbuf->state.outside_occlusion_query_pool == pool &&
+             cmdbuf->state.outside_occlusion_query == query);
+      cmdbuf->state.outside_occlusion_query_pool = NULL;
    }
 
-   tu_cs_emit_pkt7(epilogue_cs, CP_MEM_WRITE, 4);
-   tu_cs_emit_qw(epilogue_cs, available_iova);
-   tu_cs_emit_qw(epilogue_cs, 0x1);
+   if (cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
+      /* ZPASS_DONE with write_accum_sample_count_diff accumulates the result asynchronously,
+       * and WFI/WFM/WAIT_FOR_MEM_WRITES don't waits for that write to land.
+       * Thus write availability through RB_DONE_TS which is guaranteed to be correctly ordered.
+       */
+      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
+      tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = RB_DONE_TS,
+                                       .write_src = EV_WRITE_USER_32B,
+                                       .write_dst = EV_DST_RAM,
+                                       .write_enabled = true).value);
+      tu_cs_emit_qw(cs, query_available_iova(pool, query));
+      tu_cs_emit(cs, 0x1);
+   } else {
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+      tu_cs_emit_qw(cs, query_available_iova(pool, query));
+      tu_cs_emit_qw(cs, 0x1);
+   }
 
    cmdbuf->state.occlusion_query_may_be_running = false;
    cmdbuf->state.dirty |= TU_CMD_DIRTY_DISABLE_FS | TU_CMD_DIRTY_LRZ;
 }
+
+/* The slot that cmd counts the samples of an occlusion query begun outside of
+ * render passes into, 0 if there is none.
+ */
+static uint64_t
+get_outside_occlusion_query_iova(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->state.outside_occlusion_query_pool) {
+      /* The query cmd began itself. */
+      return occlusion_query_slot_iova(cmd->state.outside_occlusion_query_pool,
+                                       cmd->state.outside_occlusion_query);
+   }
+
+   if (cmd->inherited_occlusion_query) {
+      /* A secondary that may run inside a query begun by the command buffer
+       * executing it counts into a slot of its own, which that command buffer
+       * adds to its count after executing it.
+       */
+      if (!cmd->state.own_occlusion_query_iova) {
+         /* tu_cs_alloc() aligns to the size, which must be a power of two. */
+         static_assert(sizeof(struct occlusion_query_slot) <= 16 * 4);
+         struct tu_cs_memory memory;
+         tu_cs_set_writeable(&cmd->sub_cs, true);
+         VkResult result = tu_cs_alloc(&cmd->sub_cs, 1, 16, &memory);
+         tu_cs_set_writeable(&cmd->sub_cs, false);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return 0;
+         }
+         cmd->state.own_occlusion_query_iova = memory.iova;
+      }
+
+      return cmd->state.own_occlusion_query_iova;
+   }
+
+   return 0;
+}
+
+/* An occlusion query begun outside of a render pass is counted when each
+ * render pass it contains is rendered, with a ZPASS_DONE pair around the draws
+ * of each tile, or of the SYSMEM render pass: GMEM rendering can be preempted
+ * between tiles, and the sample count isn't kept across the switch, so no pair
+ * may stay open across tiles. Only draws count samples, and a query contains
+ * whole render passes, so one that is active when a render pass is rendered
+ * contains every suspended and resumed part of it, wherever they were recorded.
+ */
+template <chip CHIP>
+void
+tu_occlusion_query_render_begin(struct tu_cmd_buffer *cmd)
+{
+   /* A secondary command buffer that begins an occlusion query in this render
+    * pass can't be executed while one is active
+    * (VUID-vkCmdExecuteCommands-pCommandBuffers-00105), so nothing would read
+    * its own slot, and the pair counting into it would be around the query's.
+    */
+   if (!cmd->state.outside_occlusion_query_pool &&
+       cmd->state.rp.has_zpass_done_sample_count_write_in_rp)
+      return;
+
+   cmd->state.rendering_occlusion_query_iova =
+      get_outside_occlusion_query_iova(cmd);
+
+   /* The autotuner's ZPASS_DONE events go around ours. */
+   if (cmd->state.rendering_occlusion_query_iova &&
+       cmd->device->physical_device->info->props.has_event_write_sample_count)
+      cmd->state.rp.has_zpass_done_sample_count_write_in_rp = true;
+}
+TU_GENX(tu_occlusion_query_render_begin);
+
+template <chip CHIP>
+void
+tu_occlusion_query_render_end(struct tu_cmd_buffer *cmd)
+{
+   cmd->state.rendering_occlusion_query_iova = 0;
+}
+TU_GENX(tu_occlusion_query_render_end);
+
+template <chip CHIP>
+void
+tu_occlusion_query_draws_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   uint64_t iova = cmd->state.rendering_occlusion_query_iova;
+   if (iova)
+      emit_occlusion_query_resume<CHIP>(cmd, cs, iova);
+}
+TU_GENX(tu_occlusion_query_draws_begin);
+
+template <chip CHIP>
+void
+tu_occlusion_query_draws_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   uint64_t iova = cmd->state.rendering_occlusion_query_iova;
+   if (iova)
+      emit_occlusion_query_pause<CHIP>(cmd, cs, iova);
+}
+TU_GENX(tu_occlusion_query_draws_end);
+
+template <chip CHIP>
+void
+tu_occlusion_query_execute_begin(struct tu_cmd_buffer *cmd,
+                                 struct tu_cmd_buffer *secondary)
+{
+   uint64_t secondary_iova = secondary->state.own_occlusion_query_iova;
+   if (!secondary_iova || !get_outside_occlusion_query_iova(cmd))
+      return;
+
+   /* Every execution of the secondary shares its slot, which is safe because
+    * executions never overlap: even with
+    * VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT, Turnip has one graphics
+    * queue, and an emulated second queue shares its submit queue. A previous
+    * execution's ZPASS_DONE events may still be adding to the slot though,
+    * and WFIs and memory waits don't wait for them.
+    */
+   if (cmd->device->physical_device->info->props.has_event_write_sample_count)
+      tu7_wait_for_rb_done(&cmd->cs, CP_SET_THREAD_BR, true);
+
+   tu_cs_emit_pkt7(&cmd->cs, CP_MEM_WRITE, 4);
+   tu_cs_emit_qw(&cmd->cs, secondary_iova + offsetof(struct occlusion_query_slot, result));
+   tu_cs_emit_qw(&cmd->cs, 0);
+}
+TU_GENX(tu_occlusion_query_execute_begin);
+
+template <chip CHIP>
+void
+tu_occlusion_query_execute_end(struct tu_cmd_buffer *cmd,
+                               struct tu_cmd_buffer *secondary)
+{
+   uint64_t secondary_iova = secondary->state.own_occlusion_query_iova;
+   if (!secondary_iova)
+      return;
+
+   uint64_t iova = get_outside_occlusion_query_iova(cmd);
+   if (!iova)
+      return;
+
+   uint64_t result_iova = iova + offsetof(struct occlusion_query_slot, result);
+   uint64_t secondary_result_iova =
+      secondary_iova + offsetof(struct occlusion_query_slot, result);
+
+   /* ZPASS_DONE events add to both results asynchronously, the secondary's
+    * from its render passes and ours from the ones before it.
+    */
+   if (cmd->device->physical_device->info->props.has_event_write_sample_count)
+      tu7_wait_for_rb_done(&cmd->cs, CP_SET_THREAD_BR, true);
+
+   /* result (dst) = result (srcA) + the secondary's result (srcB) */
+   tu_cs_emit_pkt7(&cmd->cs, CP_MEM_TO_MEM, 7);
+   tu_cs_emit(&cmd->cs, CP_MEM_TO_MEM_0_DOUBLE |
+                        CP_MEM_TO_MEM_0_WAIT_FOR_MEM_WRITES);
+   tu_cs_emit_qw(&cmd->cs, result_iova);
+   tu_cs_emit_qw(&cmd->cs, result_iova);
+   tu_cs_emit_qw(&cmd->cs, secondary_result_iova);
+
+   tu_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
+}
+TU_GENX(tu_occlusion_query_execute_end);
 
 /* PRIMITIVE_CTRS is used for two distinct queries:
  * - VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT
@@ -1675,11 +1880,10 @@ emit_end_stat_query(struct tu_cmd_buffer *cmdbuf,
 
    emit_counter_barrier<CHIP>(cs);
 
-   tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-   tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(COUNTER_REG(IAVERTICES)) |
-                  CP_REG_TO_MEM_0_CNT(STAT_COUNT * 2) |
-                  CP_REG_TO_MEM_0_64B);
-   tu_cs_emit_qw(cs, end_iova);
+   cs->reg_to_mem(end_iova, COUNTER_REG(IAVERTICES), {
+      .cnt = STAT_COUNT * 2,
+      .is_64b = true,
+   });
 
    for (int i = 0; i < STAT_COUNT; i++) {
       result_iova = query_result_iova(pool, query, uint64_t, i);
@@ -1744,10 +1948,9 @@ emit_end_perf_query_raw(struct tu_cmd_buffer *cmdbuf,
 
       end_iova = perf_query_iova(pool, query, end, data->app_idx);
 
-      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(counter->counter_reg_lo) |
-                     CP_REG_TO_MEM_0_64B);
-      tu_cs_emit_qw(cs, end_iova);
+      cs->reg_to_mem(end_iova, {.reg = counter->counter_reg_lo}, {
+         .is_64b = true,
+      });
    }
    tu_cond_exec_end(cs);
 
@@ -1824,10 +2027,9 @@ emit_end_perf_query_derived(struct tu_cmd_buffer *cmdbuf,
       const struct fd_perfcntr_counter *counter = perf_query->collection->enabled_perfcntrs[0].counter;
       uint64_t end_iova = perf_query_derived_perfcntr_iova(pool, query, end, 0);
 
-      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(counter->counter_reg_lo) |
-                     CP_REG_TO_MEM_0_64B);
-      tu_cs_emit_qw(cs, end_iova);
+      cs->reg_to_mem(end_iova, {.reg = counter->counter_reg_lo}, {
+         .is_64b = true,
+      });
    }
 
    for (uint32_t i = 0; i < perf_query->collection->num_enabled_perfcntrs; ++i) {
@@ -1837,10 +2039,9 @@ emit_end_perf_query_derived(struct tu_cmd_buffer *cmdbuf,
       if (i == 0 && perf_query->collection->cp_always_count_enabled)
          continue;
 
-      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(counter->counter_reg_lo) |
-                     CP_REG_TO_MEM_0_64B);
-      tu_cs_emit_qw(cs, end_iova);
+      cs->reg_to_mem(end_iova, {.reg = counter->counter_reg_lo}, {
+         .is_64b = true,
+      });
    }
 
    emit_counter_barrier<CHIP>(cs);
@@ -1928,6 +2129,8 @@ emit_end_xfb_query(struct tu_cmd_buffer *cmdbuf,
    tu_cs_emit_qw(cs, end_generated_iova);
    tu_cs_emit_qw(cs, begin_generated_iova);
 
+   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+
    /* Set the availability to 1 */
    tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
    tu_cs_emit_qw(cs, available_iova);
@@ -1959,11 +2162,10 @@ emit_end_prim_generated_query(struct tu_cmd_buffer *cmdbuf,
 
    emit_counter_barrier<CHIP>(cs);
 
-   tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-   tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(COUNTER_REG(CINVOCATIONS)) |
-                  CP_REG_TO_MEM_0_CNT(2) |
-                  CP_REG_TO_MEM_0_64B);
-   tu_cs_emit_qw(cs, end_iova);
+   cs->reg_to_mem(end_iova, COUNTER_REG(CINVOCATIONS), {
+      .cnt = 2,
+      .is_64b = true,
+   });
 
    tu_cs_emit_pkt7(cs, CP_MEM_TO_MEM, 9);
    tu_cs_emit(cs, CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C |
@@ -2109,11 +2311,7 @@ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       emit_counter_barrier<CHIP>(cs);
    }
 
-   tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-   tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(__CP_ALWAYS_ON_COUNTER<CHIP>({}).reg) |
-                  CP_REG_TO_MEM_0_CNT(2) |
-                  CP_REG_TO_MEM_0_64B);
-   tu_cs_emit_qw(cs, query_result_iova(pool, query, uint64_t, 0));
+   cs->reg_to_mem(query_result_iova(pool, query, uint64_t, 0), CP_ALWAYS_ON_COUNTER(CHIP));
 
    /* Only flag availability once the entire renderpass is done, similar to
     * the begin/end path.
@@ -2224,9 +2422,12 @@ tu_EnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(
             fd_perfcntrs(&phydev->dev_id, &group_count);
 
       for (int i = 0; i < group_count; i++) {
+         if (!raw_perfcntr_group_is_exposed(&group[i]))
+            continue;
+
          for (int j = 0; j < group[i].num_countables; j++) {
             vk_outarray_append_typed(VkPerformanceCounterKHR, &out, counter) {
-               counter->scope = VK_PERFORMANCE_COUNTER_SCOPE_COMMAND_BUFFER_KHR;
+               counter->scope = VK_PERFORMANCE_COUNTER_SCOPE_COMMAND_KHR;
                counter->unit = VK_PERFORMANCE_COUNTER_UNIT_GENERIC_KHR;
                counter->storage = VK_PERFORMANCE_COUNTER_STORAGE_UINT64_KHR;
 
@@ -2307,13 +2508,15 @@ tu_GetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR(
       }
 
       for (uint32_t i = 0; i < group_count; i++) {
+         if (!raw_perfcntr_group_is_exposed(&group[i]))
+            continue;
+
          /* Some counters may be unavailable at the time the query is
           * created due to runtime factors (pps/fdperf using some counters,
           * autotune or other queries, etc).  But we don't know that up
           * front.
           */
-         uint32_t available_counters = group[i].num_counters;
-
+         uint32_t available_counters = perfcntr_query_capacity(&group[i]);
          n_passes = DIV_ROUND_UP(counters_requested[i], available_counters);
          *pNumPasses = MAX2(*pNumPasses, n_passes);
       }

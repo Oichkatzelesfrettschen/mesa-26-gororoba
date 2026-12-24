@@ -1,7 +1,7 @@
 // Copyright © 2026 Collabora, Ltd.
 // SPDX-License-Identifier: MIT
 
-use compiler::bitset::BitSet;
+use mesa_util::bitset::BitSet;
 use rustc_hash::FxHashMap;
 
 use crate::ir::*;
@@ -10,7 +10,7 @@ fn can_eliminate_instr(instr: &Instr) -> bool {
     instr.flow == FlowCtrl::NONE && instr.op.can_eliminate()
 }
 
-impl Shader<'_> {
+impl Function {
     pub fn opt_dce(&mut self) {
         // TODO: optimize the case when the shader has no loops
         // TODO: can these be Vec<Option<&Instr>>?
@@ -39,7 +39,7 @@ impl Shader<'_> {
                                 ssa_map.insert(*ssa, instr);
                             }
                         }
-                        DstRef::Reg(_) => {
+                        DstRef::Reg(_) | DstRef::Mem(_) => {
                             panic!("opt_dce() must be run in SSA form");
                         }
                     }
@@ -82,11 +82,19 @@ impl Shader<'_> {
                     DstRef::SSA(vec) => {
                         vec.iter().any(|ssa| live_ssa_set.contains(*ssa))
                     }
-                    DstRef::Reg(_) => true,
+                    DstRef::Reg(_) | DstRef::Mem(_) => true,
                 })
             };
 
             if live { [instr].into() } else { [].into() }
         });
+    }
+}
+
+impl Shader<'_> {
+    pub fn opt_dce(&mut self) {
+        for f in self.functions.iter_mut() {
+            f.opt_dce();
+        }
     }
 }

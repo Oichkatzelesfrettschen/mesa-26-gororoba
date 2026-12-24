@@ -130,14 +130,12 @@ static struct disk_cache* r300_get_disk_shader_cache(struct pipe_screen* pscreen
    .lower_extract_word = true,                \
    .lower_fceil = true,                       \
    .lower_fdiv = true,                        \
-   .lower_fdph = true,                        \
    .lower_ffloor = true,                      \
    .lower_flrp32 = true,                      \
    .lower_flrp64 = true,                      \
    .lower_fmod = true,                        \
    .lower_fsign = true,                       \
    .lower_fsqrt = true,                       \
-   .lower_ftrunc = true,                      \
    .lower_insert_byte = true,                 \
    .lower_insert_word = true,                 \
    .lower_uniforms_to_ubo = true,             \
@@ -199,6 +197,7 @@ static const nir_shader_compiler_options r300_fs_compiler_options = {
 
 static const nir_shader_compiler_options gallivm_compiler_options = {
    COMMON_NIR_OPTIONS_BASE,
+   .lower_ftrunc = true,
    .float_mul_add32 = nir_float_muladd_support_keep_weak_ffma,
    .has_fused_comp_and_csel = true,
    .max_unroll_iterations = 32,
@@ -252,8 +251,8 @@ util_format_is_rgba1010102_variant(const struct util_format_description *desc)
    return true;
 }
 
-static bool r300_is_blending_supported(struct r300_screen *rscreen,
-                                       enum pipe_format format)
+bool r300_is_blending_supported(struct r300_screen *rscreen,
+                                enum pipe_format format)
 {
     int c;
     const struct util_format_description *desc =
@@ -319,6 +318,10 @@ static bool r300_is_format_supported(struct pipe_screen* screen,
                          format == PIPE_FORMAT_R16G16B16A16_FLOAT ||
                          format == PIPE_FORMAT_R16G16B16X16_FLOAT;
     const struct util_format_description *desc;
+
+    /* The byte swap is set up for host-endian formats only. */
+    if (util_format_description(format)->is_byte_swapped)
+        return false;
 
     if (MAX2(1, sample_count) != MAX2(1, storage_sample_count))
         return false;
@@ -547,9 +550,13 @@ static void r300_init_screen_caps(struct r300_screen* r300screen)
     * inlinable-uniform flags reach gl_program->info before the state tracker
     * pushes their values through set_inlinable_constants. */
    caps->call_finalize_nir_in_linker = true;
-   caps->npot_textures = true;
+   caps->npot_textures = false;
    caps->mixed_framebuffer_sizes = true;
    caps->mixed_color_depth_bits = true;
+   /* set_polygon_stipple keeps the pattern in the driver, which lowers it in
+    * its own fragment shader variant; without the cap the state tracker lowers
+    * the stipple itself and never calls the hook. */
+   caps->polygon_stipple = true;
    caps->anisotropic_filter = true;
    caps->occlusion_query = true;
    caps->texture_mirror_clamp = true;
@@ -567,6 +574,9 @@ static void r300_init_screen_caps(struct r300_screen* r300screen)
    caps->query_memory_info = true;
 
    caps->texture_transfer_modes = PIPE_TEXTURE_TRANSFER_BLIT;
+
+   caps->max_texture_upload_memory_budget =
+      MIN2(16 * 1024, r300screen->info.gart_size_kb / 8) * 1024;
 
    caps->min_map_buffer_alignment = R300_BUFFER_ALIGNMENT;
 
@@ -619,16 +629,19 @@ static void r300_init_screen_caps(struct r300_screen* r300screen)
 
    /* Render targets. */
    caps->max_render_targets = 4;
-   caps->endianness = PIPE_ENDIAN_LITTLE;
 
    caps->max_viewports = 1;
 
    caps->max_vertex_attrib_stride = 2048;
 
-   caps->max_varyings = 10;
+   /* R500 can use two color interpolators for generic varyings. */
+   caps->max_varyings = is_r500 ? 10 : 8;
 
    caps->prefer_imm_arrays_as_constbuf = false;
 
+   caps->device_type = r300screen->caps.has_hardware_tcl
+       ? PIPE_DEVICE_TYPE_DISCRETE_GPU
+       : PIPE_DEVICE_TYPE_INTEGRATED_GPU;
    caps->vendor_id = 0x1002;
    caps->device_id = r300screen->info.pci_id;
    caps->video_memory = r300screen->info.vram_size_kb >> 10;
@@ -772,7 +785,8 @@ r300_finalize_nir(UNUSED struct pipe_screen *pscreen, struct nir_shader *nir,
 }
 
 struct pipe_screen* r300_screen_create(struct radeon_winsys *rws,
-                                       const struct pipe_screen_config *config)
+                                       const struct pipe_screen_config *config,
+                                       UNUSED uint64_t debug_flags)
 {
     struct r300_screen *r300screen = CALLOC_STRUCT(r300_screen);
 

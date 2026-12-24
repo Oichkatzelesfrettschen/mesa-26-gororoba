@@ -4,6 +4,13 @@
 
 sym_config = configuration_data()
 
+if with_apitrace
+  sym_config.set('apitrace_symbols',
+                 '_mesa_apitrace_winsys_init; _mesa_apitrace_winsys_wrap;')
+else
+  sym_config.set('apitrace_symbols', '')
+endif
+
 foreach d : [[with_gallium_r300 or with_gallium_radeonsi or with_gallium_r600, 'radeon_drm_winsys_create'],
              [with_gallium_radeonsi, 'amdgpu_winsys_create'],
              [with_gallium_nouveau, 'nouveau_drm_screen_create'],
@@ -68,6 +75,21 @@ elif with_gallium_softpipe
   driver_swrast = driver_softpipe
 else
   driver_swrast = declare_dependency()
+endif
+
+# The plane ownership of a video buffer needs no rasterizer.
+if with_tests
+  test('vl-video-buffer-release',
+    executable(
+      'vl_video_buffer_release_test',
+      'auxiliary/vl/tests/vl_video_buffer_release_test.c',
+      include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux,
+                             include_directories('auxiliary/vl')],
+      link_with : [libgalliumvl, libgallium],
+      dependencies : [idep_nir, idep_mesautil, dep_thread],
+    ),
+    suite: 'gallium',
+  )
 endif
 
 # Video-path regression tests on a software screen.  Placed here, after the sw
@@ -539,14 +561,15 @@ if with_gallium_d3d12
 else
   driver_d3d12 = declare_dependency()
 endif
+if with_gallium_earthqaic
+  subdir('winsys/earthqaic')
+  subdir('drivers/earthqaic')
+else
+  driver_earthqaic = declare_dependency()
+endif
 if with_gallium_rusticl
   subdir('frontends/rusticl')
   subdir('targets/rusticl')
-endif
-if with_glx == 'xlib'
-  subdir('winsys/sw/xlib')
-  subdir('frontends/glx/xlib')
-  subdir('targets/libgl-xlib')
 endif
 if with_gallium_xa
   subdir('frontends/xa')
@@ -569,10 +592,6 @@ endif
 if with_platform_haiku
   subdir('frontends/hgl')
 endif
-if with_gallium_st_d3d10umd
-  subdir('frontends/d3d10umd')
-  subdir('targets/d3d10umd')
-endif
 if with_platform_windows
   if with_opengl
     subdir('frontends/wgl')
@@ -593,4 +612,8 @@ endif
 if with_teflon
   subdir('frontends/teflon')
   subdir('targets/teflon')
+endif
+if with_torx
+  subdir('frontends/torx')
+  subdir('targets/torx')
 endif

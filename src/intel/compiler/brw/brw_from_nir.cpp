@@ -1085,8 +1085,16 @@ brw_from_nir_emit_alu(nir_to_brw_state &ntb, nir_alu_instr *instr,
       bld.COS(result, op[0]);
       break;
 
+   case nir_op_ftanh:
+      bld.TANH(result, op[0]);
+      break;
+
    case nir_op_fadd:
-      if (nir_has_any_rounding_mode_enabled(execution_mode)) {
+   case nir_op_fadd_rtne:
+      if (instr->op == nir_op_fadd_rtne) {
+         bld.exec_all().emit(SHADER_OPCODE_RND_MODE, bld.null_reg_ud(),
+                             brw_imm_d(BRW_RND_MODE_RTNE));
+      } else if (nir_has_any_rounding_mode_enabled(execution_mode)) {
          brw_rnd_mode rnd =
             brw_rnd_mode_from_execution_mode(execution_mode);
          bld.exec_all().emit(SHADER_OPCODE_RND_MODE, bld.null_reg_ud(),
@@ -1192,12 +1200,6 @@ brw_from_nir_emit_alu(nir_to_brw_state &ntb, nir_alu_instr *instr,
       assert(instr->def.bit_size < 64);
       bld.INT_QUOTIENT(result, op[0], op[1]);
       break;
-
-   case nir_op_uadd_carry:
-      UNREACHABLE("Should have been lowered by carry_to_arith().");
-
-   case nir_op_usub_borrow:
-      UNREACHABLE("Should have been lowered by borrow_to_arith().");
 
    case nir_op_umod:
    case nir_op_irem:
@@ -1501,27 +1503,10 @@ brw_from_nir_emit_alu(nir_to_brw_state &ntb, nir_alu_instr *instr,
       bld.LZD(retype(result, BRW_TYPE_UD), op[0]);
       break;
 
-   case nir_op_ifind_msb: {
-      assert(instr->def.bit_size == 32);
-      assert(nir_src_bit_size(instr->src[0].src) == 32);
-
-      brw_reg tmp = bld.FBH(retype(op[0], BRW_TYPE_D));
-
-      /* FBH counts from the MSB side, while GLSL's findMSB() wants the count
-       * from the LSB side. If FBH didn't return an error (0xFFFFFFFF), then
-       * subtract the result from 31 to convert the MSB count into an LSB
-       * count.
-       */
-      brw_reg count_from_lsb = bld.ADD(negate(tmp), brw_imm_w(31));
-
-      /* The high word of the FBH result will be 0xffff or 0x0000. After
-       * calculating 31 - fbh, we can obtain the correct result for
-       * ifind_msb(0) by ORing the (sign extended) upper word of the
-       * intermediate result.
-       */
-      bld.OR(result, count_from_lsb, subscript(tmp, BRW_TYPE_W, 1));
+   case nir_op_ifind_msb_rev:
+   case nir_op_ufind_msb_rev:
+      bld.FBH(result, op[0]);
       break;
-   }
 
    case nir_op_find_lsb:
       assert(instr->def.bit_size == 32);
@@ -1818,6 +1803,9 @@ brw_from_nir_emit_load_const(nir_to_brw_state &ntb,
 static bool
 get_nir_src_bindless(nir_to_brw_state &ntb, const nir_src &src)
 {
+   /* Everything is bindless in efficient 64bit mode */
+   if (ntb.s.key->use_efficient_64bit)
+      return true;
    return ntb.ssa_bind_infos[src.ssa->index].bindless;
 }
 
@@ -1825,6 +1813,12 @@ static bool
 get_nir_src_internal(nir_to_brw_state &ntb, const nir_src &src)
 {
    return ntb.ssa_bind_infos[src.ssa->index].internal;
+}
+
+static unsigned
+get_nir_src_block(nir_to_brw_state &ntb, const nir_src &src)
+{
+   return ntb.ssa_bind_infos[src.ssa->index].block;
 }
 
 /**
@@ -1900,6 +1894,7 @@ get_nir_def(nir_to_brw_state &ntb, const nir_def &def, bool all_sources_uniform)
       case nir_intrinsic_load_ubo_uniform_block_intel:
       case nir_intrinsic_load_workgroup_id:
       case nir_intrinsic_load_indirect_address_intel:
+      case nir_intrinsic_subgroup_barrier_index_intel:
          is_scalar = true;
          break;
 
@@ -1972,8 +1967,7 @@ emit_pixel_interpolater_send(const brw_builder &bld,
                              const brw_reg &flag_reg,
                              glsl_interp_mode interpolation)
 {
-   struct brw_fs_prog_data *fs_prog_data =
-      brw_fs_prog_data(bld.shader->prog_data);
+   struct intel_shader_info *info = &bld.shader->info;
 
    brw_reg srcs[INTERP_NUM_SRCS];
 
@@ -1995,14 +1989,14 @@ emit_pixel_interpolater_send(const brw_builder &bld,
        *     This field cannot be set to "Linear Interpolation"
        *     unless Non-Perspective Barycentric Enable in 3DSTATE_CLIP is enabled"
        */
-      fs_prog_data->uses_nonperspective_interp_modes = true;
+      info->fs.uses_nonperspective_interp_modes = true;
    }
 
    brw_inst *inst = bld.emit(opcode, dst, srcs, INTERP_NUM_SRCS);
    /* 2 floats per slot returned */
    inst->size_written = 2 * dst.component_size(inst->exec_size);
 
-   fs_prog_data->pulls_bary = true;
+   info->fs.pulls_bary = true;
 
    return inst;
 }
@@ -2067,16 +2061,15 @@ emit_pixel_interpolater_alu_at_offset(const brw_builder &bld,
    assert(devinfo->ver >= 11);
 
    const brw_fs_thread_payload &payload = shader->fs_payload();
-   const struct brw_fs_prog_data *fs_prog_data =
-      brw_fs_prog_data(shader->prog_data);
+   const struct intel_shader_info *info = &shader->info;
 
    if (interpolation == INTERP_MODE_NOPERSPECTIVE) {
-      assert(fs_prog_data->uses_npc_bary_coefficients &&
-             fs_prog_data->uses_nonperspective_interp_modes);
+      assert(info->fs.uses_npc_bary_coefficients &&
+             info->fs.uses_nonperspective_interp_modes);
    } else {
       assert(interpolation == INTERP_MODE_SMOOTH);
-      assert(fs_prog_data->uses_pc_bary_coefficients &&
-             fs_prog_data->uses_depth_w_coefficients);
+      assert(info->fs.uses_pc_bary_coefficients &&
+             info->fs.uses_depth_w_coefficients);
    }
 
    /* Account for half-pixel X/Y coordinate offset. */
@@ -2157,19 +2150,40 @@ emit_pixel_interpolater_alu_at_offset(const brw_builder &bld,
          if (interpolation != INTERP_MODE_NOPERSPECTIVE) {
             jbld.MAD(acc, horiz_offset(rhw_c0, acc_width * j),
                      horiz_offset(rhw_cx, acc_width * j), offset(delta_x, jbld, j));
-            jbld.MAC(offset(rhw, jbld, j),
-                     horiz_offset(rhw_cy, acc_width * j), offset(delta_y, jbld, j));
+            if (devinfo->ver < 35) {
+               jbld.MAC(offset(rhw, jbld, j),
+                        horiz_offset(rhw_cy, acc_width * j),
+                        offset(delta_y, jbld, j));
+            } else {
+               jbld.MAD(offset(rhw, jbld, j),
+                        acc, horiz_offset(rhw_cy, acc_width * j),
+                        offset(delta_y, jbld, j));
+            }
          }
 
          jbld.MAD(acc, horiz_offset(bary1_c0, acc_width * j),
                   horiz_offset(bary1_cx, acc_width * j), offset(delta_x, jbld, j));
-         jbld.MAC(offset(bary1, jbld, j),
-                  horiz_offset(bary1_cy, acc_width * j), offset(delta_y, jbld, j));
+         if (devinfo->ver < 35) {
+            jbld.MAC(offset(bary1, jbld, j),
+                     horiz_offset(bary1_cy, acc_width * j),
+                     offset(delta_y, jbld, j));
+         } else {
+            jbld.MAD(offset(bary1, jbld, j),
+                     acc, horiz_offset(bary1_cy, acc_width * j),
+                     offset(delta_y, jbld, j));
+         }
 
          jbld.MAD(acc, horiz_offset(bary2_c0, acc_width * j),
                   horiz_offset(bary2_cx, acc_width * j), offset(delta_x, jbld, j));
-         jbld.MAC(offset(bary2, jbld, j),
-                  horiz_offset(bary2_cy, acc_width * j), offset(delta_y, jbld, j));
+         if (devinfo->ver < 35) {
+            jbld.MAC(offset(bary2, jbld, j),
+                     horiz_offset(bary2_cy, acc_width * j),
+                     offset(delta_y, jbld, j));
+         } else {
+            jbld.MAD(offset(bary2, jbld, j),
+                     acc, horiz_offset(bary2_cy, acc_width * j),
+                     offset(delta_y, jbld, j));
+         }
       }
 
       /* Scale the results dividing by the interpolated RHW coordinate
@@ -2202,11 +2216,9 @@ emit_pixel_interpolater_alu_at_sample(const brw_builder &bld,
                                       glsl_interp_mode interpolation)
 {
    const brw_fs_thread_payload &payload = bld.shader->fs_payload();
-   const struct brw_fs_prog_data *fs_prog_data =
-      brw_fs_prog_data(bld.shader->prog_data);
    const brw_builder ubld = bld.exec_all().group(16, 0);
    const brw_reg sample_offs_xy = ubld.vgrf(BRW_TYPE_UD);
-   assert(fs_prog_data->uses_sample_offsets);
+   assert(bld.shader->info.fs.uses_sample_offsets);
 
    /* Interleave the X/Y coordinates of each sample in order to allow
     * a single indirect look-up, by using a MOV for the 16 X
@@ -2261,8 +2273,6 @@ emit_gs_end_primitive(nir_to_brw_state &ntb, const nir_src &vertex_count_nir_src
    brw_shader &s = ntb.s;
    assert(s.stage == MESA_SHADER_GEOMETRY);
 
-   struct brw_gs_prog_data *gs_prog_data = brw_gs_prog_data(s.prog_data);
-
    if (s.gs.control_data_header_size_bits == 0)
       return;
 
@@ -2270,7 +2280,7 @@ emit_gs_end_primitive(nir_to_brw_state &ntb, const nir_src &vertex_count_nir_src
     * consists of cut bits.  Fortunately, the only time it isn't is when the
     * output type is points, in which case EndPrimitive() is a no-op.
     */
-   if (gs_prog_data->control_data_format !=
+   if (s.info.gs.control_data_format !=
        GFX7_GS_CONTROL_DATA_FORMAT_GSCTL_CUT) {
       return;
    }
@@ -2404,8 +2414,6 @@ brw_shader::emit_gs_control_data_bits(const brw_reg &vertex_count)
    assert(stage == MESA_SHADER_GEOMETRY);
    assert(gs.control_data_bits_per_vertex != 0);
 
-   const struct brw_gs_prog_data *gs_prog_data = brw_gs_prog_data(prog_data);
-
    const brw_builder bld = brw_builder(this);
    const brw_builder abld = bld.annotate("emit control data bits");
 
@@ -2453,7 +2461,7 @@ brw_shader::emit_gs_control_data_bits(const brw_reg &vertex_count)
     * URB entry.  Since this is an OWord message, Global Offset is counted
     * in 128-bit units, so we must set it to 2.
     */
-   if (gs_prog_data->static_vertex_count == -1)
+   if (this->info.gs.static_vertex_count == -1)
       urb->offset = devinfo->ver >= 20 ? 32 : 2;
 }
 
@@ -2505,8 +2513,6 @@ emit_gs_vertex(nir_to_brw_state &ntb, const nir_src &vertex_count_nir_src,
    brw_shader &s = ntb.s;
 
    assert(s.stage == MESA_SHADER_GEOMETRY);
-
-   struct brw_gs_prog_data *gs_prog_data = brw_gs_prog_data(s.prog_data);
 
    brw_reg vertex_count = get_nir_src(ntb, vertex_count_nir_src, 0);
    vertex_count.type = BRW_TYPE_UD;
@@ -2578,7 +2584,7 @@ emit_gs_vertex(nir_to_brw_state &ntb, const nir_src &vertex_count_nir_src,
        * effect of any call to EndPrimitive() that the shader may have
        * made before outputting its first vertex.
        */
-      abld.exec_all().MOV(s.control_data_bits, brw_imm_ud(0u));
+      abld.MOV(s.control_data_bits, brw_imm_ud(0u));
       abld.emit(BRW_OPCODE_ENDIF);
    }
 
@@ -2587,7 +2593,7 @@ emit_gs_vertex(nir_to_brw_state &ntb, const nir_src &vertex_count_nir_src,
     * do for MESA_PRIM_POINTS outputs that don't use streams).
     */
    if (s.gs.control_data_header_size_bits > 0 &&
-       gs_prog_data->control_data_format ==
+       s.info.gs.control_data_format ==
           GFX7_GS_CONTROL_DATA_FORMAT_GSCTL_SID) {
       set_gs_stream_control_data_bits(ntb, vertex_count, stream_id);
    }
@@ -2621,6 +2627,7 @@ brw_from_nir_emit_vs_intrinsic(nir_to_brw_state &ntb,
    case nir_intrinsic_load_base_vertex:
       UNREACHABLE("should be lowered by nir_lower_system_values()");
 
+   case nir_intrinsic_load_urb_input_handle_intel:
    case nir_intrinsic_load_urb_output_handle_intel:
       bld.MOV(retype(dest, BRW_TYPE_UD), s.vs_payload().urb_handles);
       break;
@@ -2655,7 +2662,6 @@ get_tcs_single_patch_icp_handle(nir_to_brw_state &ntb, const brw_builder &bld,
 {
    brw_shader &s = ntb.s;
 
-   struct brw_tcs_prog_data *tcs_prog_data = brw_tcs_prog_data(s.prog_data);
    const nir_src &vertex_src = instr->src[0];
    nir_intrinsic_instr *vertex_intrin = nir_src_as_intrinsic(vertex_src);
 
@@ -2667,7 +2673,7 @@ get_tcs_single_patch_icp_handle(nir_to_brw_state &ntb, const brw_builder &bld,
       /* Emit a MOV to resolve <0,1,0> regioning. */
       unsigned vertex = nir_src_as_uint(vertex_src);
       icp_handle = bld.MOV(component(start, vertex));
-   } else if (tcs_prog_data->instances == 1 && vertex_intrin &&
+   } else if (s.info.tcs.instances == 1 && vertex_intrin &&
               vertex_intrin->intrinsic == nir_intrinsic_load_invocation_id) {
       /* For the common case of only 1 instance, an array index of
        * gl_InvocationID means reading the handles from the start.  Skip all
@@ -2810,7 +2816,6 @@ emit_tcs_barrier(nir_to_brw_state &ntb)
    brw_shader &s = ntb.s;
 
    assert(s.stage == MESA_SHADER_TESS_CTRL);
-   struct brw_tcs_prog_data *tcs_prog_data = brw_tcs_prog_data(s.prog_data);
 
    brw_reg m0 = bld.vgrf(BRW_TYPE_UD);
    brw_reg m0_2 = component(m0, 2);
@@ -2828,7 +2833,7 @@ emit_tcs_barrier(nir_to_brw_state &ntb)
 
       /* Set the Barrier Count and the enable bit */
       chanbld.OR(m0_2, m0_2,
-                 brw_imm_ud(tcs_prog_data->instances << 8 | (1 << 15)));
+                 brw_imm_ud(s.info.tcs.instances << 8 | (1 << 15)));
    } else {
       /* Copy "Barrier ID" from r0.2, bits 16:13 */
       chanbld.AND(m0_2, retype(brw_vec1_grf(0, 2), BRW_TYPE_UD),
@@ -2839,7 +2844,7 @@ emit_tcs_barrier(nir_to_brw_state &ntb)
 
       /* Set the Barrier Count and the enable bit */
       chanbld.OR(m0_2, m0_2,
-                 brw_imm_ud(tcs_prog_data->instances << 9 | (1 << 15)));
+                 brw_imm_ud(s.info.tcs.instances << 9 | (1 << 15)));
    }
 
    bld.emit(SHADER_OPCODE_BARRIER, bld.null_reg_ud(), m0);
@@ -2854,8 +2859,6 @@ brw_from_nir_emit_tcs_intrinsic(nir_to_brw_state &ntb,
    brw_shader &s = ntb.s;
 
    assert(s.stage == MESA_SHADER_TESS_CTRL);
-   struct brw_tcs_prog_data *tcs_prog_data = brw_tcs_prog_data(s.prog_data);
-   struct brw_vue_prog_data *vue_prog_data = &tcs_prog_data->base;
 
    brw_reg dst;
    if (nir_intrinsic_infos[instr->intrinsic].has_dest)
@@ -2888,14 +2891,14 @@ brw_from_nir_emit_tcs_intrinsic(nir_to_brw_state &ntb,
       if (nir_intrinsic_memory_scope(instr) != SCOPE_NONE)
          brw_from_nir_emit_intrinsic(ntb, bld, instr);
       if (nir_intrinsic_execution_scope(instr) == SCOPE_WORKGROUP) {
-         if (tcs_prog_data->instances != 1)
+         if (s.info.tcs.instances != 1)
             emit_tcs_barrier(ntb);
       }
       break;
 
    case nir_intrinsic_load_urb_input_handle_indexed_intel: {
       const bool multi_patch =
-         vue_prog_data->dispatch_mode == INTEL_DISPATCH_MODE_TCS_MULTI_PATCH;
+         s.info.vue.dispatch_mode == INTEL_DISPATCH_MODE_TCS_MULTI_PATCH;
 
       brw_reg icp_handle = multi_patch ?
          get_tcs_multi_patch_icp_handle(ntb, bld, instr) :
@@ -2912,8 +2915,9 @@ brw_from_nir_emit_tcs_intrinsic(nir_to_brw_state &ntb,
       bld.MOV(retype(dst, BRW_TYPE_UD),
               byte_offset(
                  brw_uniform_reg(
-                    tcs_prog_data->tess_config_param / REG_SIZE, BRW_TYPE_UD),
-                 tcs_prog_data->tess_config_param % REG_SIZE));
+                    s.compile_params->push_layout.tess_config_param /
+                    REG_SIZE, BRW_TYPE_UD),
+                 s.compile_params->push_layout.tess_config_param % REG_SIZE));
       break;
 
    default:
@@ -2930,7 +2934,6 @@ brw_from_nir_emit_tes_intrinsic(nir_to_brw_state &ntb,
    brw_shader &s = ntb.s;
 
    assert(s.stage == MESA_SHADER_TESS_EVAL);
-   struct brw_tes_prog_data *tes_prog_data = brw_tes_prog_data(s.prog_data);
 
    brw_reg dest;
    if (nir_intrinsic_infos[instr->intrinsic].has_dest)
@@ -2958,8 +2961,9 @@ brw_from_nir_emit_tes_intrinsic(nir_to_brw_state &ntb,
       bld.MOV(retype(dest, BRW_TYPE_UD),
               byte_offset(
                  brw_uniform_reg(
-                    tes_prog_data->tess_config_param / REG_SIZE, BRW_TYPE_UD),
-                 tes_prog_data->tess_config_param % REG_SIZE));
+                    s.compile_params->push_layout.tess_config_param /
+                    REG_SIZE, BRW_TYPE_UD),
+                 s.compile_params->push_layout.tess_config_param % REG_SIZE));
       break;
 
    default:
@@ -2977,8 +2981,6 @@ brw_from_nir_emit_gs_intrinsic(nir_to_brw_state &ntb,
 
    assert(s.stage == MESA_SHADER_GEOMETRY);
 
-   struct brw_gs_prog_data *gs_prog_data = brw_gs_prog_data(s.prog_data);
-
    brw_reg dest;
    if (nir_intrinsic_infos[instr->intrinsic].has_dest)
       dest = get_nir_def(ntb, instr->def);
@@ -2986,7 +2988,8 @@ brw_from_nir_emit_gs_intrinsic(nir_to_brw_state &ntb,
    switch (instr->intrinsic) {
    case nir_intrinsic_load_primitive_id:
       assert(s.stage == MESA_SHADER_GEOMETRY);
-      assert(brw_gs_prog_data(s.prog_data)->include_primitive_id);
+      assert(BITSET_TEST(s.nir->info.system_values_read,
+                         SYSTEM_VALUE_PRIMITIVE_ID));
       bld.MOV(retype(dest, BRW_TYPE_UD), s.gs_payload().primitive_id);
       break;
 
@@ -2998,7 +3001,7 @@ brw_from_nir_emit_gs_intrinsic(nir_to_brw_state &ntb,
       assert(s.nir->info.gs.invocations == 1);
       assert(nir_src_as_uint(instr->src[1]) == 0);
       const unsigned vertex = nir_src_as_uint(instr->src[0]);
-      const unsigned stride = gs_prog_data->base.urb_read_length * 8;
+      const unsigned stride = s.info.vue.urb_read_length * 8;
       const unsigned imm_offset = vertex * stride +
                                   4 * nir_intrinsic_base(instr) +
                                   nir_intrinsic_component(instr);
@@ -3013,7 +3016,7 @@ brw_from_nir_emit_gs_intrinsic(nir_to_brw_state &ntb,
       brw_reg start = s.gs_payload().icp_handle_start;
       dest.type = start.type;
 
-      if (gs_prog_data->invocations == 1) {
+      if (s.nir->info.gs.invocations == 1) {
          if (nir_src_is_const(instr->src[0])) {
             /* Vertex index is constant; just select the proper URB handle. */
             bld.MOV(dest, byte_offset(start, grf_size_bytes *
@@ -3051,7 +3054,7 @@ brw_from_nir_emit_gs_intrinsic(nir_to_brw_state &ntb,
                      brw_imm_ud(s.nir->info.gs.vertices_in * grf_size_bytes));
          }
       } else {
-         assert(gs_prog_data->invocations > 1);
+         assert(s.nir->info.gs.invocations > 1);
 
          if (nir_src_is_const(instr->src[0])) {
             unsigned vertex = nir_src_as_uint(instr->src[0]);
@@ -3246,56 +3249,6 @@ emit_coherent_fb_read(const brw_builder &bld, const brw_reg &dst, unsigned targe
    return inst;
 }
 
-static brw_reg
-alloc_temporary(const brw_builder &bld, unsigned size, brw_reg *regs, unsigned n)
-{
-   if (n && regs[0].file != BAD_FILE) {
-      return regs[0];
-
-   } else {
-      const brw_reg tmp = bld.vgrf(BRW_TYPE_F, size);
-
-      for (unsigned i = 0; i < n; i++)
-         regs[i] = tmp;
-
-      return tmp;
-   }
-}
-
-static brw_reg
-alloc_frag_output(nir_to_brw_state &ntb, unsigned l)
-{
-   brw_shader &s = ntb.s;
-
-   assert(s.stage == MESA_SHADER_FRAGMENT);
-   const brw_fs_prog_key *const key =
-      reinterpret_cast<const brw_fs_prog_key *>(s.key);
-
-   if (l == FRAG_RESULT_DUAL_SRC_BLEND)
-      return alloc_temporary(ntb.bld, 4, &s.dual_src_output, 1);
-
-   else if (l == FRAG_RESULT_COLOR)
-      return alloc_temporary(ntb.bld, 4, s.outputs,
-                             MAX2(key->nr_color_regions, 1));
-
-   else if (l == FRAG_RESULT_DEPTH)
-      return alloc_temporary(ntb.bld, 1, &s.frag_depth, 1);
-
-   else if (l == FRAG_RESULT_STENCIL)
-      return alloc_temporary(ntb.bld, 1, &s.frag_stencil, 1);
-
-   else if (l == FRAG_RESULT_SAMPLE_MASK)
-      return alloc_temporary(ntb.bld, 1, &s.sample_mask, 1);
-
-   else if (l >= FRAG_RESULT_DATA0 &&
-            l < FRAG_RESULT_DATA0 + BRW_MAX_DRAW_BUFFERS)
-      return alloc_temporary(ntb.bld, 4,
-                             &s.outputs[l - FRAG_RESULT_DATA0], 1);
-
-   else
-      UNREACHABLE("Invalid location");
-}
-
 static void
 emit_is_helper_invocation(nir_to_brw_state &ntb, brw_reg result)
 {
@@ -3403,7 +3356,7 @@ emit_samplepos_setup(nir_to_brw_state &ntb)
    brw_shader &s = ntb.s;
 
    assert(s.stage == MESA_SHADER_FRAGMENT);
-   assert(brw_fs_prog_data(s.prog_data)->persample_dispatch);
+   assert(s.info.fs.persample_dispatch);
 
    const brw_builder abld = bld.annotate("compute sample position");
    brw_reg pos = abld.vgrf(BRW_TYPE_F, 2);
@@ -3544,12 +3497,12 @@ brw_interp_reg(const brw_builder &bld, unsigned location,
    assert((BITFIELD64_BIT(location) & ~s.nir->info.per_primitive_inputs) ||
           location == VARYING_SLOT_PRIMITIVE_ID);
 
-   const struct brw_fs_prog_data *prog_data = brw_fs_prog_data(s.prog_data);
+   const struct intel_shader_info *info = &s.info;
 
-   assert(prog_data->urb_setup[location] >= 0);
-   unsigned nr = prog_data->urb_setup[location];
+   assert(info->fs.urb_setup[location] >= 0);
+   unsigned nr = info->fs.urb_setup[location];
 
-   const unsigned per_vertex_start = prog_data->num_per_primitive_inputs;
+   const unsigned per_vertex_start = info->fs.num_per_primitive_inputs;
    const unsigned regnr = per_vertex_start + (nr * 4) + channel;
 
    if (s.max_polygons > 1) {
@@ -3579,14 +3532,14 @@ brw_per_primitive_reg(const brw_builder &bld, int location, unsigned comp)
    assert((BITFIELD64_BIT(location) & s.nir->info.per_primitive_inputs) ||
           location == VARYING_SLOT_PRIMITIVE_ID);
 
-   const struct brw_fs_prog_data *prog_data = brw_fs_prog_data(s.prog_data);
+   const struct intel_shader_info *info = &s.info;
 
    comp += (s.fs.per_primitive_offsets[location] % 16) / 4;
 
    const unsigned regnr = s.fs.per_primitive_offsets[location] / 16 + comp / 4;
 
    assert(s.fs.per_primitive_offsets[location] >= 0);
-   assert(regnr < prog_data->num_per_primitive_inputs);
+   assert(regnr < info->fs.num_per_primitive_inputs);
 
    brw_reg loc_reg = brw_attr_reg(regnr, BRW_TYPE_UD);
 
@@ -3602,6 +3555,38 @@ brw_per_primitive_reg(const brw_builder &bld, int location, unsigned comp)
    } else {
       return component(loc_reg, comp % 4);
    }
+}
+
+static bool
+load_reg_equal(nir_scalar a, nir_scalar b)
+{
+   if (a.comp != b.comp)
+      return false;
+
+   if (nir_def_instr(a.def)->type != nir_instr_type_intrinsic ||
+       nir_def_instr(b.def)->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *a_int = nir_def_as_intrinsic(a.def);
+   nir_intrinsic_instr *b_int = nir_def_as_intrinsic(b.def);
+
+   if (a_int->intrinsic != nir_intrinsic_load_reg ||
+       b_int->intrinsic != nir_intrinsic_load_reg)
+      return false;
+
+   return nir_scalar_equal(nir_scalar_resolved(a_int->src[0].ssa, 0),
+                           nir_scalar_resolved(b_int->src[0].ssa, 0));
+}
+
+static bool
+scalars_equal(nir_scalar a, nir_scalar b)
+{
+
+   return load_reg_equal(a, b) ||
+          nir_scalar_equal(a, b) ||
+          (nir_scalar_is_const(a) &&
+           nir_scalar_is_const(b) &&
+           nir_scalar_as_uint(a) == nir_scalar_as_uint(b));
 }
 
 static void
@@ -3688,8 +3673,7 @@ brw_from_nir_emit_fs_intrinsic(nir_to_brw_state &ntb,
    }
 
    case nir_intrinsic_load_coverage_mask_intel: {
-      struct brw_fs_prog_data *fs_prog_data = brw_fs_prog_data(ntb.s.prog_data);
-      assert(fs_prog_data->uses_sample_mask);
+      assert(ntb.s.info.fs.uses_sample_mask);
       bld.MOV(retype(dest, BRW_TYPE_UD),
               brw_fetch_payload_reg(ntb.bld,
                                     ntb.s.fs_payload().sample_mask_in_reg,
@@ -3701,17 +3685,6 @@ brw_from_nir_emit_fs_intrinsic(nir_to_brw_state &ntb,
       brw_reg msaa = brw_uw1_grf(1, 1);
       dest.type = BRW_TYPE_UD;
       bld.ADD(dest, bld.AND(msaa, brw_imm_uw(0xf)), brw_imm_ud(1));
-      break;
-   }
-
-   case nir_intrinsic_store_output: {
-      const brw_reg src = get_nir_src(ntb, instr->src[0], -1);
-      const nir_io_semantics sem = nir_intrinsic_io_semantics(instr);
-      const brw_reg new_dest =
-         offset(retype(alloc_frag_output(ntb, sem.location), src.type),
-                bld, nir_intrinsic_component(instr));
-
-      brw_combine_with_vec(bld, new_dest, src, instr->num_components);
       break;
    }
 
@@ -3737,7 +3710,7 @@ brw_from_nir_emit_fs_intrinsic(nir_to_brw_state &ntb,
    case nir_intrinsic_terminate_if: {
       /* We track our discarded pixels in f0.1/f1.0.  By predicating on it, we
        * can update just the flag bits that aren't yet discarded.  If there's
-       * no condition, we emit a CMP of g0 != g0, so all currently executing
+       * no condition, we emit 'MOV.NZ null, 0', so all currently executing
        * channels will get turned off.
        */
       brw_inst *cmp = NULL;
@@ -3803,8 +3776,16 @@ brw_from_nir_emit_fs_intrinsic(nir_to_brw_state &ntb,
                           brw_imm_d(0), BRW_CONDITIONAL_Z);
          }
       } else {
-         brw_reg some_reg = brw_reg(retype(brw_vec8_grf(0, 0), BRW_TYPE_UW));
-         cmp = bld.CMP(bld.null_reg_f(), some_reg, some_reg, BRW_CONDITIONAL_NZ);
+         cmp = bld.MOV(retype(brw_null_reg(), BRW_TYPE_UW), brw_imm_uw(0));
+         cmp->conditional_mod = BRW_CONDITIONAL_NZ;
+      }
+
+      if (instr->intrinsic == nir_intrinsic_terminate_if) {
+         brw_inst *iff = bld.IF(BRW_PREDICATE_NORMAL);
+         iff->predicate_inverse = true;
+
+         cmp = bld.MOV(retype(brw_null_reg(), BRW_TYPE_UW), brw_imm_uw(0));
+         cmp->conditional_mod = BRW_CONDITIONAL_NZ;
       }
 
       cmp->predicate = BRW_PREDICATE_NORMAL;
@@ -3824,6 +3805,10 @@ brw_from_nir_emit_fs_intrinsic(nir_to_brw_state &ntb,
          jump->predicate = (devinfo->ver >= 20 ? XE2_PREDICATE_ANY :
                             BRW_PREDICATE_ALIGN1_ANY4H);
       }
+
+      if (instr->intrinsic == nir_intrinsic_terminate_if)
+         bld.emit(BRW_OPCODE_ENDIF);
+
       break;
    }
 
@@ -3923,7 +3908,7 @@ brw_from_nir_emit_fs_intrinsic(nir_to_brw_state &ntb,
    case nir_intrinsic_load_barycentric_sample: {
       /* Use the delta_xy values computed from the payload */
       enum intel_barycentric_mode bary = intel_fs_barycentric_mode_for_persample_dispatch(
-         brw_fs_prog_data(s.prog_data)->persample_dispatch, brw_barycentric_mode(instr));
+         s.info.fs.persample_dispatch, brw_barycentric_mode(instr));
       const brw_reg srcs[] = { offset(s.delta_xy[bary], bld, 0),
                               offset(s.delta_xy[bary], bld, 1) };
       bld.LOAD_PAYLOAD(dest, srcs, ARRAY_SIZE(srcs), 0);
@@ -4016,7 +4001,7 @@ brw_from_nir_emit_fs_intrinsic(nir_to_brw_state &ntb,
       } else {
          /* Use the delta_xy values computed from the payload */
          enum intel_barycentric_mode bary = intel_fs_barycentric_mode_for_persample_dispatch(
-            brw_fs_prog_data(s.prog_data)->persample_dispatch, brw_barycentric_mode(bary_intrinsic));
+            s.info.fs.persample_dispatch, brw_barycentric_mode(bary_intrinsic));
          dst_xy = s.delta_xy[bary];
       }
 
@@ -4041,25 +4026,79 @@ brw_from_nir_emit_fs_intrinsic(nir_to_brw_state &ntb,
    }
 
    case nir_intrinsic_load_fs_config_intel:
-      bld.MOV(retype(dest, BRW_TYPE_UD),
-              brw_dynamic_fs_config(brw_fs_prog_data(s.prog_data)));
+      bld.MOV(retype(dest, BRW_TYPE_UD), brw_dynamic_fs_config(s));
       break;
 
    case nir_intrinsic_load_max_polygon_intel:
       bld.MOV(retype(dest, BRW_TYPE_UD), brw_imm_ud(s.max_polygons));
       break;
 
+   case nir_intrinsic_store_render_target_intel: {
+      if (!s.seen_rt_write)
+         ntb.bld.emit(SHADER_OPCODE_HALT_TARGET);
+
+      brw_reg sources[FB_WRITE_LOGICAL_NUM_SRCS];
+      if (ntb.s.key->use_efficient_64bit) {
+         sources[FB_WRITE_LOGICAL_SRC_BINDING] =
+            bld.emit_uniformize(get_nir_src(ntb, instr->src[0], 0));
+      }
+
+      sources[FB_WRITE_LOGICAL_SRC_COLOR0] = get_nir_src(ntb, instr->src[1], -1);
+      if (!nir_src_is_undef(instr->src[2]))
+          sources[FB_WRITE_LOGICAL_SRC_COLOR1] = get_nir_src(ntb, instr->src[2], -1);
+
+      signed target = (signed) nir_intrinsic_target(instr);
+      if (ntb.s.key->use_efficient_64bit) {
+         /* Refer to the programming notes in HSD 14023691226. */
+         if (!nir_src_is_undef(instr->src[3]) &&
+             s.info.fs.alpha_to_coverage != INTEL_NEVER && target != 0)
+            sources[FB_WRITE_LOGICAL_SRC_SRC0_ALPHA] =
+               get_nir_src(ntb, instr->src[3], 0);
+      } else {
+         /* If our alpha happens to match src0_alpha, we can skip sending it,
+          * as the hardware will use our alpha in that case.
+          */
+         if (!nir_src_is_undef(instr->src[3]) && target != 0 &&
+             !scalars_equal(nir_scalar_resolved(instr->src[3].ssa, 0),
+                            nir_scalar_resolved(instr->src[1].ssa, 3)))
+            sources[FB_WRITE_LOGICAL_SRC_SRC0_ALPHA] =
+               get_nir_src(ntb, instr->src[3], 0);
+      }
+
+      if (!nir_src_is_undef(instr->src[4]) && s.info.fs.uses_omask)
+         sources[FB_WRITE_LOGICAL_SRC_OMASK] = get_nir_src(ntb, instr->src[4], 0);
+      if (!nir_src_is_undef(instr->src[5]))
+         sources[FB_WRITE_LOGICAL_SRC_SRC_DEPTH] = get_nir_src(ntb, instr->src[5], 0);
+      if (!nir_src_is_undef(instr->src[6]))
+         sources[FB_WRITE_LOGICAL_SRC_SRC_STENCIL] = get_nir_src(ntb, instr->src[6], 0);
+
+      brw_fb_write_inst *write = bld.emit(FS_OPCODE_FB_WRITE_LOGICAL, brw_reg(),
+                                          sources, ARRAY_SIZE(sources))->as_fb_write();
+      write->target     = MAX2(0, target);
+      write->components = 4;
+      /* Enable null_rt if the shader doesn't write any relevant output. */
+      write->null_rt    = s.info.fs.alpha_to_coverage == INTEL_NEVER &&
+                          !s.info.fs.uses_omask &&
+                          !(s.nir->info.outputs_written &
+                            (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                             BITFIELD64_BIT(FRAG_RESULT_STENCIL))) &&
+                          target < 0;
+      write->last_rt    = !nir_instr_next(&instr->instr);
+      write->eot        = !nir_instr_next(&instr->instr);
+
+      if (s.info.fs.uses_kill) {
+         write->predicate = BRW_PREDICATE_NORMAL;
+         write->flag_subreg = sample_mask_flag_subreg(s);
+      }
+
+      s.seen_rt_write = true;
+      break;
+   }
+
    default:
       brw_from_nir_emit_intrinsic(ntb, bld, instr);
       break;
    }
-}
-
-static bool
-can_use_instruction_offset(enum lsc_addr_surface_type binding_type, int32_t offset)
-{
-   const unsigned max_bits = brw_max_immediate_offset_bits(binding_type);
-   return offset >= u_intN_min(max_bits) && offset <= u_intN_max(max_bits);
 }
 
 static brw_reg
@@ -4075,6 +4114,8 @@ memory_address(nir_to_brw_state &ntb,
    const brw_builder ubld = (src_offset.is_scalar || src_offset.file == IMM) ?
       bld.scalar_group() : bld;
    brw_reg address;
+   const uint32_t element_size_B = brw_nir_intrinsic_data_element_size(instr);
+   const bool is_slm = nir_is_shared_access(instr);
 
    if ((brw_lsc_supports_base_offset(devinfo) == false) ||
        (!nir_intrinsic_has_base(instr) && !nir_src_is_const(*nir_src_offset))) {
@@ -4086,7 +4127,11 @@ memory_address(nir_to_brw_state &ntb,
       *address_offset = 0;
    } else if (!nir_intrinsic_has_base(instr) && nir_src_is_const(*nir_src_offset)) {
       const int32_t offset = nir_src_as_int(*nir_src_offset);
-      if (can_use_instruction_offset(binding_type, offset)) {
+      if (brw_lsc_can_use_instruction_offset(devinfo,
+                                             binding_type,
+                                             ntb.s.key->use_efficient_64bit,
+                                             element_size_B,
+                                             offset, is_slm)) {
          address = brw_imm_ud(0);
          *address_offset = offset;
       } else {
@@ -4096,7 +4141,11 @@ memory_address(nir_to_brw_state &ntb,
    } else {
       assert(nir_intrinsic_has_base(instr));
       const int32_t offset = nir_intrinsic_base(instr);
-      assert(can_use_instruction_offset(binding_type, offset));
+      assert(brw_lsc_can_use_instruction_offset(devinfo,
+                                                binding_type,
+                                                ntb.s.key->use_efficient_64bit,
+                                                element_size_B,
+                                                offset, is_slm));
       address = src_offset;
       *address_offset = offset;
    }
@@ -4117,8 +4166,8 @@ brw_workgroup_size(brw_shader &s)
 {
    assert(mesa_shader_stage_uses_workgroup(s.stage));
    assert(!s.nir->info.workgroup_size_variable);
-   const struct brw_cs_prog_data *cs = brw_cs_prog_data(s.prog_data);
-   return cs->local_size[0] * cs->local_size[1] * cs->local_size[2];
+   return s.nir->info.workgroup_size[0] * s.nir->info.workgroup_size[1] *
+          s.nir->info.workgroup_size[2];
 }
 
 static void
@@ -4130,7 +4179,6 @@ brw_from_nir_emit_cs_intrinsic(nir_to_brw_state &ntb,
    brw_shader &s = ntb.s;
 
    assert(mesa_shader_stage_uses_workgroup(s.stage));
-   struct brw_cs_prog_data *cs_prog_data = brw_cs_prog_data(s.prog_data);
 
    brw_reg dest;
    if (nir_intrinsic_infos[instr->intrinsic].has_dest)
@@ -4152,7 +4200,7 @@ brw_from_nir_emit_cs_intrinsic(nir_to_brw_state &ntb,
          }
 
          emit_barrier(ntb);
-         cs_prog_data->uses_barrier = true;
+         s.info.wg.uses_barrier = true;
       }
       break;
 
@@ -4169,7 +4217,7 @@ brw_from_nir_emit_cs_intrinsic(nir_to_brw_state &ntb,
 
    case nir_intrinsic_load_local_invocation_id:
       /* This is only used for hardware generated local IDs. */
-      assert(cs_prog_data->generate_local_id);
+      assert(s.info.cs.generate_local_id);
 
       dest.type = BRW_TYPE_UD;
 
@@ -4251,7 +4299,7 @@ brw_from_nir_emit_cs_intrinsic(nir_to_brw_state &ntb,
          ->saturate = nir_intrinsic_saturate(instr);
 
       if (!ntb.s.compiler->lower_dpas)
-         cs_prog_data->uses_systolic = true;
+         s.info.wg.uses_systolic = true;
 
       break;
    }
@@ -4280,6 +4328,13 @@ brw_from_nir_emit_cs_intrinsic(nir_to_brw_state &ntb,
       brw_builder bldn = bld.exec_all();
       brw_reg src = retype(get_nir_src(ntb, instr->src[0], 0), src_type);
       const brw_reg dst = retype(dest, dst_type);
+
+      if (brw_type_is_float_or_bfloat(dst_type)) {
+         const brw_rnd_mode rnd = brw_rnd_mode_from_execution_mode(
+            s.nir->info.float_controls_execution_mode);
+         if (rnd != BRW_RND_MODE_UNSPECIFIED)
+            bldn.emit(SHADER_OPCODE_RND_MODE, bldn.null_reg_ud(), brw_imm_d(rnd));
+      }
 
       assert(dst_cmat_desc.use == src_cmat_desc.use);
 
@@ -4317,41 +4372,32 @@ brw_from_nir_emit_cs_intrinsic(nir_to_brw_state &ntb,
       break;
    }
 
+   /* Part of a temporary workaround for a broken shader in RE engine, see
+    * brw_nir_lower_divergent_barriers for more details.
+    */
+   case nir_intrinsic_subgroup_barrier_index_intel: {
+      brw_builder xbld = bld.scalar_group();
+      brw_builder ubld = bld.uniform();
+      if (s.subgroup_barrier_index.file == BAD_FILE) {
+         /* First source-order invocation always sets the initial value */
+         s.subgroup_barrier_index = component(ubld.vgrf(BRW_TYPE_UD), 0);
+         xbld.MOV(retype(dest, BRW_TYPE_UD), brw_imm_ud(0u));
+         ubld.MOV(s.subgroup_barrier_index,
+                  brw_imm_ud(nir_intrinsic_base(instr)));
+      } else {
+         xbld.MOV(retype(dest, BRW_TYPE_UD), s.subgroup_barrier_index);
+         ubld.ADD(s.subgroup_barrier_index,
+                  s.subgroup_barrier_index,
+                  brw_imm_ud(nir_intrinsic_base(instr)));
+      }
+      break;
+   }
+
    default:
       brw_from_nir_emit_intrinsic(ntb, bld, instr);
       break;
    }
 }
-
-static void
-emit_rt_lsc_fence(const brw_builder &bld,
-                  enum lsc_fence_scope scope,
-                  enum lsc_flush_type flush_type)
-{
-   const intel_device_info *devinfo = bld.shader->devinfo;
-
-   const brw_builder ubld = bld.exec_all().group(8, 0);
-   brw_reg tmp = ubld.vgrf(BRW_TYPE_UD);
-
-   brw_send_inst *send = ubld.SEND();
-   send->dst = tmp;
-
-   send->src[SEND_SRC_DESC]     = brw_imm_ud(0);
-   send->src[SEND_SRC_EX_DESC]  = brw_imm_ud(0);
-   send->src[SEND_SRC_PAYLOAD1] = brw_vec8_grf(0, 0);
-   send->src[SEND_SRC_PAYLOAD2] = brw_reg();
-
-   send->sfid = GEN_SFID_UGM;
-   send->desc = lsc_fence_msg_desc(devinfo, scope, flush_type, true);
-   send->mlen = reg_unit(devinfo); /* g0 header */
-   send->ex_mlen = 0;
-   /* Temp write for scheduling */
-   send->size_written = REG_SIZE * reg_unit(devinfo);
-   send->has_side_effects = true;
-
-   ubld.emit(FS_OPCODE_SCHEDULING_FENCE, ubld.null_reg_ud(), tmp);
-}
-
 
 static void
 brw_from_nir_emit_bs_intrinsic(nir_to_brw_state &ntb,
@@ -4455,10 +4501,8 @@ choose_block_size_dwords(const intel_device_info *devinfo, unsigned dwords)
 }
 
 static brw_reg
-increment_a64_address(const brw_builder &_bld, brw_reg address, uint32_t v, bool use_no_mask)
+increment_a64_address(const brw_builder &bld, brw_reg address, uint32_t v)
 {
-   const brw_builder bld = use_no_mask ? _bld.exec_all().group(8, 0) : _bld;
-
    if (bld.shader->devinfo->has_64bit_int) {
       return bld.ADD(retype(address, BRW_TYPE_UQ), brw_imm_ud(v));
    } else {
@@ -4525,13 +4569,16 @@ lsc_fence_descriptor_for_intrinsic(const struct intel_device_info *devinfo,
             break;
          case SCOPE_WORKGROUP:
             /* On Xe2 and Xe3 we need the eviction due to aliasing of TGM data
-             * in L1 (HSD 14020414266). On Xe3p we need this due to how data
-             * post-format conversion happens (HSD 22020984324).
+             * in L1 (HSD 14020414266). On NVL-P (pre-B0) we need this due to
+             * how data post-format conversion happens (HSD 22020984324).
              * Also, we have to upgrade the scope to TILE since flush_type is
              * ignored for threadgroup fences, which means we'll use the
-             * values alaready initialized.
+             * values already initialized.
              */
-            if (devinfo->ver < 20 || !is_tgm) {
+            if (!(devinfo->ver == 20 || devinfo->ver == 30 ||
+                  (devinfo->platform == INTEL_PLATFORM_NVL_P &&
+                   devinfo->revision < 4)) ||
+                !is_tgm) {
                scope = LSC_FENCE_THREADGROUP;
                flush_type = LSC_FLUSH_TYPE_NONE;
             }
@@ -4687,7 +4734,7 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
       ntb.ssa_bind_infos[instr->def.index].binding =
          nir_intrinsic_binding(instr);
 
-      dest = retype(dest, BRW_TYPE_UD);
+      dest = retype(dest, brw_type_with_size(BRW_TYPE_UD, brw_type_size_bits(dest.type)));
       ntb.ssa_values[instr->def.index] = dest;
 
       xbld.MOV(dest,
@@ -4744,17 +4791,21 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
 
    case nir_intrinsic_load_attribute_payload_intel: {
       assert(instr->def.bit_size == 32);
+      const unsigned vector_payload =
+         nir_intrinsic_vector_payload_intel(instr);
 
       if (nir_src_is_const(instr->src[0])) {
          const brw_reg src = byte_offset(brw_attr_reg(0, dest.type),
                                          nir_src_as_uint(instr->src[0]));
          brw_reg comps[NIR_MAX_VEC_COMPONENTS];
          for (unsigned i = 0; i < instr->num_components; i++) {
-            comps[i] = component(src, i);
+            comps[i] = vector_payload ? offset(src, bld, i) : component(src, i);
          }
          bld.VEC(dest, comps, instr->num_components);
       } else {
          assert(instr->def.num_components == 1);
+         /* Unsupported */
+         assert(!vector_payload);
 
          const brw_reg offset = retype(
             bld.emit_uniformize(get_nir_src(ntb, instr->src[0], 0)),
@@ -4934,10 +4985,8 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
             break;
       }
 
-      if (s.stage == MESA_SHADER_COMPUTE) {
-         struct brw_cs_prog_data *cs_prog_data = brw_cs_prog_data(s.prog_data);
-         cs_prog_data->uses_fence = true;
-      }
+      if (s.stage == MESA_SHADER_COMPUTE)
+         s.info.cs.uses_fence = true;
 
       unsigned fence_regs_count = 0;
       brw_reg fence_regs[4] = {};
@@ -5137,6 +5186,7 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
       unsigned nr = base_offset / REG_SIZE;
       nr += instr->intrinsic == nir_intrinsic_load_inline_data_intel ? BRW_INLINE_PARAM_REG : 0;
       brw_reg src = brw_uniform_reg(nr, dest.type);
+      src.offset = base_offset % REG_SIZE;
 
       if (nir_src_is_const(instr->src[0])) {
          unsigned load_offset = nir_src_as_uint(instr->src[0]);
@@ -5145,7 +5195,7 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
           * data take the modulo of the offset with 4 bytes and add it to
           * the offset to read from within the source register.
           */
-         src.offset = load_offset + base_offset % REG_SIZE;
+         src.offset += load_offset;
 
          for (unsigned j = 0; j < instr->num_components; j++) {
             xbld.MOV(offset(dest, xbld, j), offset(src, xbld, j));
@@ -5194,12 +5244,16 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
    }
 
    case nir_intrinsic_load_ubo_uniform_block_intel:
-      s.prog_data->has_ubo_pull = true;
+      s.info.has_ubo_pull = true;
       brw_from_nir_emit_memory_access(ntb, bld, xbld, instr);
       break;
 
    case nir_intrinsic_load_ubo: {
-      s.prog_data->has_ubo_pull = true;
+      s.info.has_ubo_pull = true;
+      if (devinfo->has_lsc) {
+         brw_from_nir_emit_memory_access(ntb, bld, xbld, instr);
+         break;
+      }
 
       bool no_mask_handle = false;
 
@@ -5425,15 +5479,13 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
       const brw_reg value = get_nir_src(ntb, instr->src[0], 0);
       brw_reg index = get_nir_src(ntb, instr->src[1], 0);
 
-      if (devinfo->ver >= 30) {
-         /* Mask index to constrain it to be within the valid range in
-          * order to avoid potentially reading past the end of the GRF
-          * file, which can lead to hangs on Xe3+ with VRT enabled.
-          */
-         const brw_reg tmp = bld.vgrf(BRW_TYPE_UD);
-         bld.AND(tmp, index, brw_imm_ud(s.dispatch_width - 1));
-         index = tmp;
-      }
+      /* Mask index to constrain it to be within the valid range. This allows
+       * MOVI promotions without risking hangs.
+       */
+      const brw_builder ubld = bld.exec_all();
+      const brw_reg tmp = ubld.vgrf(BRW_TYPE_UD);
+      ubld.AND(tmp, index, brw_imm_ud(s.dispatch_width - 1));
+      index = tmp;
 
       bld.emit(SHADER_OPCODE_SHUFFLE, retype(dest, value.type), value, index);
       break;
@@ -5524,7 +5576,7 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
 
    case nir_intrinsic_load_btd_stack_id_intel:
       if (s.stage == MESA_SHADER_COMPUTE) {
-         assert(brw_cs_prog_data(s.prog_data)->uses_btd_stack_ids);
+         assert(s.uses_btd_stack_ids);
       } else {
          assert(brw_shader_stage_is_bindless(s.stage));
       }
@@ -5537,15 +5589,10 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
 
    case nir_intrinsic_btd_spawn_intel:
       if (s.stage == MESA_SHADER_COMPUTE) {
-         assert(brw_cs_prog_data(s.prog_data)->uses_btd_stack_ids);
+         assert(s.uses_btd_stack_ids);
       } else {
          assert(brw_shader_stage_is_bindless(s.stage));
       }
-      /* Make sure all the pointers to resume shaders have landed where other
-       * threads can see them.
-       */
-      emit_rt_lsc_fence(bld, LSC_FENCE_LOCAL, LSC_FLUSH_TYPE_NONE);
-
       bld.emit(SHADER_OPCODE_BTD_SPAWN_LOGICAL, bld.null_reg_ud(),
                bld.emit_uniformize(get_nir_src(ntb, instr->src[0], -1)),
                get_nir_src(ntb, instr->src[1], 0));
@@ -5553,14 +5600,10 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
 
    case nir_intrinsic_btd_retire_intel:
       if (s.stage == MESA_SHADER_COMPUTE) {
-         assert(brw_cs_prog_data(s.prog_data)->uses_btd_stack_ids);
+         assert(s.uses_btd_stack_ids);
       } else {
          assert(brw_shader_stage_is_bindless(s.stage));
       }
-      /* Make sure all the pointers to resume shaders have landed where other
-       * threads can see them.
-       */
-      emit_rt_lsc_fence(bld, LSC_FENCE_LOCAL, LSC_FLUSH_TYPE_NONE);
       bld.emit(SHADER_OPCODE_BTD_RETIRE_LOGICAL);
       break;
 
@@ -5568,18 +5611,11 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
       const bool synchronous = nir_intrinsic_synchronous(instr);
       assert(brw_shader_stage_is_bindless(s.stage) || synchronous);
 
-      /* Make sure all the previous RT structure writes are visible to the RT
-       * fixed function within the DSS, as well as stack pointers to resume
-       * shaders.
-       */
-      emit_rt_lsc_fence(bld, LSC_FENCE_LOCAL, LSC_FLUSH_TYPE_NONE);
-
       brw_reg srcs[RT_LOGICAL_NUM_SRCS];
 
       brw_reg globals = get_nir_src(ntb, instr->src[0], -1);
       srcs[RT_LOGICAL_SRC_GLOBALS] = bld.emit_uniformize(globals);
       srcs[RT_LOGICAL_SRC_PAYLOADS] = get_nir_src(ntb, instr->src[1], 0);
-      srcs[RT_LOGICAL_SRC_SYNCHRONOUS] = brw_imm_ud(synchronous);
 
       /* Bspec 57508, 47937: Structure_SIMD16TraceRayMessage:: RayQuery Enable
        *
@@ -5587,19 +5623,21 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
        *    a Ray Query. This message requires a write-back message indicating
        *    RayQuery for all valid Rays (SIMD lanes) have completed."
        */
-      brw_reg dst = synchronous ? bld.vgrf(BRW_TYPE_UD) : bld.null_reg_ud();
+      brw_reg dst = synchronous ?
+         retype(dest, devinfo->ver >= 35 ? BRW_TYPE_UW : BRW_TYPE_UD) :
+         bld.null_reg_ud();
 
-      bld.emit(RT_OPCODE_TRACE_RAY_LOGICAL, dst, srcs, RT_LOGICAL_NUM_SRCS);
+      brw_inst *inst = bld.emit(RT_OPCODE_TRACE_RAY_LOGICAL, dst, srcs, RT_LOGICAL_NUM_SRCS);
+      inst->synchronous = synchronous;
 
       /* There is no actual value to use in the destination register of the
        * synchronous trace instruction. All of the communication with the HW
        * unit happens through memory reads/writes. So to ensure that the
        * operation has completed before we go read the results in memory, we
-       * need a barrier followed by an invalidate before accessing memory.
+       * need to sync the SBID.
        */
       if (synchronous) {
          bld.SYNC(TGL_SYNC_ALLWR);
-         emit_rt_lsc_fence(bld, LSC_FENCE_LOCAL, LSC_FLUSH_TYPE_INVALIDATE);
       }
       break;
    }
@@ -5673,6 +5711,8 @@ brw_from_nir_emit_memory_access(nir_to_brw_state &ntb,
    const bool fused_eu_disable = nir_intrinsic_has_access(instr) &&
       (nir_intrinsic_access(instr) & ACCESS_FUSED_EU_DISABLE_INTEL);
    const bool can_reorder = nir_intrinsic_can_reorder(instr);
+   const bool non_temporal = nir_intrinsic_has_access(instr) &&
+      (nir_intrinsic_access(instr) & ACCESS_NON_TEMPORAL);
    const unsigned alignment =
       nir_intrinsic_has_align(instr) ? nir_intrinsic_align(instr) : 0;
    uint8_t flags =
@@ -5680,12 +5720,15 @@ brw_from_nir_emit_memory_access(nir_to_brw_state &ntb,
       (volatile_access ? MEMORY_FLAG_VOLATILE_ACCESS : 0) |
       (coherent_access ? MEMORY_FLAG_COHERENT_ACCESS : 0) |
       (fused_eu_disable ? MEMORY_FLAG_FUSED_EU_DISABLE : 0) |
-      (can_reorder ? MEMORY_FLAG_CAN_REORDER : 0);
+      (can_reorder ? MEMORY_FLAG_CAN_REORDER : 0) |
+      (non_temporal ? MEMORY_FLAG_NON_TEMPORAL : 0);
    bool no_mask_handle = false;
 
    uint8_t coord_components = 1;
 
    int32_t address_offset = 0;
+
+   uint8_t surface_index = 0;
 
    std::optional<memory_logical_mode> mode;
    std::optional<lsc_addr_surface_type> binding_type;
@@ -5725,10 +5768,16 @@ brw_from_nir_emit_memory_access(nir_to_brw_state &ntb,
 
       if (!binding_type.has_value())
          binding_type = LSC_ADDR_SURFTYPE_BTI;
+      if (s.key->use_efficient_64bit)
+         surface_index = get_nir_src_block(ntb, instr->src[0]);
 
-      srcs[MEMORY_LOGICAL_ADDRESS] = get_nir_src(ntb, instr->src[1], 0);
+      /* Payload lowering uses MEMORY_LOGICAL_ADDRESS as a vector, so don't
+       * select a channel here.
+       */
+      srcs[MEMORY_LOGICAL_ADDRESS] = get_nir_src(ntb, instr->src[1], -1);
       break;
 
+   case nir_intrinsic_load_ubo:
    case nir_intrinsic_load_ubo_uniform_block_intel:
       mode = MEMORY_MODE_CONSTANT;
       FALLTHROUGH;
@@ -5749,6 +5798,8 @@ brw_from_nir_emit_memory_access(nir_to_brw_state &ntb,
          LSC_ADDR_SURFTYPE_BTI;
       srcs[MEMORY_LOGICAL_BINDING] =
          get_nir_buffer_intrinsic_index(ntb, bld, instr, &no_mask_handle);
+      if (s.key->use_efficient_64bit)
+         surface_index = get_nir_src_block(ntb, instr->src[is_store ? 1 : 0]);
       srcs[MEMORY_LOGICAL_ADDRESS] =
          memory_address(ntb, bld, instr, *binding_type, &address_offset);
       break;
@@ -5772,7 +5823,10 @@ brw_from_nir_emit_memory_access(nir_to_brw_state &ntb,
 
       const nir_src &addr = instr->src[is_store ? 1 : 0];
 
-      if (devinfo->verx10 >= 125) {
+      if (s.key->use_efficient_64bit) {
+         binding_type = LSC_ADDR_SURFTYPE_SS;
+         srcs[MEMORY_LOGICAL_BINDING] = brw_get_scratch64_surface_state_addr(&s);
+      } else if (devinfo->verx10 >= 125) {
          binding_type = LSC_ADDR_SURFTYPE_SS;
 
          const brw_builder ubld = bld.exec_all().group(8 * reg_unit(devinfo), 0);
@@ -5843,7 +5897,7 @@ brw_from_nir_emit_memory_access(nir_to_brw_state &ntb,
    const unsigned nir_bit_size =
       is_store ? instr->src[data_src].ssa->bit_size : instr->def.bit_size;
    const enum lsc_data_size data_size = lsc_bits_to_data_size(nir_bit_size);
-   uint32_t data_bit_size = lsc_data_size_bytes(data_size) * 8;
+   uint32_t data_bit_size = lsc_data_size_register_bytes(data_size) * 8;
 
    const brw_reg_type data_type =
       brw_type_with_size(BRW_TYPE_UD, data_bit_size);
@@ -5909,6 +5963,7 @@ brw_from_nir_emit_memory_access(nir_to_brw_state &ntb,
       mem->components = components;
       mem->alignment = alignment;
       mem->flags = flags;
+      mem->surface_index = surface_index;
 
       if (dest.file != BAD_FILE && data_bit_size > nir_bit_size) {
          /* Shrink e.g. D16U32 result back to D16 */
@@ -5993,6 +6048,7 @@ brw_from_nir_emit_memory_access(nir_to_brw_state &ntb,
          mem->components = block_comps;
          mem->alignment = alignment;
          mem->flags = flags;
+         mem->surface_index = surface_index;
 
          done += block_comps;
 
@@ -6000,7 +6056,7 @@ brw_from_nir_emit_memory_access(nir_to_brw_state &ntb,
             if (brw_type_size_bits(srcs[MEMORY_LOGICAL_ADDRESS].type) == 64) {
                srcs[MEMORY_LOGICAL_ADDRESS] =
                   increment_a64_address(ubld, srcs[MEMORY_LOGICAL_ADDRESS],
-                                        block_bytes, no_mask_handle);
+                                        block_bytes);
             } else {
                srcs[MEMORY_LOGICAL_ADDRESS] =
                   ubld.ADD(retype(srcs[MEMORY_LOGICAL_ADDRESS], BRW_TYPE_UD),
@@ -6053,6 +6109,7 @@ brw_from_nir_emit_texture(nir_to_brw_state &ntb,
    int src_idx;
    {
       if ((src_idx = nir_tex_instr_src_index(instr, nir_tex_src_texture_handle)) >= 0) {
+         assert(ntb.s.key->use_efficient_64bit || instr->texture_index == 0);
          srcs[TEX_LOGICAL_SRC_SURFACE] = bld.emit_uniformize(
             get_nir_src(ntb, instr->src[src_idx].src, -1));
          surface_bindless = true;
@@ -6061,10 +6118,12 @@ brw_from_nir_emit_texture(nir_to_brw_state &ntb,
             bld.ADD(get_nir_src(ntb, instr->src[src_idx].src, -1),
                     brw_imm_ud(instr->texture_index)));
       } else {
+         assert(!ntb.s.key->use_efficient_64bit);
          srcs[TEX_LOGICAL_SRC_SURFACE] = brw_imm_ud(instr->texture_index);
       }
 
       if ((src_idx = nir_tex_instr_src_index(instr, nir_tex_src_sampler_handle)) >= 0) {
+         assert(ntb.s.key->use_efficient_64bit || instr->sampler_index == 0);
          srcs[TEX_LOGICAL_SRC_SAMPLER] = bld.emit_uniformize(
             get_nir_src(ntb, instr->src[src_idx].src, -1));
          sampler_bindless = true;
@@ -6072,7 +6131,7 @@ brw_from_nir_emit_texture(nir_to_brw_state &ntb,
          srcs[TEX_LOGICAL_SRC_SAMPLER] = bld.emit_uniformize(
             bld.ADD(get_nir_src(ntb, instr->src[src_idx].src, -1),
                     brw_imm_ud(instr->sampler_index)));
-      } else {
+      } else if (!ntb.s.key->use_efficient_64bit) {
          srcs[TEX_LOGICAL_SRC_SAMPLER] = brw_imm_ud(instr->sampler_index);
       }
    }
@@ -6229,10 +6288,13 @@ brw_from_nir_emit_texture(nir_to_brw_state &ntb,
    const unsigned per_component_regs =
       DIV_ROUND_UP(brw_type_size_bytes(dst_type) * bld.dispatch_width(),
                    grf_size);
+   const bool unpacked_residency = ntb.s.key->use_efficient_64bit;
+   const unsigned residency_regs =
+      instr->is_sparse * (unpacked_residency ? per_component_regs : 1);
    const unsigned total_regs =
-      dest_comp * per_component_regs + instr->is_sparse;
-   /* Allocate enough space for the components + one physical register for the
-    * residency data.
+      dest_comp * per_component_regs + residency_regs;
+   /* Efficient 64bit sends return per-lane residency with the color channel
+    * layout while legacy sends return a packed mask in one physical register.
     */
    brw_reg dst = retype(
       brw_allocate_vgrf_units(*bld.shader, total_regs * reg_unit(devinfo)),
@@ -6248,6 +6310,11 @@ brw_from_nir_emit_texture(nir_to_brw_state &ntb,
    tex->coord_components = instr->coord_components;
    tex->fused_eu_disable = (instr->backend_flags & BRW_TEX_INSTR_FUSED_EU_DISABLE) != 0;
    tex->gather_component = instr->component;
+
+   if (ntb.s.key->use_efficient_64bit) {
+      tex->texture_index = instr->texture_index;
+      tex->sampler_index = instr->sampler_index;
+   }
 
    /* If the NIR instruction has an offset param but the sampler payload
     * doesn't, we can put the offset into the header of the message.
@@ -6297,10 +6364,11 @@ brw_from_nir_emit_texture(nir_to_brw_state &ntb,
       for (unsigned i = dest_comp; i < dest_size; i++)
          nir_dest[i].type = dst.type;
 
-      /* The residency bits are only in the first component. */
       if (instr->is_sparse) {
-         nir_dest[dest_size - 1] =
-            component(offset(dst, bld, dest_comp), 0);
+         brw_reg residency =
+            byte_offset(dst, dest_comp * per_component_regs * grf_size);
+         nir_dest[dest_size - 1] = unpacked_residency ?
+            residency : component(residency, 0);
       }
 
       bld.LOAD_PAYLOAD(nir_def_reg, nir_dest, dest_size, 0);
@@ -6469,11 +6537,11 @@ brw_test_dispatch_packing(const brw_builder &bld)
    const mesa_shader_stage stage = shader->stage;
    const bool uses_vmask =
       stage == MESA_SHADER_FRAGMENT &&
-      brw_fs_prog_data(shader->prog_data)->uses_vmask;
+      shader->info.fs.uses_vmask;
 
    if (brw_stage_has_packed_dispatch(shader->devinfo, stage,
                                      shader->max_polygons,
-                                     shader->prog_data)) {
+                                     &shader->info)) {
       const brw_builder ubld = bld.uniform();
       const brw_reg tmp = component(bld.vgrf(BRW_TYPE_UD), 0);
       const brw_reg mask = uses_vmask ? brw_vmask_reg() : brw_dmask_reg();
@@ -6487,38 +6555,6 @@ brw_test_dispatch_packing(const brw_builder &bld)
       bld.DO();
       bld.CMP(bld.null_reg_ud(), tmp, brw_imm_ud(0), BRW_CONDITIONAL_NZ);
       set_predicate(BRW_PREDICATE_NORMAL, bld.emit(BRW_OPCODE_WHILE));
-   }
-}
-
-static void
-set_clip_cull_distance_masks(brw_shader &s)
-{
-   const shader_info &info = s.nir->info;
-
-   if (info.stage != MESA_SHADER_VERTEX &&
-       info.stage != MESA_SHADER_TESS_EVAL &&
-       info.stage != MESA_SHADER_GEOMETRY &&
-       info.stage != MESA_SHADER_MESH)
-      return;
-
-   if (info.outputs_written &
-       (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
-        VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1)) {
-
-      uint32_t clip_mask = BITFIELD_MASK(info.clip_distance_array_size);
-
-      uint32_t cull_mask = BITFIELD_RANGE(info.clip_distance_array_size,
-                                          info.cull_distance_array_size);
-
-      if (info.stage == MESA_SHADER_MESH) {
-         struct brw_mesh_prog_data *prog_data = brw_mesh_prog_data(s.prog_data);
-         prog_data->clip_distance_mask = clip_mask;
-         prog_data->cull_distance_mask = cull_mask;
-      } else {
-         struct brw_vue_prog_data *prog_data = brw_vue_prog_data(s.prog_data);
-         prog_data->clip_distance_mask = clip_mask;
-         prog_data->cull_distance_mask = cull_mask;
-      }
    }
 }
 
@@ -6539,8 +6575,6 @@ brw_from_nir(brw_shader *s)
    if (ENABLE_TEST_DISPATCH_PACKING)
       brw_test_dispatch_packing(ntb.bld);
 
-   set_clip_cull_distance_masks(*s);
-
    emit_shader_float_controls_execution_mode(ntb);
 
    /* emit the arrays used for inputs and outputs - load/store intrinsics will
@@ -6551,7 +6585,7 @@ brw_from_nir(brw_shader *s)
 
    brw_from_nir_emit_impl(ntb, nir_shader_get_entrypoint((nir_shader *)ntb.nir));
 
-   if (s->stage >= MESA_SHADER_FRAGMENT)
+   if (s->stage > MESA_SHADER_FRAGMENT)
       ntb.bld.emit(SHADER_OPCODE_HALT_TARGET);
 
    ralloc_free(ntb.mem_ctx);

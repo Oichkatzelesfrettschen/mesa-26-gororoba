@@ -18,8 +18,12 @@ RESOURCE_TRACKER_ENTRIES = [
     "vkGetImageMemoryRequirements",
     "vkGetImageMemoryRequirements2",
     "vkGetImageDrmFormatModifierPropertiesEXT",
+    "vkGetImageSubresourceLayout",
     "vkBindImageMemory",
     "vkBindImageMemory2",
+    "vkBindImageMemory2KHR",
+    "vkBindBufferMemory2",
+    "vkBindBufferMemory2KHR",
     "vkCreateBuffer",
     "vkDestroyBuffer",
     "vkGetBufferMemoryRequirements",
@@ -46,8 +50,19 @@ RESOURCE_TRACKER_ENTRIES = [
     "vkCreateSamplerYcbcrConversion",
     "vkDestroySamplerYcbcrConversion",
     "vkUpdateDescriptorSetWithTemplate",
+    "vkUpdateDescriptorSetWithTemplateKHR",
+    "vkCmdPushDescriptorSet",
+    "vkCmdPushDescriptorSetKHR",
+    "vkCmdPushDescriptorSetWithTemplate",
+    "vkCmdPushDescriptorSetWithTemplateKHR",
+    "vkCmdPushDescriptorSet2",
+    "vkCmdPushDescriptorSet2KHR",
+    "vkCmdPushDescriptorSetWithTemplate2",
+    "vkCmdPushDescriptorSetWithTemplate2KHR",
     "vkGetPhysicalDeviceFormatProperties2",
+    "vkGetPhysicalDeviceFormatProperties2KHR",
     "vkGetPhysicalDeviceImageFormatProperties2",
+    "vkGetPhysicalDeviceImageFormatProperties2KHR",
     "vkBeginCommandBuffer",
     "vkEndCommandBuffer",
     "vkResetCommandBuffer",
@@ -61,6 +76,7 @@ RESOURCE_TRACKER_ENTRIES = [
     "vkGetFenceFdKHR",
     "vkGetFenceStatus",
     "vkWaitForFences",
+    "vkResetEvent",
     "vkCreateDescriptorPool",
     "vkDestroyDescriptorPool",
     "vkResetDescriptorPool",
@@ -69,6 +85,8 @@ RESOURCE_TRACKER_ENTRIES = [
     "vkCreateDescriptorSetLayout",
     "vkCmdExecuteCommands",
     "vkCmdBindDescriptorSets",
+    "vkCmdBindDescriptorSets2",
+    "vkCmdBindDescriptorSets2KHR",
     "vkDestroyDescriptorSetLayout",
     "vkAllocateCommandBuffers",
     "vkQueueSignalReleaseImageANDROID",
@@ -85,14 +103,13 @@ RESOURCE_TRACKER_ENTRIES = [
     "vkSetBufferCollectionImageConstraintsFUCHSIA",
     "vkSetBufferCollectionBufferConstraintsFUCHSIA",
     "vkGetBufferCollectionPropertiesFUCHSIA",
-    "vkSetPrivateData",
-    "vkSetPrivateDataKHR",
-    "vkGetPrivateData",
-    "vkGetPrivateDataKHR",
-    "vkCreatePrivateDataSlot",
-    "vkCreatePrivateDataSlotEXT",
-    "vkDestroyPrivateDataSlot",
-    "vkDestroyPrivateDataSlotEXT",
+    "vkCopyMemoryToImage",
+    "vkCopyMemoryToImageEXT",
+    "vkCopyImageToMemory",
+    "vkCopyImageToMemoryEXT",
+    "vkFlushMappedMemoryRanges",
+    "vkInvalidateMappedMemoryRanges",
+    "vkCreatePipelineLayout",
 ]
 
 SUCCESS_VAL = {
@@ -113,6 +130,7 @@ NON_AUTOGEN_ENTRYPOINTS = [
     "vkGetDeviceProcAddr",
     "vkEnumeratePhysicalDevices",
     "vkEnumeratePhysicalDeviceGroups",
+    "vkEnumeratePhysicalDeviceGroupsKHR",
     "vkCreateDevice",
     "vkDestroyDevice",
     # Manual alloc/free + vk_*_init/free() call w/ special params
@@ -122,7 +140,6 @@ NON_AUTOGEN_ENTRYPOINTS = [
     "vkAllocateCommandBuffers",
     "vkResetCommandPool",
     "vkFreeCommandBuffers",
-    "vkResetCommandPool",
     # Transform feedback
     "vkCmdBeginTransformFeedbackEXT",
     # Special cases to handle struct translations in the pNext chain
@@ -134,6 +151,15 @@ NON_AUTOGEN_ENTRYPOINTS = [
     "vkGetDeviceQueue",
     "vkGetDeviceQueue2",
     "vkGetPhysicalDeviceProperties",
+    "vkGetPhysicalDeviceImageFormatProperties",
+    "vkCreatePrivateDataSlot",
+    "vkCreatePrivateDataSlotEXT",
+    "vkDestroyPrivateDataSlot",
+    "vkDestroyPrivateDataSlotEXT",
+    "vkSetPrivateData",
+    "vkSetPrivateDataEXT",
+    "vkGetPrivateData",
+    "vkGetPrivateDataEXT",
     # Custom gfxstream functions
     "vkMapMemoryIntoAddressSpaceGOOGLE",
     "vkUpdateDescriptorSetWithTemplateSizedGOOGLE",
@@ -149,6 +175,10 @@ NON_AUTOGEN_ENTRYPOINTS = [
     "vkQueueHostSyncGOOGLE",
     "vkQueueSubmitAsyncGOOGLE",
     "vkQueueWaitIdleAsyncGOOGLE",
+    "vkResetFencesAsyncGOOGLE",
+    "vkResetCommandPoolAsyncGOOGLE",
+    "vkResetDescriptorPoolAsyncGOOGLE",
+    "vkResetEventAsyncGOOGLE",
     "vkQueueBindSparseAsyncGOOGLE",
     "vkGetLinearImageLayoutGOOGLE",
     "vkGetLinearImageLayout2GOOGLE",
@@ -166,25 +196,20 @@ NON_AUTOGEN_ENTRYPOINTS = [
 ]
 
 # Handles that need to be translated to/from their corresponding gfxstream object types
-HANDLES_TRANSLATE = {
-    "VkInstance",
-    "VkPhysicalDevice",
-    "VkDevice",
-    "VkQueue",
-    "VkCommandPool",
-    "VkCommandBuffer",
-    "VkFence",
-    "VkSemaphore",
-    # TODO: Still need this translation to avoid descriptorSets crash
-    "VkBuffer",
-}
+HANDLES_TRANSLATE = set()
+
+HANDLES_POST_CREATE_INIT_DEVICE = set()
 
 # Types that have a corresponding method for transforming
 # an input list to its internal counterpart
 TYPES_TRANSFORM_LIST_METHOD = {
-    "VkFence",
-    "VkSemaphore",
-    "VkSemaphoreSubmitInfo",
+    "VkSemaphore": "FilterNoopSemaphores",
+    "VkSemaphoreSubmitInfo": "FilterNoopSemaphoreSubmitInfos",
+}
+
+TYPES_HAS_NOOP_LIST_METHOD = {
+    "VkSemaphore": "HasNoopSemaphores",
+    "VkSemaphoreSubmitInfo": "HasNoopSemaphoreSubmitInfos",
 }
 
 def is_cmdbuf_dispatch(api):
@@ -228,7 +253,10 @@ def typeNameToObjectType(typeName):
     return "gfxstream_vk_%s" % typeNameToBaseName(typeName)
 
 def transformListFuncName(typeName):
-    return "transform%sList" % (typeName)
+    return TYPES_TRANSFORM_LIST_METHOD[typeName]
+
+def hasNoopListFuncName(typeName):
+    return TYPES_HAS_NOOP_LIST_METHOD[typeName]
 
 def isAllocatorParam(param):
     ALLOCATOR_TYPE_NAME = "VkAllocationCallbacks"
@@ -292,21 +320,23 @@ class VulkanFuncTable(VulkanWrapperGenerator):
         def handleTranslationRequired(typeName):
             return typeName in HANDLE_TYPES and typeName in HANDLES_TRANSLATE
 
-        def translationRequired(typeName):
-            if isCompoundType(typeName):
-                struct = typeInfo.structs[typeName]
+        def paramTranslationRequired(param):
+            if isArrayParam(param) and param.typeName in TYPES_TRANSFORM_LIST_METHOD:
+                return True
+            if isCompoundType(param.typeName):
+                struct = typeInfo.structs[param.typeName]
                 for member in struct.members:
-                    if translationRequired(member.typeName):
+                    if paramTranslationRequired(member):
                         return True
                 return False
             else:
-                return handleTranslationRequired(typeName)
+                return handleTranslationRequired(param.typeName)
 
         def genDestroyGfxstreamObjects():
             destroyParam = getDestroyParam(api)
             if not destroyParam:
                 return
-            if not translationRequired(destroyParam.typeName):
+            if not handleTranslationRequired(destroyParam.typeName):
                 return
             objectName = paramNameToObjectName(destroyParam.paramName)
             allocatorParam = "NULL"
@@ -322,7 +352,7 @@ class VulkanFuncTable(VulkanWrapperGenerator):
             cgen.funcCall(
                 None,
                 "vk_object_free",
-                ["&%s->vk" % paramNameToObjectName(deviceParam.paramName), allocatorParam, mesaObjectDestroy]
+                ["&%s->base" % paramNameToObjectName(deviceParam.paramName), allocatorParam, mesaObjectDestroy]
             )
 
         def genMesaObjectAlloc(allocCallLhs):
@@ -340,7 +370,7 @@ class VulkanFuncTable(VulkanWrapperGenerator):
             cgen.funcCall(
                 allocCallLhs,
                 "(%s *)vk_object_zalloc" % objectType,
-                ["&%s->vk" % paramNameToObjectName(deviceParam.paramName), allocatorParam, ("sizeof(%s)" % objectType), typeNameToVkObjectType(createParam.typeName)]
+                ["&%s->base" % paramNameToObjectName(deviceParam.paramName), allocatorParam, ("sizeof(%s)" % objectType), typeNameToVkObjectType(createParam.typeName)]
             )
 
         # Alloc/create gfxstream_vk_* object
@@ -391,7 +421,7 @@ class VulkanFuncTable(VulkanWrapperGenerator):
             internalArray = None
             if 0 == nestLevel:
                 internalArray = "internal_%s" % param.paramName
-                cgen.stmt("std::vector<%s> %s(%s)" % (param.typeName, internalArray, countParamName))
+                cgen.stmt("std::vector<%s> %s" % (param.typeName, internalArray))
             elif 1 == nestLevel or 2 == nestLevel:
                 internalArray = internalNestedParamName(param)
                 if isArrayParam(param):
@@ -403,18 +433,32 @@ class VulkanFuncTable(VulkanWrapperGenerator):
                 raise
             if isCompoundType(param.typeName):
                 for member in typeInfo.structs[param.typeName].members:
-                    if translationRequired(member.typeName):
+                    if paramTranslationRequired(member):
                         if handleTranslationRequired(member.typeName) and not isArrayParam(member):
                             # No declarations for non-array handleType
                             continue
                         genInternalArrayDeclarations(member, countParamName, nestLevel + 1)
             return internalArray
 
+        def genCompoundHasNoopExpr(structTypeName, elemExpr):
+            checks = []
+            for member in typeInfo.structs[structTypeName].members:
+                if not paramTranslationRequired(member):
+                    continue
+                if isArrayParam(member) and member.typeName in TYPES_HAS_NOOP_LIST_METHOD:
+                    checks.append("%s(%s.%s, %s.%s)" % (
+                        hasNoopListFuncName(member.typeName),
+                        elemExpr, member.paramName,
+                        elemExpr, member.attribs["len"]))
+                else:
+                    return None
+            return " || ".join(checks) if checks else None
+
         def genInternalCompoundType(param, outName, inName, currLoopVar):
             nextLoopVar = None
             cgen.stmt("%s = %s" % (outName, inName))
             for member in typeInfo.structs[param.typeName].members:
-                if not translationRequired(member.typeName):
+                if not paramTranslationRequired(member):
                     continue
                 cgen.line("/* %s::%s */" % (param.typeName, member.paramName))
                 nestedOutName = ("%s[%s]" % (internalNestedParamName(member), currLoopVar))
@@ -456,13 +500,33 @@ class VulkanFuncTable(VulkanWrapperGenerator):
                     if member.isOptional:
                         cgen.endIf()
 
-        def genInternalArray(param, countParamName, outArrayName, inArrayName, loopVar):
+        def genInternalArray(param, countParamName, outArrayName, inArrayName, loopVar, topLevel=False):
             if param.typeName in TYPES_TRANSFORM_LIST_METHOD:
-                # Use the corresponding transformList call
+                if topLevel and param.typeName in TYPES_HAS_NOOP_LIST_METHOD:
+                    cgen.beginIf("%s(%s, %s)" % (hasNoopListFuncName(param.typeName), inArrayName, countParamName))
+                    cgen.funcCall(outArrayName, transformListFuncName(param.typeName), [inArrayName, countParamName])
+                    cgen.stmt("%s = %s.data()" % (inArrayName, outArrayName))
+                    cgen.stmt("%s = %s.size()" % (countParamName, outArrayName))
+                    cgen.endIf()
+                    return inArrayName
                 cgen.funcCall(outArrayName, transformListFuncName(param.typeName), [inArrayName, countParamName])
                 cgen.stmt("%s = %s.data()" % (inArrayName, outArrayName))
                 cgen.stmt("%s = %s.size()" % (countParamName, outArrayName))
+                return "%s.data()" % outArrayName
             else:
+                hasNoopExpr = genCompoundHasNoopExpr(param.typeName, "%s[%s]" % (inArrayName, loopVar)) if (topLevel and isCompoundType(param.typeName)) else None
+                if hasNoopExpr:
+                    hasNoopVar = "hasNoop_%s" % param.paramName
+                    cgen.stmt("bool %s = false" % hasNoopVar)
+                    cgen.beginIf(inArrayName)
+                    cgen.beginFor("uint32_t %s = 0" % loopVar, "%s < %s && !%s" % (loopVar, countParamName, hasNoopVar), "++%s" % loopVar)
+                    cgen.beginIf(hasNoopExpr)
+                    cgen.stmt("%s = true" % hasNoopVar)
+                    cgen.endIf()
+                    cgen.endFor()
+                    cgen.endIf()
+                    cgen.beginIf(hasNoopVar)
+                cgen.stmt("%s.resize(%s)" % (outArrayName, countParamName))
                 cgen.beginFor("uint32_t %s = 0" % loopVar, "%s < %s" % (loopVar, countParamName), "++%s" % loopVar)
                 if param.isOptional:
                     cgen.beginIf(inArrayName)
@@ -474,6 +538,10 @@ class VulkanFuncTable(VulkanWrapperGenerator):
                 if param.isOptional:
                     cgen.endIf()
                 cgen.endFor()
+                if hasNoopExpr:
+                    cgen.stmt("%s = %s.data()" % (inArrayName, outArrayName))
+                    cgen.endIf()
+                    return inArrayName
             return "%s.data()" % outArrayName
 
         # Translate params into params needed for gfxstream-internal
@@ -483,7 +551,7 @@ class VulkanFuncTable(VulkanWrapperGenerator):
             outParams = copy.deepcopy(api.parameters)
             nextLoopVar = getNextLoopVar()
             for param in outParams:
-                if not translationRequired(param.typeName):
+                if not paramTranslationRequired(param):
                     continue
                 elif isArrayParam(param) or isCompoundType(param.typeName):
                     if param.possiblyOutput():
@@ -496,7 +564,7 @@ class VulkanFuncTable(VulkanWrapperGenerator):
                     if "len" in param.attribs:
                         countParamName = param.attribs["len"]
                     internalArrayName = genInternalArrayDeclarations(param, countParamName)
-                    param.paramName = genInternalArray(param, countParamName, internalArrayName, param.paramName, nextLoopVar)
+                    param.paramName = genInternalArray(param, countParamName, internalArrayName, param.paramName, nextLoopVar, topLevel=True)
                 elif 0 == param.pointerIndirectionLevels:
                     if param.isOptional:
                         param.paramName = ("%s ? %s->%s : VK_NULL_HANDLE" % (paramNameToObjectName(param.paramName), paramNameToObjectName(param.paramName), INTERNAL_OBJECT_NAME))
@@ -511,9 +579,9 @@ class VulkanFuncTable(VulkanWrapperGenerator):
 
         def genEncoderOrResourceTrackerCall(declareResources=True):
             if is_cmdbuf_dispatch(api):
-                cgen.stmt("auto vkEnc = gfxstream::vk::ResourceTracker::getCommandBufferEncoder(%s->%s)" % (paramNameToObjectName(api.parameters[0].paramName), INTERNAL_OBJECT_NAME))
+                cgen.stmt("auto vkEnc = gfxstream::vk::ResourceTracker::getCommandBufferEncoder(%s)" % api.parameters[0].paramName)
             elif is_queue_dispatch(api):
-                cgen.stmt("auto vkEnc = gfxstream::vk::ResourceTracker::getQueueEncoder(%s->%s)" % (paramNameToObjectName(api.parameters[0].paramName), INTERNAL_OBJECT_NAME))
+                cgen.stmt("auto vkEnc = gfxstream::vk::ResourceTracker::getQueueEncoder(%s)" % api.parameters[0].paramName)
             else:
                 cgen.stmt("auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder()")
             callLhs = None
@@ -536,6 +604,7 @@ class VulkanFuncTable(VulkanWrapperGenerator):
 
         def genReturnExpression():
             retTypeName = api.getRetTypeExpr()
+            retVar = api.getRetVarExpr()
             # Set the createParam output, if applicable
             createParam = getCreateParam(api)
             if createParam and handleTranslationRequired(createParam.typeName):
@@ -548,6 +617,14 @@ class VulkanFuncTable(VulkanWrapperGenerator):
                     "%s_to_handle" % typeNameToObjectType(createParam.typeName),
                     [paramNameToObjectName(createParam.paramName)]
                 )
+            elif createParam and createParam.typeName in HANDLES_POST_CREATE_INIT_DEVICE:
+                deviceParam = api.parameters[0]
+                if "VkDevice" == deviceParam.typeName and retVar:
+                    cgen.beginIf("%s == %s" % (SUCCESS_VAL[retTypeName][0], retVar))
+                    gfxstreamDevice = genVkFromHandle(deviceParam, deviceParam.paramName)
+                    gfxstreamObject = genVkFromHandle(createParam, "*%s" % createParam.paramName)
+                    cgen.stmt("%s->base.base.device = &%s->base" % (gfxstreamObject, gfxstreamDevice))
+                    cgen.endIf()
 
             if retTypeName != "void":
                 cgen.stmt("return %s" % api.getRetVarExpr())
@@ -575,10 +652,10 @@ class VulkanFuncTable(VulkanWrapperGenerator):
             # Make encoder/resource-tracker call
             if retVar and createdObject:
                 cgen.beginIf("%s == %s" % (SUCCESS_VAL[retTypeName][0], retVar))
+                genEncoderOrResourceTrackerCall()
+                cgen.endIf()
             else:
-                cgen.beginBlock()
-            genEncoderOrResourceTrackerCall()
-            cgen.endBlock()
+                genEncoderOrResourceTrackerCall()
             # Destroy gfxstream objects
             genDestroyGfxstreamObjects()
             # Set output / return variables

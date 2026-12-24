@@ -471,7 +471,7 @@ emit_ssbos(struct fd_context *ctx, struct fd_ringbuffer *ring,
          CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
          CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
          CP_LOAD_STATE4_0_NUM_UNIT(count));
-   OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(0) |
+   OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER) |
          CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
    for (unsigned i = 0; i < count; i++) {
       struct pipe_shader_buffer *buf = &so->sb[i];
@@ -491,7 +491,7 @@ emit_ssbos(struct fd_context *ctx, struct fd_ringbuffer *ring,
          CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
          CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
          CP_LOAD_STATE4_0_NUM_UNIT(count));
-   OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(1) |
+   OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) |
          CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
    for (unsigned i = 0; i < count; i++) {
       struct pipe_shader_buffer *buf = &so->sb[i];
@@ -555,7 +555,7 @@ fd4_emit_vertex_bufs(struct fd_ringbuffer *ring, struct fd4_emit *emit)
          bool isint = util_format_is_pure_integer(pfmt);
          uint32_t fs = util_format_get_blocksize(pfmt);
          uint32_t off = vb->buffer_offset + elem->src_offset;
-         uint32_t size = vb->buffer.resource->width0 - off;
+         uint32_t size = rsc ? vb->buffer.resource->width0 - off : 0;
          assert(fmt != VFMT4_NONE);
 
          OUT_PKT0(ring, REG_A4XX_VFD_FETCH(j), 4);
@@ -564,7 +564,11 @@ fd4_emit_vertex_bufs(struct fd_ringbuffer *ring, struct fd4_emit *emit)
                            COND(elem->instance_divisor,
                                 A4XX_VFD_FETCH_INSTR_0_INSTANCED) |
                            COND(switchnext, A4XX_VFD_FETCH_INSTR_0_SWITCHNEXT));
-         OUT_RELOC(ring, rsc->bo, off, 0, 0);
+         /* undefined results are allowed here, a crash is not */
+         if (rsc)
+            OUT_RELOC(ring, rsc->bo, off, 0, 0);
+         else
+            OUT_RING(ring, 0); /* VFD_FETCH_INSTR_1 */
          OUT_RING(ring, A4XX_VFD_FETCH_INSTR_2_SIZE(size));
          OUT_RING(ring, A4XX_VFD_FETCH_INSTR_3_STEPRATE(
                            MAX2(1, elem->instance_divisor)));
@@ -831,7 +835,7 @@ fd4_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
       /* if we have depth/stencil, we need at least on MRT: */
       if (pfb->zsbuf.texture)
          n = MAX2(1, n);
-      fd4_program_emit(ring, emit, n, pfb->cbufs);
+      fd4_program_emit(ctx, ring, emit, n, pfb->cbufs);
    }
 
    if (!emit->skip_consts) { /* evil hack to deal sanely with clear path */
@@ -942,9 +946,6 @@ fd4_emit_cs_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
 void
 fd4_emit_restore(struct fd_batch *batch, struct fd_ringbuffer *ring)
 {
-   struct fd_context *ctx = batch->ctx;
-   struct fd4_context *fd4_ctx = fd4_context(ctx);
-
    OUT_PKT0(ring, REG_A4XX_RBBM_PERFCTR_CTL, 1);
    OUT_RING(ring, 0x00000001);
 
@@ -1051,14 +1052,6 @@ fd4_emit_restore(struct fd_batch *batch, struct fd_ringbuffer *ring)
                      CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS |
                      CP_SET_DRAW_STATE__0_GROUP_ID(0));
    OUT_RING(ring, CP_SET_DRAW_STATE__1_ADDR_LO(0));
-
-   OUT_PKT0(ring, REG_A4XX_SP_VS_PVT_MEM_PARAM, 2);
-   OUT_RING(ring, 0x08000001);                    /* SP_VS_PVT_MEM_PARAM */
-   OUT_RELOC(ring, fd4_ctx->vs_pvt_mem, 0, 0, 0); /* SP_VS_PVT_MEM_ADDR */
-
-   OUT_PKT0(ring, REG_A4XX_SP_FS_PVT_MEM_PARAM, 2);
-   OUT_RING(ring, 0x08000001);                    /* SP_FS_PVT_MEM_PARAM */
-   OUT_RELOC(ring, fd4_ctx->fs_pvt_mem, 0, 0, 0); /* SP_FS_PVT_MEM_ADDR */
 
    OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
    OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |

@@ -95,6 +95,7 @@ struct ttn_compile {
    bool cap_position_is_sysval;
    bool cap_point_is_sysval;
    bool cap_samplers_as_deref;
+   bool cap_images_as_deref;
    bool cap_integers;
    bool cap_tg4_component_in_swizzle;
 };
@@ -876,81 +877,6 @@ ttn_alu(nir_builder *b, nir_op op, unsigned dest_bitsize, nir_def **src)
    return def;
 }
 
-/* EXP - Approximate Exponential Base 2
- *  dst.x = 2^{\lfloor src.x\rfloor}
- *  dst.y = src.x - \lfloor src.x\rfloor
- *  dst.z = 2^{src.x}
- *  dst.w = 1.0
- */
-static nir_def *
-ttn_exp(nir_builder *b, nir_def **src)
-{
-   nir_def *srcx = ttn_channel(b, src[0], X);
-
-   return nir_vec4(b, nir_fexp2(b, nir_ffloor(b, srcx)),
-                      nir_fsub(b, srcx, nir_ffloor(b, srcx)),
-                      nir_fexp2(b, srcx),
-                      nir_imm_float(b, 1.0));
-}
-
-/* LOG - Approximate Logarithm Base 2
- *  dst.x = \lfloor\log_2{|src.x|}\rfloor
- *  dst.y = \frac{|src.x|}{2^{\lfloor\log_2{|src.x|}\rfloor}}
- *  dst.z = \log_2{|src.x|}
- *  dst.w = 1.0
- */
-static nir_def *
-ttn_log(nir_builder *b, nir_def **src)
-{
-   nir_def *abs_srcx = nir_fabs(b, ttn_channel(b, src[0], X));
-   nir_def *log2 = nir_flog2(b, abs_srcx);
-
-   return nir_vec4(b, nir_ffloor(b, log2),
-                      nir_fdiv(b, abs_srcx, nir_fexp2(b, nir_ffloor(b, log2))),
-                      nir_flog2(b, abs_srcx),
-                      nir_imm_float(b, 1.0));
-}
-
-/* DST - Distance Vector
- *   dst.x = 1.0
- *   dst.y = src0.y \times src1.y
- *   dst.z = src0.z
- *   dst.w = src1.w
- */
-static nir_def *
-ttn_dst(nir_builder *b, nir_def **src)
-{
-   return nir_vec4(b, nir_imm_float(b, 1.0),
-                      nir_fmul(b, ttn_channel(b, src[0], Y),
-                                  ttn_channel(b, src[1], Y)),
-                      ttn_channel(b, src[0], Z),
-                      ttn_channel(b, src[1], W));
-}
-
-/* LIT - Light Coefficients
- *  dst.x = 1.0
- *  dst.y = max(src.x, 0.0)
- *  dst.z = (src.x > 0.0) ? max(src.y, 0.0)^{clamp(src.w, -128.0, 128.0))} : 0
- *  dst.w = 1.0
- */
-static nir_def *
-ttn_lit(nir_builder *b, nir_def **src)
-{
-   nir_def *src0_y = ttn_channel(b, src[0], Y);
-   nir_def *wclamp = nir_fmax(b, nir_fmin(b, ttn_channel(b, src[0], W),
-                                              nir_imm_float(b, 128.0)),
-                                  nir_imm_float(b, -128.0));
-   nir_def *pow = nir_fpow(b, nir_fmax(b, src0_y, nir_imm_float(b, 0.0)),
-                               wclamp);
-   nir_def *z = nir_bcsel(b, nir_flt_imm(b, ttn_channel(b, src[0], X), 0.0),
-                                 nir_imm_float(b, 0.0), pow);
-
-   return nir_vec4(b, nir_imm_float(b, 1.0),
-                      nir_fmax(b, ttn_channel(b, src[0], X),
-                                  nir_imm_float(b, 0.0)),
-                      z, nir_imm_float(b, 1.0));
-}
-
 static void
 ttn_barrier(nir_builder *b)
 {
@@ -1344,13 +1270,17 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
    }
 
    if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXD) {
-      instr->src[src_number] =
-         nir_tex_src_for_ssa(nir_tex_src_ddx,
-               nir_trim_vector(b, src[1], nir_tex_instr_src_size(instr, src_number)));
+      instr->src[src_number].src_type = nir_tex_src_ddx;
+      instr->src[src_number].src =
+         nir_src_for_ssa(nir_trim_vector(b, src[1],
+                                         nir_tex_instr_src_size(instr,
+                                                                src_number)));
       src_number++;
-      instr->src[src_number] =
-         nir_tex_src_for_ssa(nir_tex_src_ddy,
-               nir_trim_vector(b, src[2], nir_tex_instr_src_size(instr, src_number)));
+      instr->src[src_number].src_type = nir_tex_src_ddy;
+      instr->src[src_number].src =
+         nir_src_for_ssa(nir_trim_vector(b, src[2],
+                                         nir_tex_instr_src_size(instr,
+                                                                src_number)));
       src_number++;
    }
 
@@ -1393,8 +1323,9 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
       src.swizzle[2] = tex_offset->SwizzleZ;
       src.swizzle[3] = TGSI_SWIZZLE_W;
 
-      instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_offset,
-                                                   nir_mov_alu(b, src, nir_tex_instr_src_size(instr, src_number)));
+      instr->src[src_number].src_type = nir_tex_src_offset;
+      instr->src[src_number].src = nir_src_for_ssa(
+         nir_mov_alu(b, src, nir_tex_instr_src_size(instr, src_number)));
       src_number++;
    }
 
@@ -1566,10 +1497,12 @@ ttn_mem(struct ttn_compile *c, nir_def **src)
 
       switch (tgsi_inst->Instruction.Opcode) {
       case TGSI_OPCODE_LOAD:
-         op = nir_intrinsic_image_deref_load;
+         op = c->cap_images_as_deref ? nir_intrinsic_image_deref_load :
+                                       nir_intrinsic_image_load;
          break;
       case TGSI_OPCODE_STORE:
-         op = nir_intrinsic_image_deref_store;
+         op = c->cap_images_as_deref ? nir_intrinsic_image_deref_store :
+                                       nir_intrinsic_image_store;
          break;
       default:
          UNREACHABLE("unexpected file opcode");
@@ -1577,10 +1510,12 @@ ttn_mem(struct ttn_compile *c, nir_def **src)
 
       instr = nir_intrinsic_instr_create(b->shader, op);
 
-      /* Set the image variable dereference. */
       enum glsl_sampler_dim dim;
       bool is_array;
       get_texture_info(tgsi_inst->Memory.Texture, &dim, NULL, &is_array);
+
+      nir_intrinsic_set_image_dim(instr, dim);
+      nir_intrinsic_set_image_array(instr, is_array);
 
       enum glsl_base_type base_type = get_image_base_type(tgsi_inst);
       enum gl_access_qualifier access = get_mem_qualifier(tgsi_inst);
@@ -1589,16 +1524,34 @@ ttn_mem(struct ttn_compile *c, nir_def **src)
          get_image_var(c, resource_index,
                        dim, is_array, base_type, access,
                        tgsi_inst->Memory.Format);
-      nir_deref_instr *image_deref = nir_build_deref_var(b, image);
-      const struct glsl_type *type = image_deref->type;
 
-      nir_intrinsic_set_access(instr, image_deref->var->data.access);
+      nir_intrinsic_set_access(instr, image->data.access);
+      nir_intrinsic_set_format(instr, tgsi_inst->Memory.Format);
 
-      instr->src[0] = nir_src_for_ssa(&image_deref->def);
+      if (tgsi_inst->Memory.Format != PIPE_FORMAT_NONE) {
+         nir_alu_type
+            nir_base_type = nir_get_nir_type_for_glsl_base_type(base_type);
+         if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE)
+            nir_intrinsic_set_src_type(instr, nir_base_type);
+         else
+            nir_intrinsic_set_dest_type(instr, nir_base_type);
+      }
+
+      if (c->cap_images_as_deref) {
+         nir_deref_instr *image_deref = nir_build_deref_var(b, image);
+         instr->src[0] = nir_src_for_ssa(&image_deref->def);
+      } else {
+         if (b->shader->options->lower_image_offset_to_range_base) {
+            nir_intrinsic_set_range_base(instr, resource_index);
+            instr->src[0] = nir_src_for_ssa(nir_imm_int(b, 0));
+         } else {
+            instr->src[0] = nir_src_for_ssa(nir_imm_int(b, resource_index));
+         }
+      }
       instr->src[1] = nir_src_for_ssa(src[addr_src_index]);
 
       /* Set the sample argument, which is undefined for single-sample images. */
-      if (glsl_get_sampler_dim(type) == GLSL_SAMPLER_DIM_MS) {
+      if (glsl_get_sampler_dim(image->type) == GLSL_SAMPLER_DIM_MS) {
          instr->src[2] = nir_src_for_ssa(ttn_channel(b, src[addr_src_index], W));
       } else {
          instr->src[2] = nir_src_for_ssa(nir_undef(b, 1, 32));
@@ -1636,16 +1589,12 @@ static const nir_op op_trans[TGSI_OPCODE_LAST] = {
    [TGSI_OPCODE_ARL] = 0,
    [TGSI_OPCODE_MOV] = nir_op_mov,
    [TGSI_OPCODE_FBFETCH] = nir_op_mov,
-   [TGSI_OPCODE_LIT] = 0,
    [TGSI_OPCODE_RCP] = nir_op_frcp,
    [TGSI_OPCODE_RSQ] = nir_op_frsq,
-   [TGSI_OPCODE_EXP] = 0,
-   [TGSI_OPCODE_LOG] = 0,
    [TGSI_OPCODE_MUL] = nir_op_fmul,
    [TGSI_OPCODE_ADD] = nir_op_fadd,
    [TGSI_OPCODE_DP3] = 0,
    [TGSI_OPCODE_DP4] = 0,
-   [TGSI_OPCODE_DST] = 0,
    [TGSI_OPCODE_MIN] = nir_op_fmin,
    [TGSI_OPCODE_MAX] = nir_op_fmax,
    [TGSI_OPCODE_SLT] = nir_op_slt,
@@ -1662,9 +1611,6 @@ static const nir_op op_trans[TGSI_OPCODE_LAST] = {
    [TGSI_OPCODE_COS] = nir_op_fcos,
    [TGSI_OPCODE_KILL] = 0,
    [TGSI_OPCODE_PK2H] = 0, /* XXX */
-   [TGSI_OPCODE_PK2US] = 0, /* XXX */
-   [TGSI_OPCODE_PK4B] = 0, /* XXX */
-   [TGSI_OPCODE_PK4UB] = 0, /* XXX */
    [TGSI_OPCODE_SEQ] = nir_op_seq,
    [TGSI_OPCODE_SGT] = 0,
    [TGSI_OPCODE_SIN] = nir_op_fsin,
@@ -1707,8 +1653,6 @@ static const nir_op op_trans[TGSI_OPCODE_LAST] = {
    [TGSI_OPCODE_XOR] = nir_op_ixor,
    [TGSI_OPCODE_TXF] = 0,
    [TGSI_OPCODE_TXQ] = 0,
-
-   [TGSI_OPCODE_CONT] = 0,
 
    [TGSI_OPCODE_EMIT] = 0, /* XXX */
    [TGSI_OPCODE_ENDPRIM] = 0, /* XXX */
@@ -1872,22 +1816,6 @@ ttn_emit_instruction(struct ttn_compile *c)
       dst = nir_f2i32(b, nir_ffloor(b, src[0]));
       break;
 
-   case TGSI_OPCODE_EXP:
-      dst = ttn_exp(b, src);
-      break;
-
-   case TGSI_OPCODE_LOG:
-      dst = ttn_log(b, src);
-      break;
-
-   case TGSI_OPCODE_DST:
-      dst = ttn_dst(b, src);
-      break;
-
-   case TGSI_OPCODE_LIT:
-      dst = ttn_lit(b, src);
-      break;
-
    case TGSI_OPCODE_DP2:
       dst = nir_fdot2(b, src[0], src[1]);
       break;
@@ -1986,10 +1914,6 @@ ttn_emit_instruction(struct ttn_compile *c)
 
    case TGSI_OPCODE_BRK:
       nir_jump(b, nir_jump_break);
-      break;
-
-   case TGSI_OPCODE_CONT:
-      nir_jump(b, nir_jump_continue);
       break;
 
    case TGSI_OPCODE_ENDLOOP:
@@ -2210,6 +2134,7 @@ ttn_read_pipe_caps(struct ttn_compile *c,
                    struct pipe_screen *screen)
 {
    c->cap_samplers_as_deref = screen->caps.nir_samplers_as_deref;
+   c->cap_images_as_deref = screen->caps.nir_images_as_deref;
    c->cap_face_is_sysval = screen->caps.fs_face_is_integer_sysval;
    c->cap_position_is_sysval = screen->caps.fs_position_is_sysval;
    c->cap_point_is_sysval = screen->caps.fs_point_is_sysval;
@@ -2529,7 +2454,6 @@ ttn_finalize_nir(struct ttn_compile *c, struct pipe_screen *screen)
    NIR_PASS(_, nir, nir_lower_reg_intrinsics_to_ssa);
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_system_values);
    NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
@@ -2672,20 +2596,6 @@ tgsi_to_nir(const void *tgsi_tokens,
 
    if (cache)
       save_nir_to_disk_cache(cache, key, s);
-
-   return s;
-}
-
-struct nir_shader *
-tgsi_to_nir_noscreen(const void *tgsi_tokens,
-                     const nir_shader_compiler_options *options)
-{
-   struct ttn_compile *c;
-   struct nir_shader *s;
-
-   c = ttn_compile_init(tgsi_tokens, options, NULL);
-   s = c->build.shader;
-   ralloc_free(c);
 
    return s;
 }

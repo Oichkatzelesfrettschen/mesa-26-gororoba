@@ -85,12 +85,13 @@ emit_bpermute(isel_context* ctx, Builder& bld, Temp index, Temp data)
       return bld.readlane(bld.def(s1), data, index);
 
    if ((ctx->options->gfx_level >= GFX8 && ctx->options->gfx_level < GFX10) ||
-       ctx->options->gfx_level >= GFX12 || ctx->program->wave_size == 32) {
-      /* wave32 or GFX8-9, GFX12+: bpermute works normally */
+       (ctx->options->gfx_level >= GFX12 && ctx->options->gfx_level < GFX13) ||
+       ctx->program->wave_size == 32) {
+      /* wave32 or GFX8-9, GFX12: bpermute works normally */
       Temp index_x4 = bld.vop2(aco_opcode::v_lshlrev_b32, bld.def(v1), Operand::c32(2u), index);
       return bld.ds(aco_opcode::ds_bpermute_b32, bld.def(v1), index_x4, data);
    } else if (ctx->options->gfx_level >= GFX11 || can_use_shared_vgprs(ctx)) {
-      /* GFX10-11.5 wave64 mode: emulate full-wave bpermute */
+      /* GFX10-11.5, GFX13 wave64 mode: emulate full-wave bpermute */
       Temp index_is_lo =
          bld.vopc(aco_opcode::v_cmp_ge_u32, bld.def(bld.lm), Operand::c32(31u), index);
       Builder::Result index_is_lo_split =
@@ -261,7 +262,7 @@ struct LoadEmitInfo {
    unsigned align_offset = 0;
    pipe_format format;
    nir_src* resource_src = NULL; /* should be equal to resource or NULL */
-   nir_src* offset_src = NULL; /* should be equal to offset or NULL */
+   nir_src* offset_src = NULL;   /* should be equal to offset or NULL */
    isel_context* ctx;
 
    ac_hw_cache_flags cache = {{0, 0, 0, 0}};
@@ -344,6 +345,10 @@ emit_load(isel_context* ctx, Builder& bld, const LoadEmitInfo& info,
       new_info.offset = Operand(as_temp(bld, offset));
       new_info.const_offset = reduced_const_offset;
 
+      /* If we split the load, prevent the callback from writing to dst directly */
+      if (num_vals)
+         new_info.dst = Temp();
+
       unsigned align = align_offset ? 1 << (ffs(align_offset) - 1) : align_mul;
 
       Temp val = params.callback(bld, new_info, bytes_needed, align);
@@ -394,6 +399,9 @@ emit_load(isel_context* ctx, Builder& bld, const LoadEmitInfo& info,
          vec->definitions[0] = Definition(tmp[0]);
          bld.insert(std::move(vec));
       }
+
+      if (component_size % 4 && info.dst.type() == RegType::vgpr)
+         reg_type = RegType::vgpr;
 
       if (tmp[0].bytes() % component_size) {
          /* trim tmp[0] */
@@ -556,6 +564,19 @@ mubuf_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_neede
       (info.sync.semantics & semantic_atomic) && info.component_size == 8 && align_ >= 8;
    bool use_mtbuf = false;
 
+   unsigned const_offset = info.const_offset;
+
+   /* Use SOFFSET to achieve correct bounds checking on GFX6-7 */
+   if (const_offset && idxen && bld.program->gfx_level <= GFX7) {
+      if (soffset.isTemp())
+         soffset = bld.sop2(aco_opcode::s_add_u32, bld.def(s1), bld.def(s1, scc), soffset,
+                            Operand::c32(const_offset));
+      else
+         soffset = Operand::c32(soffset.constantValue() + const_offset);
+
+      const_offset = 0;
+   }
+
    unsigned bytes_size = 0;
    aco_opcode op;
    if (bytes_needed == 1 || align_ % 2) {
@@ -581,8 +602,8 @@ mubuf_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_neede
       bytes_size = 16;
       op = aco_opcode::buffer_load_dwordx4;
    }
-   aco_ptr<Instruction> mubuf{
-      create_instruction(op, use_mtbuf ? Format::MTBUF : Format::MUBUF, 3 + 2 * info.disable_wqm, 1)};
+   aco_ptr<Instruction> mubuf{create_instruction(op, use_mtbuf ? Format::MTBUF : Format::MUBUF,
+                                                 3 + 2 * info.disable_wqm, 1)};
    mubuf->operands[0] = Operand(info.resource);
    mubuf->operands[1] = vaddr;
    mubuf->operands[2] = soffset;
@@ -591,7 +612,7 @@ mubuf_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_neede
       mubuf->mtbuf().idxen = idxen;
       mubuf->mtbuf().cache = info.cache;
       mubuf->mtbuf().sync = info.sync;
-      mubuf->mtbuf().offset = info.const_offset;
+      mubuf->mtbuf().offset = const_offset;
       mubuf->mtbuf().dfmt = V_008F0C_BUF_DATA_FORMAT_32_32;
       mubuf->mtbuf().nfmt = V_008F0C_BUF_NUM_FORMAT_UINT;
       init_disable_wqm(bld, mubuf->mtbuf(), info.disable_wqm);
@@ -600,7 +621,7 @@ mubuf_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_neede
       mubuf->mubuf().idxen = idxen;
       mubuf->mubuf().cache = info.cache;
       mubuf->mubuf().sync = info.sync;
-      mubuf->mubuf().offset = info.const_offset;
+      mubuf->mubuf().offset = const_offset;
       init_disable_wqm(bld, mubuf->mubuf(), info.disable_wqm);
    }
    RegClass rc = RegClass::get(RegType::vgpr, bytes_size);
@@ -659,6 +680,8 @@ mubuf_load_format_callback(Builder& bld, const LoadEmitInfo& info, unsigned byte
       }
    }
 
+   bool unpacked_d16 = info.component_size == 2 && bld.program->dev.has_unpacked_d16;
+
    aco_ptr<Instruction> mubuf{
       create_instruction(op, Format::MUBUF, 3 + info.tfe + 2 * info.disable_wqm, 1)};
    mubuf->operands[0] = Operand(info.resource);
@@ -670,13 +693,37 @@ mubuf_load_format_callback(Builder& bld, const LoadEmitInfo& info, unsigned byte
    mubuf->mubuf().sync = info.sync;
    mubuf->mubuf().offset = info.const_offset;
    mubuf->mubuf().tfe = info.tfe;
-   RegClass rc = RegClass::get(RegType::vgpr, bytes_needed);
-   Temp val = rc == info.dst.regClass() ? info.dst : bld.tmp(rc);
+   RegClass rc = RegClass::get(RegType::vgpr, bytes_needed * (unpacked_d16 ? 2 : 1));
+   Temp val = !unpacked_d16 && rc == info.dst.regClass() ? info.dst : bld.tmp(rc);
    if (info.tfe)
       mubuf->operands[3] = emit_tfe_init(bld, val);
    init_disable_wqm(bld, mubuf->mubuf(), info.disable_wqm);
    mubuf->definitions[0] = Definition(val);
    bld.insert(std::move(mubuf));
+
+   if (unpacked_d16) {
+      rc = RegClass::get(RegType::vgpr, bytes_needed);
+      Temp unpacked_val = val;
+      val = rc == info.dst.regClass() ? info.dst : bld.tmp(rc);
+
+      unsigned num_components = bytes_needed / 2;
+      aco_ptr<Instruction> split{
+         create_instruction(aco_opcode::p_split_vector, Format::PSEUDO, 1, num_components * 2)};
+      split->operands[0] = Operand(unpacked_val);
+
+      aco_ptr<Instruction> vec{
+         create_instruction(aco_opcode::p_create_vector, Format::PSEUDO, num_components, 1)};
+      vec->definitions[0] = Definition(val);
+
+      for (unsigned i = 0; i < num_components; i++) {
+         split->definitions[i * 2] = bld.def(v2b);
+         split->definitions[i * 2 + 1] = bld.def(v2b);
+         vec->operands[i] = Operand(split->definitions[i * 2].getTemp());
+      }
+
+      bld.insert(std::move(split));
+      bld.insert(std::move(vec));
+   }
 
    return val;
 }
@@ -755,18 +802,32 @@ add64_const64(Builder& bld, Temp addr, uint64_t offset)
 }
 
 Format
-lower_global_address(isel_context* ctx, Builder& bld, uint32_t offset_in, Temp* address_inout,
-                     uint32_t* const_offset_inout, Temp* offset_inout, nir_src* offset_src)
+lower_global_address(isel_context* ctx, Builder& bld, uint32_t payload_size, uint32_t offset_in,
+                     Temp* address_inout, uint32_t* const_offset_inout, Temp* offset_inout,
+                     nir_src* offset_src)
 {
    Temp address = *address_inout;
    uint64_t const_offset = *const_offset_inout + offset_in;
    Temp offset = *offset_inout;
 
    Format format = Format::MUBUF;
-   if (bld.program->gfx_level >= GFX9)
+
+   if (bld.program->gfx_level >= GFX9) {
       format = Format::GLOBAL;
-   else if (bld.program->gfx_level >= GFX7 && address.type() == RegType::vgpr)
-      format = Format::FLAT;
+   } else {
+      /* If offset + payload_size can overflow, the access would be partially out of bounds
+       * for the descriptor we are using. 64bit offset mubuf doesn't have any bounds checking.
+       */
+      if (address.type() == RegType::sgpr && offset.id() &&
+          add_might_overflow(ctx, offset_src, payload_size)) {
+         address = add64_32(bld, address, Operand(offset));
+         offset = Temp();
+         offset_src = nullptr;
+      }
+
+      if (bld.program->gfx_level >= GFX7 && address.type() == RegType::vgpr)
+         format = Format::FLAT;
+   }
 
    uint64_t max_const_offset_plus_one =
       1; /* GFX7/8/9: FLAT loads do not support constant offsets */
@@ -777,7 +838,9 @@ lower_global_address(isel_context* ctx, Builder& bld, uint32_t offset_in, Temp* 
    uint64_t excess_offset = const_offset - (const_offset % max_const_offset_plus_one);
    const_offset %= max_const_offset_plus_one;
 
-   if (!offset.id()) {
+   if (!offset.id() &&
+       (format != Format::MUBUF || address.type() == RegType::vgpr ||
+        ((excess_offset % UINT32_MAX) + const_offset + payload_size) <= UINT32_MAX)) {
       address = add64_const64(bld, address, excess_offset / UINT32_MAX * UINT32_MAX);
       if (excess_offset % UINT32_MAX)
          offset = bld.copy(bld.def(s1), Operand::c32(excess_offset % UINT32_MAX));
@@ -793,9 +856,9 @@ lower_global_address(isel_context* ctx, Builder& bld, uint32_t offset_in, Temp* 
       /* GFX6 (MUBUF): (SGPR address, SGPR offset) or (SGPR address, VGPR offset) */
       /* GFX6 (MUBUF-addr64): (VGPR address, SGPR offset) */
       /* Disallow SGPR address with both a const_offset and offset in case of possible overflow. */
-      if (offset.id() &&
-          (address.type() == RegType::vgpr ? offset.type() != RegType::sgpr
-                                           : add_might_overflow(ctx, offset_src, const_offset))) {
+      if (offset.id() && (address.type() == RegType::vgpr
+                             ? offset.type() != RegType::sgpr
+                             : add_might_overflow(ctx, offset_src, const_offset + payload_size))) {
          if (offset.type() == RegType::vgpr && bld.program->gfx_level > GFX6) {
             assert(address.type() == RegType::sgpr);
             address = add64_const64(bld, address, const_offset);
@@ -842,51 +905,51 @@ global_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_need
       offset = Temp();
    }
    uint32_t const_offset = info.const_offset;
-   Format format =
-      lower_global_address(info.ctx, bld, 0, &addr, &const_offset, &offset, info.offset_src);
 
    unsigned bytes_size = 0;
-   bool use_mubuf = format == Format::MUBUF;
-   bool global = format == Format::GLOBAL;
-   aco_opcode op;
+   aco_opcode flat_op, global_op, mubuf_op;
    if (bytes_needed == 1 || align_ % 2u) {
       bytes_size = 1;
-      op = use_mubuf ? aco_opcode::buffer_load_ubyte
-           : global  ? aco_opcode::global_load_ubyte_d16
-                     : aco_opcode::flat_load_ubyte;
+      mubuf_op = aco_opcode::buffer_load_ubyte;
+      global_op = aco_opcode::global_load_ubyte_d16;
+      flat_op = aco_opcode::flat_load_ubyte;
    } else if (bytes_needed == 2 || align_ % 4u) {
       bytes_size = 2;
-      op = use_mubuf ? aco_opcode::buffer_load_ushort
-           : global  ? aco_opcode::global_load_short_d16
-                     : aco_opcode::flat_load_ushort;
+      mubuf_op = aco_opcode::buffer_load_ushort;
+      global_op = aco_opcode::global_load_short_d16;
+      flat_op = aco_opcode::flat_load_ushort;
    } else if (bytes_needed <= 4) {
       bytes_size = 4;
-      op = use_mubuf ? aco_opcode::buffer_load_dword
-           : global  ? aco_opcode::global_load_dword
-                     : aco_opcode::flat_load_dword;
+      mubuf_op = aco_opcode::buffer_load_dword;
+      global_op = aco_opcode::global_load_dword;
+      flat_op = aco_opcode::flat_load_dword;
    } else if (bytes_needed <= 8 || (bytes_needed <= 12 && bld.program->gfx_level == GFX6)) {
       bytes_size = 8;
-      op = use_mubuf ? aco_opcode::buffer_load_dwordx2
-           : global  ? aco_opcode::global_load_dwordx2
-                     : aco_opcode::flat_load_dwordx2;
+      mubuf_op = aco_opcode::buffer_load_dwordx2;
+      global_op = aco_opcode::global_load_dwordx2;
+      flat_op = aco_opcode::flat_load_dwordx2;
    } else if (bytes_needed <= 12) {
       bytes_size = 12;
-      op = use_mubuf ? aco_opcode::buffer_load_dwordx3
-           : global  ? aco_opcode::global_load_dwordx3
-                     : aco_opcode::flat_load_dwordx3;
+      mubuf_op = aco_opcode::buffer_load_dwordx3;
+      global_op = aco_opcode::global_load_dwordx3;
+      flat_op = aco_opcode::flat_load_dwordx3;
    } else {
       bytes_size = 16;
-      op = use_mubuf ? aco_opcode::buffer_load_dwordx4
-           : global  ? aco_opcode::global_load_dwordx4
-                     : aco_opcode::flat_load_dwordx4;
+      mubuf_op = aco_opcode::buffer_load_dwordx4;
+      global_op = aco_opcode::global_load_dwordx4;
+      flat_op = aco_opcode::flat_load_dwordx4;
    }
+
+   Format format = lower_global_address(info.ctx, bld, bytes_size, 0, &addr, &const_offset, &offset,
+                                        info.offset_src);
+
    RegClass rc = RegClass::get(RegType::vgpr, bytes_size);
    Temp val = rc == info.dst.regClass() ? info.dst : bld.tmp(rc);
-   if (use_mubuf) {
+   if (format == Format::MUBUF) {
       assert(bld.program->gfx_level == GFX6 || addr.type() != RegType::vgpr);
 
       aco_ptr<Instruction> mubuf{
-         create_instruction(op, Format::MUBUF, 3 + 2 * info.disable_wqm, 1)};
+         create_instruction(mubuf_op, Format::MUBUF, 3 + 2 * info.disable_wqm, 1)};
       mubuf->operands[0] = Operand(get_mubuf_global_rsrc(bld, addr));
       if (addr.type() == RegType::vgpr)
          mubuf->operands[1] = Operand(addr);
@@ -904,9 +967,10 @@ global_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_need
       init_disable_wqm(bld, mubuf->mubuf(), info.disable_wqm);
       bld.insert(std::move(mubuf));
    } else {
-      aco_ptr<Instruction> flat{create_instruction(op, format, 2 + 2 * info.disable_wqm, 1)};
+      aco_ptr<Instruction> flat{create_instruction(format == Format::GLOBAL ? global_op : flat_op,
+                                                   format, 2 + 2 * info.disable_wqm, 1)};
       if (addr.regClass() == s2) {
-         assert(global && offset.id() && offset.type() == RegType::vgpr);
+         assert(format == Format::GLOBAL && offset.id() && offset.type() == RegType::vgpr);
          flat->operands[0] = Operand(offset);
          flat->operands[1] = Operand(addr);
       } else {
@@ -916,7 +980,7 @@ global_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_need
       }
       flat->flatlike().cache = info.cache;
       flat->flatlike().sync = info.sync;
-      assert(global || !const_offset);
+      assert(format == Format::GLOBAL || !const_offset);
       flat->flatlike().offset = const_offset;
       flat->definitions[0] = Definition(val);
       init_disable_wqm(bld, flat->flatlike(), info.disable_wqm);
@@ -1233,36 +1297,30 @@ visit_store_output(isel_context* ctx, nir_intrinsic_instr* instr)
 
    if (ls_need_output || ps_need_output) {
       bool stored_to_temps = store_output_to_temps(ctx, instr);
-      if (!stored_to_temps) {
-         isel_err(nir_def_instr(instr->src[1].ssa),
-                  "Unimplemented output offset instruction");
-         abort();
-      }
+      if (!stored_to_temps)
+         isel_err(nir_def_instr(instr->src[1].ssa), "Unimplemented output offset instruction");
    } else {
       UNREACHABLE("Shader stage not implemented");
    }
 }
 
 void
-visit_load_interpolated_input(isel_context* ctx, nir_intrinsic_instr* instr)
+visit_load_interpolated_input(Builder& bld, isel_context* ctx, nir_intrinsic_instr* instr)
 {
    Temp dst = get_ssa_temp(ctx, &instr->def);
    Temp coords = get_ssa_temp(ctx, instr->src[0].ssa);
-   unsigned idx = nir_intrinsic_base(instr);
-   unsigned component = nir_intrinsic_component(instr);
-   bool high_16bits = nir_intrinsic_io_semantics(instr).high_16bits;
-   Temp prim_mask = get_arg(ctx, ctx->args->prim_mask);
-
-   assert(nir_src_is_const(instr->src[1]) && !nir_src_as_uint(instr->src[1]));
+   Temp prim_mask = bld.as_uniform(get_ssa_temp(ctx, instr->src[1].ssa));
+   nir_ps_input_info_amd info = nir_intrinsic_ps_input_info_amd(instr);
 
    if (instr->def.num_components == 1) {
-      emit_interp_instr(ctx, idx, component, coords, dst, prim_mask, high_16bits);
+      emit_interp_instr(ctx, info.slot, info.component, coords, dst, prim_mask, info.high_16bits);
    } else {
       aco_ptr<Instruction> vec(create_instruction(aco_opcode::p_create_vector, Format::PSEUDO,
                                                   instr->def.num_components, 1));
       for (unsigned i = 0; i < instr->def.num_components; i++) {
          Temp tmp = ctx->program->allocateTmp(instr->def.bit_size == 16 ? v2b : v1);
-         emit_interp_instr(ctx, idx, component + i, coords, tmp, prim_mask, high_16bits);
+         emit_interp_instr(ctx, info.slot, info.component + i, coords, tmp, prim_mask,
+                           info.high_16bits);
          vec->operands[i] = Operand(tmp);
       }
       vec->definitions[0] = Definition(dst);
@@ -1294,6 +1352,19 @@ mtbuf_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_neede
       vaddr = bld.pseudo(aco_opcode::p_create_vector, bld.def(v2), info.idx, vaddr);
    else if (idxen)
       vaddr = Operand(info.idx);
+
+   unsigned const_offset = info.const_offset;
+
+   /* Use SOFFSET to achieve correct bounds checking on GFX6-7 */
+   if (const_offset && idxen && bld.program->gfx_level <= GFX7) {
+      if (soffset.isTemp())
+         soffset = bld.sop2(aco_opcode::s_add_u32, bld.def(s1), bld.def(s1, scc), soffset,
+                            Operand::c32(const_offset));
+      else
+         soffset = Operand::c32(soffset.constantValue() + const_offset);
+
+      const_offset = 0;
+   }
 
    /* Determine number of fetched components.
     * Note, ACO IR works with GFX6-8 nfmt + dfmt fields, these are later converted for GFX10+.
@@ -1358,7 +1429,7 @@ mtbuf_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_neede
    mtbuf->mtbuf().idxen = idxen;
    mtbuf->mtbuf().cache = info.cache;
    mtbuf->mtbuf().sync = info.sync;
-   mtbuf->mtbuf().offset = info.const_offset;
+   mtbuf->mtbuf().offset = const_offset;
    mtbuf->mtbuf().dfmt = fetch_fmt & 0xf;
    mtbuf->mtbuf().nfmt = fetch_fmt >> 4;
    RegClass rc = RegClass::get(RegType::vgpr, bytes_size);
@@ -1376,41 +1447,10 @@ visit_load_fs_input(isel_context* ctx, nir_intrinsic_instr* instr)
 {
    Builder bld(ctx->program, ctx->block);
    Temp dst = get_ssa_temp(ctx, &instr->def);
-   nir_src offset = *nir_get_io_offset_src(instr);
+   Temp prim_mask = bld.as_uniform(get_ssa_temp(ctx, instr->src[0].ssa));
+   nir_ps_input_info_amd info = nir_intrinsic_ps_input_info_amd(instr);
 
-   if (!nir_src_is_const(offset) || nir_src_as_uint(offset))
-      isel_err(nir_def_instr(offset.ssa),
-               "Unimplemented non-zero nir_intrinsic_load_input offset");
-
-   Temp prim_mask = get_arg(ctx, ctx->args->prim_mask);
-
-   nir_io_semantics sem = nir_intrinsic_io_semantics(instr);
-   unsigned idx = nir_intrinsic_base(instr);
-   unsigned component = nir_intrinsic_component(instr);
-   bool high_16bits = sem.high_16bits;
-   unsigned vertex_id = 0; /* P0 */
-
-   if (instr->intrinsic == nir_intrinsic_load_input_vertex)
-      vertex_id = nir_src_as_uint(instr->src[0]);
-
-   if (instr->def.num_components == 1 && instr->def.bit_size != 64) {
-      emit_interp_mov_instr(ctx, idx, component, vertex_id, dst, prim_mask, high_16bits);
-   } else {
-      unsigned num_components = instr->def.num_components;
-      if (instr->def.bit_size == 64)
-         num_components *= 2;
-      aco_ptr<Instruction> vec{
-         create_instruction(aco_opcode::p_create_vector, Format::PSEUDO, num_components, 1)};
-      for (unsigned i = 0; i < num_components; i++) {
-         unsigned chan_component = (component + i) % 4;
-         unsigned chan_idx = idx + (component + i) / 4;
-         vec->operands[i] = Operand(bld.tmp(instr->def.bit_size == 16 ? v2b : v1));
-         emit_interp_mov_instr(ctx, chan_idx, chan_component, vertex_id, vec->operands[i].getTemp(),
-                               prim_mask, high_16bits);
-      }
-      vec->definitions[0] = Definition(dst);
-      bld.insert(std::move(vec));
-   }
+   emit_interp_mov_instr(ctx, info.slot, info.component, info.vertex_index, dst, prim_mask);
 }
 
 void
@@ -1505,12 +1545,13 @@ visit_load_constant(isel_context* ctx, nir_intrinsic_instr* instr)
 
    Builder bld(ctx->program, ctx->block);
 
-   uint32_t desc[4];
-   ac_build_raw_buffer_descriptor(ctx->options->gfx_level,
-                                  ctx->program->dev.has_desc_resource_level, 0, 0, desc);
-
    unsigned base = nir_intrinsic_base(instr);
    unsigned range = nir_intrinsic_range(instr);
+   uint64_t num_records = MIN2(base + range, ctx->shader->constant_data_size);
+
+   uint32_t desc[4];
+   ac_build_raw_buffer_descriptor(ctx->options->gfx_level,
+                                  ctx->program->dev.has_desc_resource_level, 0, num_records, desc);
 
    Temp offset = get_ssa_temp(ctx, instr->src[0].ssa);
    if (base && offset.type() == RegType::sgpr)
@@ -1519,11 +1560,23 @@ visit_load_constant(isel_context* ctx, nir_intrinsic_instr* instr)
    else if (base && offset.type() == RegType::vgpr)
       offset = bld.vadd32(bld.def(v1), Operand::c32(base), offset);
 
-   Temp rsrc = bld.pseudo(aco_opcode::p_create_vector, bld.def(s4),
-                          bld.pseudo(aco_opcode::p_constaddr, bld.def(s2), bld.def(s1, scc),
-                                     Operand::c32(ctx->constant_data_offset)),
-                          Operand::c32(MIN2(base + range, ctx->shader->constant_data_size)),
-                          Operand::c32(desc[3]));
+   Temp rsrc;
+   Temp addr = bld.pseudo(aco_opcode::p_constaddr, bld.def(s2), bld.def(s1, scc),
+                          Operand::c32(ctx->constant_data_offset));
+   if (ctx->options->gfx_level >= GFX13) {
+      emit_split_vector(ctx, addr, 2);
+      Temp addr_lo = emit_extract_vector(ctx, addr, 0, s1);
+      Temp addr_hi = emit_extract_vector(ctx, addr, 1, s1);
+
+      Temp dword1 = bld.sop2(aco_opcode::s_pack_lh_b32_b16, bld.def(s1), addr_hi,
+                             Operand::c32(desc[1]));
+
+      rsrc = bld.pseudo(aco_opcode::p_create_vector, bld.def(s4), addr_lo, dword1,
+                        Operand::c32(desc[2]), Operand::c32(desc[3]));
+   } else {
+      rsrc = bld.pseudo(aco_opcode::p_create_vector, bld.def(s4), addr, Operand::c32(num_records),
+                        Operand::c32(desc[3]));
+   }
    unsigned size = instr->def.bit_size / 8;
    load_buffer(ctx, instr->num_components, size, dst, rsrc, offset, nir_intrinsic_align_mul(instr),
                nir_intrinsic_align_offset(instr), nir_intrinsic_access(instr) | ACCESS_CAN_REORDER);
@@ -1797,12 +1850,13 @@ visit_image_load(isel_context* ctx, nir_intrinsic_instr* instr)
       expand_mask |= 1 << result_size;
 
    bool d16 = instr->def.bit_size == 16;
+   bool unpacked_d16 = d16 && ctx->program->dev.has_unpacked_d16;
    assert(!d16 || !is_sparse);
 
-   unsigned num_bytes = util_bitcount(dmask) * (d16 ? 2 : 4) + is_sparse * 4;
+   unsigned num_bytes = util_bitcount(dmask) * (d16 && !unpacked_d16 ? 2 : 4) + is_sparse * 4;
 
    Temp tmp;
-   if (num_bytes == dst.bytes() && dst.type() == RegType::vgpr)
+   if (num_bytes == dst.bytes() && dst.type() == RegType::vgpr && !unpacked_d16)
       tmp = dst;
    else
       tmp = bld.tmp(RegClass::get(RegType::vgpr, num_bytes));
@@ -1851,7 +1905,8 @@ visit_image_load(isel_context* ctx, nir_intrinsic_instr* instr)
                        Operand::zero());
    }
 
-   expand_vector(ctx, tmp, dst, instr->def.num_components, expand_mask, instr->def.bit_size == 64);
+   expand_vector(ctx, tmp, dst, instr->def.num_components, expand_mask, instr->def.bit_size == 64,
+                 unpacked_d16);
 }
 
 void
@@ -1862,6 +1917,7 @@ visit_image_store(isel_context* ctx, nir_intrinsic_instr* instr)
    bool is_array = nir_intrinsic_image_array(instr);
    Temp data = get_ssa_temp(ctx, instr->src[3].ssa);
    bool d16 = instr->src[3].ssa->bit_size == 16;
+   bool unpacked_d16 = d16 && ctx->program->dev.has_unpacked_d16;
 
    /* only R64_UINT and R64_SINT supported */
    if (instr->src[3].ssa->bit_size == 64 && data.bytes() > 8)
@@ -1901,8 +1957,8 @@ visit_image_store(isel_context* ctx, nir_intrinsic_instr* instr)
       if (dim == GLSL_SAMPLER_DIM_BUF)
          dmask = BITFIELD_MASK(util_last_bit(dmask));
 
-      if (dmask != BITFIELD_MASK(num_components)) {
-         uint32_t dmask_count = util_bitcount(dmask);
+      if (dmask != BITFIELD_MASK(num_components) || unpacked_d16) {
+         uint32_t dmask_count = util_bitcount(dmask) * (unpacked_d16 ? 2 : 1);
          RegClass rc = d16 ? v2b : v1;
          if (dmask_count == 1) {
             data = emit_extract_vector(ctx, data, ffs(dmask) - 1, rc);
@@ -1912,6 +1968,9 @@ visit_image_store(isel_context* ctx, nir_intrinsic_instr* instr)
             uint32_t index = 0;
             u_foreach_bit (bit, dmask) {
                vec->operands[index++] = Operand(emit_extract_vector(ctx, data, bit, rc));
+
+               if (unpacked_d16)
+                  vec->operands[index++] = Operand(rc);
             }
             data = bld.tmp(RegClass::get(RegType::vgpr, dmask_count * rc.bytes()));
             vec->definitions[0] = Definition(data);
@@ -1923,6 +1982,18 @@ visit_image_store(isel_context* ctx, nir_intrinsic_instr* instr)
    if (dim == GLSL_SAMPLER_DIM_BUF) {
       Temp rsrc = bld.as_uniform(get_ssa_temp(ctx, instr->src[0].ssa));
       Temp vindex = emit_extract_vector(ctx, get_ssa_temp(ctx, instr->src[1].ssa), 0, v1);
+
+      /* GFX13: buffer desc are 5 DWORDs; extract dword 4 (format) as soffset. */
+      Operand soffset = Operand::c32(0);
+      if (ctx->program->gfx_level >= GFX13) {
+         soffset = Operand(emit_extract_vector(ctx, rsrc, 4, s1));
+         rsrc = bld.pseudo(aco_opcode::p_create_vector, bld.def(s4),
+                           emit_extract_vector(ctx, rsrc, 0, s1),
+                           emit_extract_vector(ctx, rsrc, 1, s1),
+                           emit_extract_vector(ctx, rsrc, 2, s1),
+                           emit_extract_vector(ctx, rsrc, 3, s1));
+      }
+
       aco_opcode opcode;
       if (!d16) {
          switch (dmask) {
@@ -1944,7 +2015,7 @@ visit_image_store(isel_context* ctx, nir_intrinsic_instr* instr)
       aco_ptr<Instruction> store{create_instruction(opcode, Format::MUBUF, 6, 0)};
       store->operands[0] = Operand(rsrc);
       store->operands[1] = Operand(vindex);
-      store->operands[2] = Operand::c32(0);
+      store->operands[2] = soffset;
       store->operands[3] = Operand(data);
       store->mubuf().idxen = true;
       store->mubuf().cache = cache;
@@ -2092,6 +2163,18 @@ visit_image_atomic(isel_context* ctx, nir_intrinsic_instr* instr)
    if (dim == GLSL_SAMPLER_DIM_BUF) {
       Temp vindex = emit_extract_vector(ctx, get_ssa_temp(ctx, instr->src[1].ssa), 0, v1);
       Temp resource = bld.as_uniform(get_ssa_temp(ctx, instr->src[0].ssa));
+
+      /* On GFX13, buffer descriptors loaded for image_buffer are 8 dwords with the
+       * format dword at index 4. Buffer atomics use a regular 4-dword buffer descriptor.
+       */
+      if (ctx->program->gfx_level >= GFX13 && resource.size() > 4) {
+         resource = bld.pseudo(aco_opcode::p_create_vector, bld.def(s4),
+                               emit_extract_vector(ctx, resource, 0, s1),
+                               emit_extract_vector(ctx, resource, 1, s1),
+                               emit_extract_vector(ctx, resource, 2, s1),
+                               emit_extract_vector(ctx, resource, 3, s1));
+      }
+
       // assert(ctx->options->gfx_level < GFX9 && "GFX9 stride size workaround not yet
       // implemented.");
       aco_ptr<Instruction> mubuf{create_instruction(is_64bit ? buf_op64 : buf_op, Format::MUBUF, 6,
@@ -2393,7 +2476,8 @@ visit_load_global_tr(isel_context* ctx, nir_intrinsic_instr* instr)
    Temp addr, offset;
    uint32_t const_offset;
    parse_global(ctx, instr, &addr, &const_offset, &offset);
-   Format format = lower_global_address(ctx, bld, 0, &addr, &const_offset, &offset, &instr->src[1]);
+   Format format =
+      lower_global_address(ctx, bld, 0, 0, &addr, &const_offset, &offset, &instr->src[1]);
    assert(format == Format::GLOBAL);
 
    Temp dst = get_ssa_temp(ctx, &instr->def);
@@ -2444,8 +2528,9 @@ visit_store_global(isel_context* ctx, nir_intrinsic_instr* instr)
       Temp write_address = addr;
       uint32_t write_const_offset = const_offset;
       Temp write_offset = offset;
-      Format format = lower_global_address(ctx, bld, offsets[i], &write_address,
-                                           &write_const_offset, &write_offset, &instr->src[2]);
+      Format format =
+         lower_global_address(ctx, bld, write_datas[i].bytes(), offsets[i], &write_address,
+                              &write_const_offset, &write_offset, &instr->src[2]);
 
       unsigned access = nir_intrinsic_access(instr);
       enum ac_access_type type = ac_access_type_store;
@@ -2541,8 +2626,8 @@ visit_global_atomic(isel_context* ctx, nir_intrinsic_instr* instr)
    Temp addr, offset;
    uint32_t const_offset;
    parse_global(ctx, instr, &addr, &const_offset, &offset);
-   Format format =
-      lower_global_address(ctx, bld, 0, &addr, &const_offset, &offset, &instr->src[offset_idx]);
+   Format format = lower_global_address(ctx, bld, dst.bytes(), 0, &addr, &const_offset, &offset,
+                                        &instr->src[offset_idx]);
 
    if (format != Format::MUBUF) {
       bool global = format == Format::GLOBAL;
@@ -2693,11 +2778,11 @@ visit_load_buffer(isel_context* ctx, nir_intrinsic_instr* intrin)
 
    /* Swizzled buffer addressing seems to be broken on GFX11 without the idxen bit. */
    bool swizzled = nir_intrinsic_access(intrin) & ACCESS_IS_SWIZZLED_AMD;
-   bool idxen = (swizzled && ctx->program->gfx_level >= GFX11) ||
-                /* GFX9 uses IDXEN to select bounds checking behavior */
-                (ctx->program->gfx_level == GFX9 &&
-                 nir_intrinsic_access(intrin) & ACCESS_USES_FORMAT_AMD) ||
-                !nir_src_is_const(intrin->src[3]) || nir_src_as_uint(intrin->src[3]);
+   bool idxen =
+      (swizzled && ctx->program->gfx_level >= GFX11) ||
+      /* GFX9 uses IDXEN to select bounds checking behavior */
+      (ctx->program->gfx_level == GFX9 && nir_intrinsic_access(intrin) & ACCESS_USES_FORMAT_AMD) ||
+      !nir_src_is_const(intrin->src[3]) || nir_src_as_uint(intrin->src[3]);
    bool v_offset_zero = nir_src_is_const(intrin->src[1]) && !nir_src_as_uint(intrin->src[1]);
    bool s_offset_zero = nir_src_is_const(intrin->src[2]) && !nir_src_as_uint(intrin->src[2]);
 
@@ -2717,7 +2802,8 @@ visit_load_buffer(isel_context* ctx, nir_intrinsic_instr* intrin)
    unsigned num_components = intrin->def.num_components;
 
    nir_variable_mode mem_mode = nir_intrinsic_memory_modes(intrin);
-   memory_sync_info sync(aco_storage_mode_from_nir_mem_mode(mem_mode));
+   memory_sync_info sync = get_memory_sync_info(
+      intrin, (storage_class)aco_storage_mode_from_nir_mem_mode(mem_mode), semantic_none);
 
    const unsigned align_mul = nir_intrinsic_align_mul(intrin);
    const unsigned align_offset = nir_intrinsic_align_offset(intrin);
@@ -2784,11 +2870,11 @@ visit_store_buffer(isel_context* ctx, nir_intrinsic_instr* intrin)
 
    /* Swizzled buffer addressing seems to be broken on GFX11 without the idxen bit. */
    bool swizzled = nir_intrinsic_access(intrin) & ACCESS_IS_SWIZZLED_AMD;
-   bool idxen = (swizzled && ctx->program->gfx_level >= GFX11) ||
-                /* GFX9 uses IDXEN to select bounds checking behavior */
-                (ctx->program->gfx_level == GFX9 &&
-                 nir_intrinsic_access(intrin) & ACCESS_USES_FORMAT_AMD) ||
-                !nir_src_is_const(intrin->src[4]) || nir_src_as_uint(intrin->src[4]);
+   bool idxen =
+      (swizzled && ctx->program->gfx_level >= GFX11) ||
+      /* GFX9 uses IDXEN to select bounds checking behavior */
+      (ctx->program->gfx_level == GFX9 && nir_intrinsic_access(intrin) & ACCESS_USES_FORMAT_AMD) ||
+      !nir_src_is_const(intrin->src[4]) || nir_src_as_uint(intrin->src[4]);
    bool offen = !nir_src_is_const(intrin->src[2]) || nir_src_as_uint(intrin->src[2]);
 
    Temp store_src = get_ssa_temp(ctx, intrin->src[0].ssa);
@@ -2808,8 +2894,9 @@ visit_store_buffer(isel_context* ctx, nir_intrinsic_instr* intrin)
    /* GS outputs are only written once. */
    const bool written_once =
       mem_mode == nir_var_shader_out && ctx->shader->info.stage == MESA_SHADER_GEOMETRY;
-   memory_sync_info sync(aco_storage_mode_from_nir_mem_mode(mem_mode),
-                         written_once ? semantic_can_reorder : semantic_none);
+   memory_sync_info sync =
+      get_memory_sync_info(intrin, (storage_class)aco_storage_mode_from_nir_mem_mode(mem_mode),
+                           written_once ? semantic_can_reorder : semantic_none);
 
    unsigned write_count = 0;
    Temp write_datas[32];
@@ -3387,8 +3474,8 @@ visit_store_scratch(isel_context* ctx, nir_intrinsic_instr* instr)
          Operand soffset = Operand::c32(0);
          if (!ctx->program->scratch_offsets.empty())
             soffset = Operand(ctx->program->scratch_offsets.back());
-         Instruction* mubuf = bld.mubuf(op, rsrc, offset, soffset,
-                                        write_datas[i], offsets[i], true);
+         Instruction* mubuf =
+            bld.mubuf(op, rsrc, offset, soffset, write_datas[i], offsets[i], true);
          mubuf->mubuf().sync = memory_sync_info(storage_scratch, semantic_private);
          enum ac_access_type type =
             write_datas[i].bytes() < 4 ? ac_access_type_store_subdword : ac_access_type_store;
@@ -3986,15 +4073,13 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
 {
    Builder bld(ctx->program, ctx->block);
    switch (instr->intrinsic) {
-   case nir_intrinsic_load_interpolated_input: visit_load_interpolated_input(ctx, instr); break;
+   case nir_intrinsic_load_interpolated_input_amd:
+      visit_load_interpolated_input(bld, ctx, instr);
+      break;
    case nir_intrinsic_store_output: visit_store_output(ctx, instr); break;
-   case nir_intrinsic_load_input:
-   case nir_intrinsic_load_per_primitive_input:
-   case nir_intrinsic_load_input_vertex:
-      if (ctx->program->stage == fragment_fs)
-         visit_load_fs_input(ctx, instr);
-      else
-         isel_err(&instr->instr, "Shader inputs should have been lowered in NIR.");
+   case nir_intrinsic_load_input_vertex_amd:
+      assert(ctx->program->stage == fragment_fs);
+      visit_load_fs_input(ctx, instr);
       break;
    case nir_intrinsic_load_per_vertex_input: visit_load_per_vertex_input(ctx, instr); break;
    case nir_intrinsic_load_ubo: visit_load_ubo(ctx, instr); break;
@@ -4276,9 +4361,10 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
          Temp tid = emit_mbcnt(ctx, bld.tmp(v1));
          Temp src_lane = bld.vadd32(bld.def(v1), tid, delta);
 
-         if (ctx->program->gfx_level >= GFX10 && ctx->program->gfx_level < GFX12 &&
+         if (((ctx->program->gfx_level >= GFX10 && ctx->program->gfx_level < GFX12) ||
+              ctx->program->gfx_level >= GFX13) &&
              cluster_size == 32) {
-            /* ds_bpermute is restricted to 32 lanes on GFX10-GFX11.7. */
+            /* ds_bpermute is restricted to 32 lanes on GFX10-GFX11.7 and GFX13. */
             Temp index_x4 =
                bld.vop2(aco_opcode::v_lshlrev_b32, bld.def(v1), Operand::c32(2u), src_lane);
             tmp = bld.ds(aco_opcode::ds_bpermute_b32, bld.def(v1), index_x4, src);
@@ -4566,6 +4652,26 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
       set_wqm(ctx);
       break;
    }
+   case nir_intrinsic_dpp8_swizzle_amd: {
+      Temp src = get_ssa_temp(ctx, instr->src[0].ssa);
+      if (!instr->def.divergent) {
+         emit_uniform_subgroup(ctx, instr, src);
+         break;
+      }
+
+      assert(instr->def.bit_size != 1);
+
+      Temp dst = get_ssa_temp(ctx, &instr->def);
+      uint32_t lane_sel = nir_intrinsic_swizzle_mask(instr);
+
+      if (dst.type() == RegType::vgpr && dst.size() == 1) {
+         bld.vop1_dpp8(aco_opcode::v_mov_b32, Definition(dst), as_vgpr(ctx, src), lane_sel);
+      } else {
+         isel_err(&instr->instr, "Unimplemented NIR instr bit size");
+      }
+      set_wqm(ctx);
+      break;
+   }
    case nir_intrinsic_write_invocation_amd: {
       Temp src = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[0].ssa));
       Temp val = bld.as_uniform(get_ssa_temp(ctx, instr->src[1].ssa));
@@ -4595,10 +4701,10 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
       /* Fit 64-bit mask for wave32 */
       src = emit_extract_vector(ctx, src, 0, RegClass(src.type(), bld.lm.size()));
       emit_mbcnt(ctx, dst, Operand(src), Operand(add_src));
-      set_wqm(ctx);
       break;
    }
-   case nir_intrinsic_lane_permute_16_amd: {
+   case nir_intrinsic_lane_permute_16_amd:
+   case nir_intrinsic_lane_permute_x16_amd: {
       /* NOTE: If we use divergence analysis information here instead of the src regclass,
        * skip_uniformize_merge_phi() should be updated.
        */
@@ -4610,9 +4716,12 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
          bld.copy(Definition(dst), src);
       } else if (dst.type() == RegType::vgpr && src.type() == RegType::vgpr && dst.size() == 1 &&
                  src.size() == 1) {
-         bld.vop3(aco_opcode::v_permlane16_b32, Definition(dst), src,
-                  bld.as_uniform(get_ssa_temp(ctx, instr->src[1].ssa)),
+         aco_opcode op = instr->intrinsic == nir_intrinsic_lane_permute_16_amd
+                            ? aco_opcode::v_permlane16_b32
+                            : aco_opcode::v_permlanex16_b32;
+         bld.vop3(op, Definition(dst), src, bld.as_uniform(get_ssa_temp(ctx, instr->src[1].ssa)),
                   bld.as_uniform(get_ssa_temp(ctx, instr->src[2].ssa)));
+         set_wqm(ctx);
       } else {
          isel_err(&instr->instr, "Unimplemented lane_permute_16_amd");
       }
@@ -4771,7 +4880,7 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
       break;
    }
    case nir_intrinsic_load_ttmp_register_amd:
-   case nir_intrinsic_load_ttmp_register_wg_div_amd:{
+   case nir_intrinsic_load_ttmp_register_wg_div_amd: {
       assert(ctx->options->gfx_level >= GFX12);
       Temp dst = get_ssa_temp(ctx, &instr->def);
       bld.copy(Definition(dst), Operand(PhysReg(108 + nir_intrinsic_base(instr)), s1));
@@ -4965,13 +5074,11 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
       break;
    }
    case nir_intrinsic_store_scalar_arg_amd: {
-      BITSET_SET(ctx->output_args, nir_intrinsic_base(instr));
       ctx->arg_temps[nir_intrinsic_base(instr)] =
          bld.as_uniform(get_ssa_temp(ctx, instr->src[0].ssa));
       break;
    }
    case nir_intrinsic_store_vector_arg_amd: {
-      BITSET_SET(ctx->output_args, nir_intrinsic_base(instr));
       ctx->arg_temps[nir_intrinsic_base(instr)] =
          as_vgpr(ctx, get_ssa_temp(ctx, instr->src[0].ssa));
       break;
@@ -5081,10 +5188,29 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
       }
       break;
    }
+   case nir_intrinsic_load_abort_buffer_address: {
+      Temp dst = get_ssa_temp(ctx, &instr->def);
+      assert(dst.regClass() == s2);
+
+      Temp addr_lo = bld.sop1(aco_opcode::p_load_symbol, bld.def(s1),
+                              Operand::c32(aco_symbol_abort_buffer_addr_lo));
+      Temp addr_hi = bld.sop1(aco_opcode::p_load_symbol, bld.def(s1),
+                              Operand::c32(aco_symbol_abort_buffer_addr_hi));
+
+      bld.pseudo(aco_opcode::p_create_vector, Definition(dst), addr_lo, addr_hi);
+      emit_split_vector(ctx, dst, 2);
+      break;
+   }
+   case nir_intrinsic_load_abort_buffer_size: {
+      Temp dst = get_ssa_temp(ctx, &instr->def);
+      assert(dst.regClass() == s1);
+
+      bld.sop1(aco_opcode::p_load_symbol, Definition(dst),
+               Operand::c32(aco_symbol_abort_buffer_size));
+      break;
+   }
    default:
       isel_err(&instr->instr, "Unimplemented intrinsic instr");
-      abort();
-
       break;
    }
 }

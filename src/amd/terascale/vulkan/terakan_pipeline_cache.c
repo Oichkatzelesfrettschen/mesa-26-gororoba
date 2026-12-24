@@ -47,6 +47,8 @@
  *      f0b7093 dispatch logic with mismatched RAT slot assumptions.
  *   6: separated bank-14 robustness metadata identity from writable RAT
  *      allocation and compacted it from consumer-derived mutable resources.
+ *   7: reflection.ps input interpolate and interpolate_location bytes hold
+ *      glsl_interp_mode and r600_interp_location values.
  *
  * When to bump TERAKAN_CACHE_BLOB_VERSION:
  *   REQUIRED:
@@ -63,7 +65,7 @@
  *     - cache-miss compilation path improvements (produce same bytecode)
  *     - pure comment/refactor changes
  */
-#define TERAKAN_CACHE_BLOB_VERSION 6
+#define TERAKAN_CACHE_BLOB_VERSION 7
 
 struct terakan_cached_shader_blob_header {
    uint32_t version;

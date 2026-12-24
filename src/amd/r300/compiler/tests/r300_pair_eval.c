@@ -3,9 +3,11 @@
  *
  * Pair-form CPU evaluator and deterministic schedule serializer.  The
  * evaluator covers the opcode subset rc_pair_translate's final_rewrite ever
- * leaves in a pair (MAX, MAD, MIN, DP3, DP4, FRC -- MOV/ADD/MUL always
- * rewrite to MAX/MAD before translation, and DP3/DP4 are the only opcodes
- * classify_instruction ever forces needrgb on regardless of write mask).
+ * leaves in a pair (MAX, MAD, MIN, CMP, DP2A, DP3, DP4, FRC -- MOV/ADD/MUL
+ * always rewrite to MAX/MAD before translation, and DP2A/DP3/DP4 are the only
+ * opcodes classify_instruction ever forces needrgb on regardless of write
+ * mask).  Paired CMP reads its operands as C >= 0 ? A : B: final_rewrite
+ * exchanges the condition and the else operand of RC_OPCODE_CMP.
  */
 
 #include "r300_pair_eval.h"
@@ -323,6 +325,23 @@ eval_rgb_op(struct r300_pair_eval *e, struct rc_pair_instruction *pair,
       for (unsigned ch = 0; ch < 3; ch++)
          result[ch] = s0[ch] * s1[ch] + s2[ch];
       return true;
+   case RC_OPCODE_CMP:
+      if (!eval_rgb_arg(e, pair, sub, 0, false, s0) ||
+          !eval_rgb_arg(e, pair, sub, 1, false, s1) ||
+          !eval_rgb_arg(e, pair, sub, 2, false, s2))
+         return false;
+      for (unsigned ch = 0; ch < 3; ch++)
+         result[ch] = s2[ch] >= 0.0f ? s0[ch] : s1[ch];
+      return true;
+   case RC_OPCODE_DP2A: {
+      if (!eval_rgb_arg(e, pair, sub, 0, false, s0) ||
+          !eval_rgb_arg(e, pair, sub, 1, false, s1) ||
+          !eval_rgb_arg(e, pair, sub, 2, false, s2))
+         return false;
+      const float d = s0[0] * s1[0] + s0[1] * s1[1] + s2[2];
+      result[0] = result[1] = result[2] = d;
+      return true;
+   }
    case RC_OPCODE_DP3: {
       if (!eval_rgb_arg(e, pair, sub, 0, false, s0) ||
           !eval_rgb_arg(e, pair, sub, 1, false, s1))
@@ -377,6 +396,13 @@ eval_alpha_op(struct r300_pair_eval *e, struct rc_pair_instruction *pair,
          return false;
       *result = s0 * s1 + s2;
       return true;
+   case RC_OPCODE_CMP:
+      if (!eval_alpha_arg(e, pair, sub, 0, &s0) ||
+          !eval_alpha_arg(e, pair, sub, 1, &s1) ||
+          !eval_alpha_arg(e, pair, sub, 2, &s2))
+         return false;
+      *result = s2 >= 0.0f ? s0 : s1;
+      return true;
    case RC_OPCODE_FRC:
       if (!eval_alpha_arg(e, pair, sub, 0, &s0))
          return false;
@@ -428,7 +454,8 @@ r300_pair_eval_program(struct r300_pair_eval *e, struct radeon_compiler *c)
       }
       if (p->Alpha.Opcode != RC_OPCODE_NOP) {
          float result;
-         if (p->Alpha.Opcode == RC_OPCODE_DP3 ||
+         if (p->Alpha.Opcode == RC_OPCODE_DP2A ||
+             p->Alpha.Opcode == RC_OPCODE_DP3 ||
              p->Alpha.Opcode == RC_OPCODE_DP4) {
             result = rgb_dot;
          } else if (!eval_alpha_op(e, p, &p->Alpha, &result)) {

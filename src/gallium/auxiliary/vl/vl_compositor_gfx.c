@@ -263,7 +263,7 @@ create_frag_shader_weave_rgb(struct vl_compositor *c)
 }
 
 void *
-create_frag_shader_deint_yuv(struct vl_compositor *c, bool y, bool w)
+create_frag_shader_deint_yuv(struct vl_compositor *c, enum vl_compositor_plane plane, bool w)
 {
    const bool use_array = compositor_sampler_is_array(c);
    struct vl_nir_fs fs;
@@ -273,9 +273,13 @@ create_frag_shader_deint_yuv(struct vl_compositor *c, bool y, bool w)
    nir_def *texel = w ? frag_shader_weave(&fs, use_array)
                       : frag_shader_yuv(&fs, use_array);
    nir_builder *b = &fs.b;
-   nir_def *color = y
-      ? texel
-      : nir_swizzle(b, texel, (unsigned[]){1, 2, 3, 3}, 4);
+   nir_def *color;
+   if (plane == VL_COMPOSITOR_PLANE_Y)
+      color = texel;
+   else if (plane == VL_COMPOSITOR_PLANE_V)
+      color = nir_swizzle(b, texel, (unsigned[]){2, 2, 2, 2}, 4);
+   else
+      color = nir_swizzle(b, texel, (unsigned[]){1, 2, 3, 3}, 4);
    return vl_nir_fs_finish(&fs, c->pipe, color);
 }
 
@@ -326,7 +330,7 @@ create_frag_shader_rgba(struct vl_compositor *c)
 }
 
 void *
-create_frag_shader_rgb_yuv(struct vl_compositor *c, bool y)
+create_frag_shader_rgb_yuv(struct vl_compositor *c, enum vl_compositor_plane plane)
 {
    struct vl_nir_fs fs;
    vl_nir_fs_begin(&fs, c->pipe, 1, "vl:compositor_rgb_yuv");
@@ -336,9 +340,10 @@ create_frag_shader_rgb_yuv(struct vl_compositor *c, bool y)
    nir_def *texel =
       vl_nir_tex(&fs, 0, nir_trim_vector(b, fs.texcoord[0], 2));
    nir_def *color;
-   if (y) {
-      nir_def *l = nir_fdot4(b, frag_shader_const(b, 0), texel);
-      color = nir_swizzle(b, l, (unsigned[]){0, 0, 0, 0}, 4);
+   if (plane != VL_COMPOSITOR_PLANE_UV) {
+      const unsigned row = plane == VL_COMPOSITOR_PLANE_Y ? 0 : 2;
+      nir_def *s = nir_fdot4(b, frag_shader_const(b, row), texel);
+      color = nir_swizzle(b, s, (unsigned[]){0, 0, 0, 0}, 4);
    } else {
       nir_def *u = nir_fdot4(b, frag_shader_const(b, 1), texel);
       nir_def *v = nir_fdot4(b, frag_shader_const(b, 2), texel);
@@ -626,5 +631,7 @@ vl_compositor_gfx_render(struct vl_compositor_state *s,
    c->pipe->bind_rasterizer_state(c->pipe, c->rast);
 
    draw_layers(c, s, dirty_area);
+   c->pipe->bind_vs_state(c->pipe, NULL);
+   c->pipe->bind_fs_state(c->pipe, NULL);
    pipe_resource_release(c->pipe, releasebuf);
 }

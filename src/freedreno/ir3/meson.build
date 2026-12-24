@@ -84,13 +84,14 @@ libfreedreno_ir3_files = files(
   'ir3_dce.c',
   'ir3_delay.c',
   'ir3_dominance.c',
-  'ir3_disk_cache.c',
+  'ir3_disk_cache.cpp',
   'ir3_image.c',
   'ir3_image.h',
   'ir3.h',
   'ir3_legalize.c',
   'ir3_legalize_relative.c',
   'ir3_liveness.c',
+  'ir3_lower_copies_validate.c',
   'ir3_lower_parallelcopy.c',
   'ir3_lower_shared_phi.c',
   'ir3_lower_spill.c',
@@ -108,7 +109,6 @@ libfreedreno_ir3_files = files(
   'ir3_nir_lower_io_offsets.c',
   'ir3_nir_lower_tess.c',
   'ir3_nir_lower_tex_prefetch.c',
-  'ir3_nir_move_varying_inputs.c',
   'ir3_nir_lower_layer_id.c',
   'ir3_nir_opt_preamble.c',
   'ir3_opt_predicates.c',
@@ -144,32 +144,35 @@ libfreedreno_ir3 = static_library(
   ],
   include_directories : [inc_freedreno, inc_include, inc_src],
   c_args : [no_override_init_args, soong_compat_c_args],
+  cpp_args : [soong_compat_cpp_args],
   gnu_symbol_visibility : 'hidden',
   link_with: [libir3encode, libfreedreno_common],
   dependencies : [idep_libir3decode, idep_nir_headers, dep_dl, idep_mesautil],
   build_by_default : false,
 )
 
-test('ir3_disasm',
-  executable(
-    'ir3_disasm',
-    'tests/disasm.c',
-    link_args : [ld_args_build_id],
-    link_with: [libfreedreno_ir3],
-    dependencies: [idep_libir3decode, idep_mesautil, idep_nir],
-    include_directories: [inc_freedreno, inc_include, inc_src],
-  ),
-  suite: ['freedreno'],
-)
+if with_tests
+  test('ir3_disasm',
+    executable(
+      'ir3_disasm',
+      'tests/disasm.c',
+      link_args : [ld_args_build_id],
+      link_with: [libfreedreno_ir3],
+      dependencies: [idep_libir3decode, idep_mesautil, idep_nir],
+      include_directories: [inc_freedreno, inc_include, inc_src],
+    ),
+    suite: ['freedreno'],
+  )
 
-test('ir3_delay_test',
-  executable(
-    'ir3_delay_test',
-    'tests/delay.c',
-    link_with: libfreedreno_ir3,
-    link_args: ld_args_build_id,
-    dependencies: [idep_mesautil, idep_nir],
-    include_directories: [inc_freedreno, inc_include, inc_src],
-  ),
-  suite: ['freedreno'],
-)
+  test('ir3_delay_test',
+    executable(
+      'ir3_delay_test',
+      'tests/delay.c',
+      link_with: libfreedreno_ir3,
+      link_args: ld_args_build_id,
+      dependencies: [idep_mesautil, idep_nir],
+      include_directories: [inc_freedreno, inc_include, inc_src],
+    ),
+    suite: ['freedreno'],
+  )
+endif

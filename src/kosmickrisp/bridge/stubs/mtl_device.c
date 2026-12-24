@@ -83,11 +83,41 @@ mtl_device_current_allocated_size(mtl_device *dev)
    return 0u;
 }
 
+uint32_t
+mtl_device_max_argument_buffer_sampler_count(mtl_device *dev)
+{
+   return 0u;
+}
+
+bool
+mtl_device_supports_bc_texture_compression(mtl_device *dev)
+{
+   return false;
+}
+
+bool
+mtl_device_supports_32_bit_float_filtering(mtl_device *dev)
+{
+   return false;
+}
+
 /* Timestamp query */
 uint64_t
 mtl_device_get_gpu_timestamp(mtl_device *dev)
 {
    return 0u;
+}
+
+uint64_t
+mtl_device_timestamp_frequency(mtl_device *dev)
+{
+   return 0u;
+}
+
+mtl_counter_heap *
+mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
+{
+   return NULL;
 }
 
 /* Resource queries */

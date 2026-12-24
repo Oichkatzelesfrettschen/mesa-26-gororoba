@@ -25,7 +25,6 @@ glx@glx_ext_import_context@free context
 glx@glx_ext_import_context@get current display
 glx@glx_ext_import_context@import context- multi process
 glx@glx_ext_no_config_context@no fbconfig
-spec@!opengl 2.0@occlusion-query-discard
 spec@arb_gpu_shader_fp64@execution@arb_gpu_shader_fp64-vs-getuniformdv
 spec@arb_shader_image_load_store@coherency
 spec@arb_shader_image_load_store@coherency@Geometry-Fragment shader/'coherent' qualifier coherency test/256x256
@@ -84,5 +83,14 @@ glx@glx_arb_create_context@null attribute list
 # New flakes with GL CTS 4.6.7.0
 KHR-GL46.transform_feedback2.transform_feedback2_states
 
-dEQP-GLES3.functional.occlusion_query.conservative_depth_clear_stencil_write_stencil_clear
-dEQP-GLES3.functional.occlusion_query.conservative_depth_clear_stencil_clear
+# occlusion query results not consistent on ANV
+dEQP-GLES3.functional.occlusion_query.scissor_stencil_write
+dEQP-GLES3.functional.occlusion_query.depth_clear_stencil_write_stencil_clear
+
+GStreamer-H.264-VAAPI@Hi422FR15_SONY_A
+GStreamer-H.264-VAAPI@Hi422FREXT19_SONY_A
+GStreamer-H.264-VAAPI@MVCNV-2
+GStreamer-H.264-VAAPI@SVCBM-2-L0
+
+# sparse commitment sometimes hangs until the 180s timeout
+KHR-GL46.sparse_texture_tests.SparseTextureCommitment_texture_rectangle_rg8

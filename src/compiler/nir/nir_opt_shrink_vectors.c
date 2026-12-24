@@ -385,7 +385,7 @@ opt_shrink_vectors_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
    case nir_intrinsic_load_global_constant:
    case nir_intrinsic_load_kernel_input:
    case nir_intrinsic_load_scratch:
-   case nir_intrinsic_load_attribute_pan: {
+   case nir_intrinsic_load_attr_pan: {
       /* Must be a vectorized intrinsic that we can resize. */
       assert(instr->num_components != 0);
 
@@ -519,11 +519,8 @@ opt_shrink_vectors_phi(nir_builder *b, nir_phi_instr *instr)
       /* We don't mark the channels used if the only reader is the original phi.
        * This can happen in the case of loops.
        */
-      nir_foreach_use(alu_use_src, alu_def) {
-         if (nir_src_use_instr(alu_use_src) != &instr->instr) {
-            mask |= src_read_mask;
-         }
-      }
+      if (!nir_def_only_used_by_instr(alu_def, &instr->instr))
+         mask |= src_read_mask;
 
       /* However, even if the instruction only points back at the phi, we still
        * need to check that the swizzles are trivial.

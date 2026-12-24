@@ -77,7 +77,7 @@ static void r300_draw_emit_all_attribs(struct r300_context* r300)
 
     /* Point size. */
     if (vs_outputs->psize != ATTR_UNUSED) {
-        r300_draw_emit_attrib(r300, EMIT_1F_PSIZE, VARYING_SLOT_PSIZ);
+        r300_draw_emit_attrib(r300, EMIT_1F, VARYING_SLOT_PSIZ);
     }
 
     /* Colors. */
@@ -87,10 +87,12 @@ static void r300_draw_emit_all_attribs(struct r300_context* r300)
         }
     }
 
-    /* Back-face colors. */
-    for (i = 0; i < ATTR_COLOR_COUNT; i++) {
-        if (vs_outputs->bcolor[i] != ATTR_UNUSED) {
-            r300_draw_emit_attrib(r300, EMIT_4F, VARYING_SLOT_BFC0 + i);
+    /* Draw selects the synthetic FACE marker into COLOR0 per primitive. */
+    if (!vs->key.frontface) {
+        for (i = 0; i < ATTR_COLOR_COUNT; i++) {
+            if (vs_outputs->bcolor[i] != ATTR_UNUSED) {
+                r300_draw_emit_attrib(r300, EMIT_4F, VARYING_SLOT_BFC0 + i);
+            }
         }
     }
 
@@ -372,6 +374,12 @@ static void r300_update_rs_block(struct r300_context *r300)
     void (*rX00_rs_tex_write)(struct r300_rs_block*, int, int);
     bool any_bcolor_used = vs_outputs->bcolor[0] != ATTR_UNUSED ||
                            vs_outputs->bcolor[1] != ATTR_UNUSED;
+    bool frontface_emul = vs->key.frontface;
+    /* Draw resolves the synthetic COLOR0/BCOLOR0 pair, so the hardware must
+     * not perform two-sided color selection again. */
+    bool draw_frontface_emul = frontface_emul && r300->draw;
+    bool hw_two_sided_color = !draw_frontface_emul &&
+                              (r300->two_sided_color || frontface_emul);
     int *stream_loc_notcl = r300->stream_loc_notcl;
     uint32_t stuffing_enable = 0;
     /* gl_PointCoord for SW-expanded point sprites is routed as a
@@ -423,13 +431,15 @@ static void r300_update_rs_block(struct r300_context *r300)
     /* Set up the point size in VAP. */
     if (vs_outputs->psize != ATTR_UNUSED) {
         rs.vap_out_vtx_fmt[0] |= R300_VAP_OUTPUT_VTX_FMT_0__PT_SIZE_PRESENT;
-        stream_loc_notcl[loc++] = 1;
+        /* Point size is at semantic location 15 in TCL bypass mode. */
+        stream_loc_notcl[loc++] = 15;
     }
 
     /* Set up and rasterize colors. */
     for (i = 0; i < ATTR_COLOR_COUNT; i++) {
-        if (vs_outputs->color[i] != ATTR_UNUSED || any_bcolor_used ||
-            vs_outputs->color[1] != ATTR_UNUSED) {
+        if (vs_outputs->color[i] != ATTR_UNUSED ||
+            (!draw_frontface_emul &&
+             (any_bcolor_used || vs_outputs->color[1] != ATTR_UNUSED))) {
             /* Set up the color in VAP. */
             rs.vap_vsm_vtx_assm |= R300_INPUT_CNTL_COLOR;
             rs.vap_out_vtx_fmt[0] |=
@@ -464,8 +474,8 @@ static void r300_update_rs_block(struct r300_context *r300)
 
     /* Set up back-face colors. The rasterizer will do the color selection
      * automatically. */
-    if (any_bcolor_used) {
-        if (r300->two_sided_color) {
+    if (any_bcolor_used && !draw_frontface_emul) {
+        if (hw_two_sided_color) {
             /* Rasterize as back-face colors. */
             for (i = 0; i < ATTR_COLOR_COUNT; i++) {
                 rs.vap_vsm_vtx_assm |= R300_INPUT_CNTL_COLOR;
@@ -498,8 +508,13 @@ static void r300_update_rs_block(struct r300_context *r300)
      * with shaders 2.0 only, while gl_FrontFacing can be used
      * with shaders 3.0 only. The hardware apparently hasn't been designed
      * to support both at the same time. */
-    if (r300->screen->caps.is_r500 && fs_inputs->face != ATTR_UNUSED &&
-        !(any_bcolor_used && r300->two_sided_color)) {
+    if (frontface_emul && fs_inputs->face != ATTR_UNUSED) {
+        assert(fs_inputs->color[0] == ATTR_UNUSED);
+        rX00_rs_col_write(&rs, 0, fp_offset, WRITE_COLOR);
+        fp_offset++;
+        DBG(r300, DBG_RS, "r300: Rasterized emulated FACE written to FS.\n");
+    } else if (r300->screen->caps.is_r500 && fs_inputs->face != ATTR_UNUSED &&
+        !(any_bcolor_used && hw_two_sided_color)) {
         rX00_rs_col(&rs, col_count, col_count, SWIZ_XYZW);
         rX00_rs_col_write(&rs, col_count, fp_offset, WRITE_FACE);
         fp_offset++;
@@ -524,18 +539,23 @@ static void r300_update_rs_block(struct r300_context *r300)
         tex_ptr += 4;
         DBG(r300, DBG_RS, "r300: Draw-injected FACE written to FS in texcoord.\n");
     } else if (frontface_via_draw && fs_inputs->face != ATTR_UNUSED) {
+        /* Skip the FS input register so the generics keep their registers. */
+        fp_offset++;
         /* frontface_via_draw is on and FACE is used, but the prior branch needed a
          * free texcoord slot (tex_count < 8); reaching here means all eight are
          * taken, so the draw-injected FACE has nowhere to land and the FS face
          * input stays unassigned -- report it rather than fail silently. */
         fprintf(stderr, "r300: ERROR: FS input FACE unassigned, "
                 "no free texcoord slot.\n");
-    } else if (fs_inputs->face != ATTR_UNUSED && !r300->frontface_via_draw) {
+    } else if (fs_inputs->face != ATTR_UNUSED) {
+        /* Skip the FS input register so the generics keep their registers. */
+        fp_offset++;
         /* When frontface_via_draw is set, the draw-generated FACE output does
          * not exist yet at this draw-prepare build; r300_render_get_vertex_info
          * rebuilds the layout once the unfilled stage has allocated it, so this
          * is not an error in that case. */
-        fprintf(stderr, "r300: ERROR: FS input FACE unassigned.\n");
+        if (!r300->frontface_via_draw)
+            fprintf(stderr, "r300: ERROR: FS input FACE unassigned.\n");
     }
 
     /* Reuse color varyings for generics if possible.
@@ -1021,7 +1041,9 @@ static uint32_t r300_get_border_color(enum pipe_format format,
                                       const float border[4],
                                       bool is_r500)
 {
-    const struct util_format_description *desc = util_format_description(format);
+    struct util_format_description storage;
+    const struct util_format_description *desc =
+        r300_get_sampler_format_desc(format, &storage);
     float border_swizzled[4] = {0};
     union util_color uc = {0};
 
@@ -1064,24 +1086,31 @@ static uint32_t r300_get_border_color(enum pipe_format format,
             /* The Y component is used for the border color. */
             border_swizzled[1] = border_swizzled[0] + 1.0f/32;
             util_pack_color(border_swizzled, PIPE_FORMAT_B4G4R4A4_UNORM, &uc);
-            return uc.ui[0];
+            return uc.us;
         case PIPE_FORMAT_RGTC2_SNORM:
         case PIPE_FORMAT_LATC2_SNORM:
             util_pack_color(border_swizzled, PIPE_FORMAT_R8G8B8A8_SNORM, &uc);
-            return uc.ui[0];
+            return util_cpu_to_le32(uc.ui[0]);
         case PIPE_FORMAT_RGTC2_UNORM:
         case PIPE_FORMAT_LATC2_UNORM:
             util_pack_color(border_swizzled, PIPE_FORMAT_R8G8B8A8_UNORM, &uc);
-            return uc.ui[0];
+            return util_cpu_to_le32(uc.ui[0]);
         case PIPE_FORMAT_DXT1_SRGB:
+            /* The sampler doesn't apply the implicit alpha=1 to borders. */
+            border_swizzled[3] = 1.0f;
+            FALLTHROUGH;
         case PIPE_FORMAT_DXT1_SRGBA:
         case PIPE_FORMAT_DXT3_SRGBA:
         case PIPE_FORMAT_DXT5_SRGBA:
             util_pack_color(border_swizzled, PIPE_FORMAT_B8G8R8A8_SRGB, &uc);
-            return uc.ui[0];
+            return util_cpu_to_le32(uc.ui[0]);
+        case PIPE_FORMAT_DXT1_RGB:
+            /* The sampler doesn't apply the implicit alpha=1 to borders. */
+            border_swizzled[3] = 1.0f;
+            FALLTHROUGH;
         default:
             util_pack_color(border_swizzled, PIPE_FORMAT_B8G8R8A8_UNORM, &uc);
-            return uc.ui[0];
+            return util_cpu_to_le32(uc.ui[0]);
         }
     }
 
@@ -1089,12 +1118,12 @@ static uint32_t r300_get_border_color(enum pipe_format format,
         case 2:
             rgba_to_bgra(border_swizzled);
             util_pack_color(border_swizzled, PIPE_FORMAT_B2G3R3_UNORM, &uc);
-            break;
+            return uc.ub;
 
         case 4:
             rgba_to_bgra(border_swizzled);
             util_pack_color(border_swizzled, PIPE_FORMAT_B4G4R4A4_UNORM, &uc);
-            break;
+            return uc.us;
 
         case 5:
             rgba_to_bgra(border_swizzled);
@@ -1105,7 +1134,7 @@ static uint32_t r300_get_border_color(enum pipe_format format,
             } else {
                 assert(0);
             }
-            break;
+            return uc.us;
 
         default:
         case 8:
@@ -1125,7 +1154,7 @@ static uint32_t r300_get_border_color(enum pipe_format format,
 
         case 10:
             util_pack_color(border_swizzled, PIPE_FORMAT_R10G10B10A2_UNORM, &uc);
-            break;
+            return uc.ui[0];
 
         case 16:
             if (desc->nr_channels <= 2) {
@@ -1136,6 +1165,7 @@ static uint32_t r300_get_border_color(enum pipe_format format,
                 } else {
                     util_pack_color(border_swizzled, PIPE_FORMAT_R16G16_UNORM, &uc);
                 }
+                return uc.h[0] | ((uint32_t)uc.h[1] << 16);
             } else {
                 if (desc->channel[0].type == UTIL_FORMAT_TYPE_SIGNED) {
                     util_pack_color(border_swizzled, PIPE_FORMAT_R8G8B8A8_SNORM, &uc);
@@ -1148,13 +1178,14 @@ static uint32_t r300_get_border_color(enum pipe_format format,
         case 32:
             if (desc->nr_channels == 1) {
                 util_pack_color(border_swizzled, PIPE_FORMAT_R32_FLOAT, &uc);
+                return uc.ui[0];
             } else {
                 util_pack_color(border_swizzled, PIPE_FORMAT_R8G8B8A8_UNORM, &uc);
             }
             break;
     }
 
-    return uc.ui[0];
+    return util_cpu_to_le32(uc.ui[0]);
 }
 
 static void r300_merge_textures_and_samplers(struct r300_context* r300)
@@ -1348,6 +1379,10 @@ static void r300_merge_textures_and_samplers(struct r300_context* r300)
                 if (texstate->filter0 & R300_TX_WRAP_T(R300_TX_MIRRORED)) {
                     texstate->filter0 &= ~R300_TX_WRAP_T(R300_TX_MIRRORED);
                 }
+                if (tex->b.target == PIPE_TEXTURE_3D &&
+                    (texstate->filter0 & R300_TX_WRAP_R(R300_TX_MIRRORED))) {
+                    texstate->filter0 &= ~R300_TX_WRAP_R(R300_TX_MIRRORED);
+                }
 
                 /* Change repeat to clamp-to-edge.
                  * (the repeat bit has a value of 0, no masking needed). */
@@ -1358,6 +1393,11 @@ static void r300_merge_textures_and_samplers(struct r300_context* r300)
                 if ((texstate->filter0 & R300_TX_WRAP_T_MASK) ==
                     R300_TX_WRAP_T(R300_TX_REPEAT)) {
                     texstate->filter0 |= R300_TX_WRAP_T(R300_TX_CLAMP_TO_EDGE);
+                }
+                if (tex->b.target == PIPE_TEXTURE_3D &&
+                    (texstate->filter0 & R300_TX_WRAP_R_MASK) ==
+                    R300_TX_WRAP_R(R300_TX_REPEAT)) {
+                    texstate->filter0 |= R300_TX_WRAP_R(R300_TX_CLAMP_TO_EDGE);
                 }
             } else {
                 /* the MAX_MIP level is the largest (finest) one */
@@ -1508,41 +1548,62 @@ static void r300_validate_fragment_shader(struct r300_context *r300)
     }
 }
 
+/* FACE travels in the COLOR0/BCOLOR0 pair on R3xx/R4xx unless the Draw module
+ * injects it as a texcoord; the two producers are mutually exclusive because
+ * the RS block and the vertex layout carry a single FACE stream entry. */
+static bool r300_need_frontface_emulation(struct r300_context *r300,
+                                          struct r300_vertex_shader *vs,
+                                          struct r300_fragment_shader *fs)
+{
+    if (r300->screen->caps.is_r500 ||
+        r300_fs_face_via_draw(r300->screen) ||
+        fs->shader->inputs.face == ATTR_UNUSED ||
+        !vs->can_emulate_frontface)
+        return false;
+
+    if (fs->shader->inputs.color[0] != ATTR_UNUSED)
+        return false;
+
+    return true;
+}
+
 static void r300_pick_vertex_shader(struct r300_context *r300)
 {
     struct r300_vertex_shader_code *ptr;
     struct r300_vertex_shader *vs = r300_vs(r300);
 
     if (r300->vs_state.state) {
-        bool wpos = r300_fs(r300)->shader->inputs.wpos != ATTR_UNUSED;
+        struct r300_fragment_shader *fs = r300_fs(r300);
 
-        if (!vs->first) {
-            /* Build the vertex shader for the first time. */
-            vs->first = vs->shader = CALLOC_STRUCT(r300_vertex_shader_code);
-            vs->first->wpos = wpos;
-            r300_translate_vertex_shader(r300, vs);
-            if (!vs->first->dummy) {
-                r300_mark_vs_code_dirty(r300);
-                r300_mark_atom_dirty(r300, &r300->rs_block_state);
+        /* The active FS determines which synthetic VS outputs are required. */
+        struct r300_vertex_shader_key key = {
+            .wpos = fs->shader->inputs.wpos != ATTR_UNUSED,
+            .frontface = r300_need_frontface_emulation(r300, vs, fs),
+        };
+
+        if (memcmp(&vs->shader->key, &key, sizeof(key)) != 0) {
+            /* Search for the requested variant. */
+            ptr = vs->first;
+            while (ptr) {
+                if (memcmp(&ptr->key, &key, sizeof(key)) == 0)
+                    break;
+                ptr = ptr->next;
             }
-            return;
-        }
-        /* Pick the vertex shader based on whether we need wpos */
-        if (vs->first->wpos != wpos) {
-            if (vs->first->next && vs->first->next->wpos == wpos) {
-                ptr = vs->first->next;
-                vs->first->next = NULL;
-                ptr->next = vs->first;
-                vs->first = vs->shader = ptr;
+
+            if (ptr) {
+                vs->shader = ptr;
             } else {
                 ptr = CALLOC_STRUCT(r300_vertex_shader_code);
+                ptr->key = key;
                 ptr->next = vs->first;
                 vs->first = vs->shader = ptr;
-                vs->shader->wpos = wpos;
-                r300_translate_vertex_shader(r300, vs);
+                if (r300->screen->caps.has_tcl)
+                    r300_translate_vertex_shader(r300, vs);
+                else
+                    r300_draw_init_vertex_shader(r300, vs);
             }
-            if (!vs->first->dummy) {
-                r300_mark_vs_code_dirty(r300);
+            if (!vs->shader->dummy) {
+                r300_bind_vertex_shader_variant(r300);
                 r300_mark_atom_dirty(r300, &r300->rs_block_state);
             }
         }
@@ -1581,8 +1642,13 @@ void r300_update_derived_state(struct r300_context* r300)
     }
 
     r300_validate_fragment_shader(r300);
-    if (r300->screen->caps.has_tcl)
-        r300_pick_vertex_shader(r300);
+    r300_pick_vertex_shader(r300);
+
+    /* A vertex shader the Draw executor rejects has neither a Draw shader nor
+     * rasterizer outputs, so there is no vertex layout to derive.  The draw is
+     * skipped and the RS block stays dirty for the next usable shader. */
+    if (r300->draw && r300->vs_state.state && r300_vs(r300)->shader->dummy)
+        return;
 
     if (r300->rs_block_state.dirty) {
         r300_swtcl_rebuild_vertex_layout(r300);

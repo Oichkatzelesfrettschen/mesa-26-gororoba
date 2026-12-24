@@ -45,11 +45,13 @@ _nak_bindings_rs = rust.bindgen(
   output : 'nak_bindings.rs',
   c_args : [
     pre_args,
+    bindgen_c_args,
   ],
   args : [
     bindgen_output_args,
     compiler_rs_bindgen_blocklist,
     '--raw-line', 'use compiler::bindings::*;',
+    '--raw-line', 'use mesa_util::shader_stats::*;',
     '--allowlist-type', 'drm.*',
     '--allowlist-type', 'nak_.*',
     '--allowlist-type', 'nouveau_ws_.*',
@@ -62,11 +64,14 @@ _nak_bindings_rs = rust.bindgen(
     # provided through compiler::bindings::*
     '--blocklist-type', 'glsl_.*',
     '--blocklist-type', 'pipe_format.*',
+    '--blocklist-type', 'gl_frag_depth_layout',
+    '--blocklist-type', 'nak_stats',
     '--no-prepend-enum-name',
     '--with-derive-default',
   ],
   dependencies : [
     dep_libdrm,
+    idep_mesautil,
     idep_nouveau_ws,
     libnak_deps,
   ],
@@ -78,6 +83,7 @@ _libnak_bindings_rs = static_library(
   gnu_symbol_visibility : 'hidden',
   dependencies : [
     idep_compiler_rs,
+    idep_mesa_util_rs,
   ],
   rust_abi : 'rust',
 )
@@ -85,7 +91,9 @@ _libnak_bindings_rs = static_library(
 _libnak_ir_proc_rs = rust.proc_macro(
   'nak_ir_proc',
   files('nak/ir_proc.rs'),
-  dependencies : [idep_compiler_proc_rs],
+  dependencies : [
+    idep_compiler_proc_rs,
+  ],
   rust_args : rust_global_args,
 )
 
@@ -102,8 +110,8 @@ _libnak_rs = static_library(
   dependencies : [
     dep_paste,
     dep_rustc_hash,
-    idep_bitview_rs,
     idep_compiler_rs,
+    idep_mesa_util_rs,
     idep_nvidia_headers_rs,
   ],
   link_with : [
@@ -115,7 +123,7 @@ _libnak_rs = static_library(
 
 # TODO: Linking Rust executables (such as unit tests) doesn't play nicely
 # with the sanitizers because meson doesn't know to pass -fsanitize to the
-# Rust linker.  See also https://github.com/mesonbuild/meson/issues/11741
+# Rust linker.  See also https://github.com/mesonbuild/meson/issues/15222
 #
 # Also, don't build on Android because we do cross-builds and, unlike most
 # tests, these depend on libdrm and that confuses the build system.

@@ -12,9 +12,18 @@ set -o xtrace
 CROSS_FILE=/cross_file-"$CROSS".txt
 
 if [ -d install/bin ]; then
-  # Keep pps-producer binary for tests that need it.
+  # Keep pps-producer and amdgpu_list_devices binaries for tests that need them.
   # Remove all other binaries to save space.
-  find install/bin -type f -not -name 'pps-producer' -delete
+  find install/bin -type f -not -name 'pps-producer' -not -name 'amdgpu_list_devices' -delete
+fi
+
+TEFLON_BUILD_DIR=_build/src/gallium/targets/teflon
+if [ -f "$TEFLON_BUILD_DIR/test_teflon" ]; then
+  cp -p "$TEFLON_BUILD_DIR/test_teflon" install/
+  if [ -d "$TEFLON_BUILD_DIR/tests/models" ]; then
+    mkdir -p install/teflon-data
+    cp -Rp "$TEFLON_BUILD_DIR/tests/models" install/teflon-data/
+  fi
 fi
 
 # Delete unused includes from artifacts to save space.
@@ -54,6 +63,8 @@ for f in \
   .gitlab-ci/*-runner.sh \
   .gitlab-ci/bin/structured_logger.py \
   .gitlab-ci/bin/custom_logger.py \
+  src/amd/ci/radv-validate-cache.sh \
+  .gitlab-ci/opencl_conformance_tests_mesa.csv \
 ; do
   cp -Rp "$f" install/
 done
@@ -63,6 +74,7 @@ mapfile -t duplicate_files < <(
     \( \
       -name '*.txt' \
       -o -name '*.toml' \
+      -o -name '*.conf' \
       -o -name '*traces*.yml' \
     \) \
     -exec basename -a {} + | sort | uniq -d
@@ -77,6 +89,7 @@ find src/ -path '*/ci/*' \
   \( \
     -name '*.txt' \
     -o -name '*.toml' \
+    -o -name '*.conf' \
     -o -name '*traces*.yml' \
   \) \
   -exec cp -p {} install/ \;

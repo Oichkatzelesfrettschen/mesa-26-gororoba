@@ -30,7 +30,7 @@ terakan_entrypoints = custom_target(
     '--out-h', '@OUTPUT0@',
     '--out-c', '@OUTPUT1@',
     '--prefix', 'terakan',
-    '--beta', with_vulkan_beta.to_string(),
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )

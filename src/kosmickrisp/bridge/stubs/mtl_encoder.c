@@ -14,13 +14,23 @@ mtl_end_encoding(void *encoder)
 
 void
 mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
-                         enum mtl_stages before_queue_stages)
+                         enum mtl_stages before_queue_stages,
+                         enum mtl_visibility_options visibility)
 {
 }
 
 void
 mtl_barrier_after_encoder_stages(void *encoder, enum mtl_stages after_stages,
-                                 enum mtl_stages before_queue_stages)
+                                 enum mtl_stages before_stages,
+                                 enum mtl_visibility_options visibility)
+{
+}
+
+void
+mtl_barrier_after_queue_stages(void *encoder,
+                               enum mtl_stages after_queue_stages,
+                               enum mtl_stages before_stages,
+                               enum mtl_visibility_options visibility)
 {
 }
 
@@ -40,6 +50,26 @@ mtl_compute_encoder *
 mtl_new_compute_command_encoder(mtl_command_buffer *cmd_buffer)
 {
    return NULL;
+}
+
+void
+mtl_encoder_set_label(void *encoder, const char *label)
+{
+}
+
+void
+mtl_encoder_insert_debug_signpost(void *encoder, const char *label)
+{
+}
+
+void
+mtl_encoder_push_debug_group(void *encoder, const char *label)
+{
+}
+
+void
+mtl_encoder_pop_debug_group(void *encoder)
+{
 }
 
 void
@@ -85,6 +115,12 @@ mtl_compute_set_argument_table(mtl_compute_encoder *encoder,
 }
 
 void
+mtl_set_threadgroup_memory_length(mtl_compute_encoder *encoder, uint32_t length,
+                                  uint32_t index)
+{
+}
+
+void
 mtl_dispatch_threads(mtl_compute_encoder *encoder, struct mtl_size grid_size,
                      struct mtl_size local_size)
 {
@@ -95,6 +131,18 @@ mtl_dispatch_threadgroups_with_indirect_buffer(mtl_compute_encoder *encoder,
                                                uint64_t addr,
                                                struct mtl_size local_size)
 {
+}
+
+void
+mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
+                                          uint64_t addr)
+{
+}
+
+enum mtl_stages
+mtl_compute_used_stages(mtl_compute_encoder *encoder)
+{
+   return 0u;
 }
 
 /* MTLRenderEncoder */
@@ -166,6 +214,11 @@ mtl_set_depth_clip_mode(mtl_render_encoder *encoder,
 }
 
 void
+mtl_set_depth_test_bounds(mtl_render_encoder *encoder, float min, float max)
+{
+}
+
+void
 mtl_set_vertex_amplification_count(mtl_render_encoder *encoder,
                                    uint32_t *layer_ids, uint32_t id_count)
 {
@@ -211,5 +264,36 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
                                      uint64_t index_addr,
                                      uint64_t index_buffer_length,
                                      uint64_t addr)
+{
+}
+
+void
+mtl_render_write_timestamp(mtl_render_encoder *encoder,
+                           enum mtl_render_stages stage, mtl_counter_heap *heap,
+                           uint32_t index)
+{
+}
+
+void
+mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
+                            mtl_counter_heap *heap, uint32_t index)
+{
+}
+
+void
+mtl_render_set_color_store_action(mtl_render_encoder *encoder,
+                                  enum mtl_store_action action, uint32_t index)
+{
+}
+
+void
+mtl_render_set_depth_store_action(mtl_render_encoder *encoder,
+                                  enum mtl_store_action action)
+{
+}
+
+void
+mtl_render_set_stencil_store_action(mtl_render_encoder *encoder,
+                                    enum mtl_store_action action)
 {
 }

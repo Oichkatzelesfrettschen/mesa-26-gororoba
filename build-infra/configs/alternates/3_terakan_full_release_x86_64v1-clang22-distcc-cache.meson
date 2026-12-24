@@ -17,8 +17,8 @@
 # 5_terakan_norusticl_release when bindgen drift makes Rusticl unbuildable.
 #
 # Why maximal: the r600 + zink + softpipe + llvmpipe surface covers both the
-# hardware PALM path (r600_dri.so) and software fallbacks; amd-use-llvm and
-# draw-use-llvm are true so gallivm is the vertex back-end.  Vulkan layers,
+# hardware PALM path (r600_dri.so) and software fallbacks; amd-options carries
+# use-llvm and draw-use-llvm is true so gallivm is the vertex back-end.  Vulkan layers,
 # perfetto, valgrind, and libunwind are excluded to keep the artifact lean and
 # prevent debug instrumentation from contaminating measurements.
 #
@@ -48,7 +48,7 @@ platforms = ['x11', 'wayland']
 gallium-drivers = ['r600', 'zink', 'softpipe', 'llvmpipe']
 vulkan-drivers = ['amd_terascale']
 llvm = 'enabled'
-amd-use-llvm = true
+amd-options = ['use-llvm']
 draw-use-llvm = true
 
 # Maximal OpenGL/GLES surface: PALM exposes desktop GL 4.x via r600 + LLVM

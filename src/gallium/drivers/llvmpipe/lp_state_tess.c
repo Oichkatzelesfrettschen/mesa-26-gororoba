@@ -55,10 +55,6 @@ llvmpipe_create_tcs_state(struct pipe_context *pipe,
       tgsi_dump(templ->tokens, 0);
    }
 
-   /* copy stream output info */
-   state->no_tokens = !templ->tokens;
-   memcpy(&state->stream_output, &templ->stream_output, sizeof state->stream_output);
-
    if (templ->tokens || templ->type == PIPE_SHADER_IR_NIR) {
       state->dtcs = draw_create_tess_ctrl_shader(llvmpipe->draw, templ);
       if (state->dtcs == NULL) {
@@ -124,10 +120,6 @@ llvmpipe_create_tes_state(struct pipe_context *pipe,
       debug_printf("llvmpipe: Create tess eval shader %p:\n", (void *)state);
       tgsi_dump(templ->tokens, 0);
    }
-
-   /* copy stream output info */
-   state->no_tokens = !templ->tokens;
-   memcpy(&state->stream_output, &templ->stream_output, sizeof state->stream_output);
 
    if (templ->tokens || templ->type == PIPE_SHADER_IR_NIR) {
       state->dtes = draw_create_tess_eval_shader(llvmpipe->draw, templ);
@@ -205,4 +197,11 @@ llvmpipe_init_tess_funcs(struct llvmpipe_context *llvmpipe)
 
    llvmpipe->pipe.set_tess_state = llvmpipe_set_tess_state;
    llvmpipe->pipe.set_patch_vertices = llvmpipe_set_patch_vertices;
+}
+
+void
+llvmpipe_set_tess_ccw_flip(struct pipe_context *pipe, bool enable)
+{
+   struct llvmpipe_context *llvmpipe = llvmpipe_context(pipe);
+   draw_set_tess_ccw_flip(llvmpipe->draw, enable);
 }

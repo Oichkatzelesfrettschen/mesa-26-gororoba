@@ -1,6 +1,8 @@
 # Copyright ©
 # SPDX-License-Identifier: MIT
 
+subdir('builtin_kernels')
+
 libmesa_rust_util_files = files(
   'util/lib.rs',
   'util/assert.rs',
@@ -54,6 +56,7 @@ rusticl_files = files(
   'core/format.rs',
   'core/kernel.rs',
   'core/memory.rs',
+  'core/meta.rs',
   'core/platform.rs',
   'core/program.rs',
   'core/queue.rs',
@@ -80,7 +83,6 @@ rusticl_args = [
   '-Aclippy::not_unsafe_ptr_arg_deref',
   # dunno, kind of looks nicier being explicit
   '-Aclippy::redundant_field_names',
-  '-Aclippy::too_many_arguments',
   '-Aclippy::type_complexity',
 ]
 
@@ -105,7 +107,6 @@ endif
 
 rusticl_bindgen_args = [
   bindgen_output_args,
-  '--raw-line', '#![allow(warnings)]',
   '--no-convert-floats',
   '--default-enum-style', 'rust',
   '--with-derive-partialeq',
@@ -120,6 +121,7 @@ rusticl_bindgen_args = [
 
 rusticl_bindgen_c_args = [
   '-fno-builtin-malloc',
+  bindgen_c_args,
 ]
 
 cl_c_args = [
@@ -236,6 +238,8 @@ rusticl_libc_bindings_rs = rust.bindgen(
     '--allowlist-function',     'dlsym',
     '--allowlist-function',     'free',
     '--allowlist-function',     'malloc',
+    '--allowlist-var',          'SEEK_END',
+    '--allowlist-function',     'lseek',
   ]
 )
 
@@ -307,6 +311,10 @@ rusticl_mesa_bindings = rust.bindgen(
     '--allowlist-function',     'nir_.*',
     '--allowlist-var',          'nir_debug',
     '--allowlist-var',          'NIR_DEBUG_.*',
+    '--allowlist-type',         'nir_float_muladd_support',
+    '--bitfield-enum',          'nir_float_muladd_support',
+    '--allowlist-type',         'nir_lower_doubles_options',
+    '--bitfield-enum',          'nir_lower_doubles_options',
     '--allowlist-type',         'nir_lower_int64_options',
     '--bitfield-enum',          'nir_lower_int64_options',
     '--allowlist-type',         'nir_opt_if_options',
@@ -324,6 +332,7 @@ rusticl_mesa_bindings = rust.bindgen(
     '--allowlist-type',         'pipe_.*',
     '--allowlist-var',          'PIPE_.*',
     '--bitfield-enum',          'pipe_map_flags',
+    '--bitfield-enum',          'pipe_query_flags',
     '--constified-enum-module', 'pipe_query_type',
     '--bitfield-enum',          'pipe_resource_usage',
     '--constified-enum-module', 'pipe_tex_filter',
@@ -449,6 +458,7 @@ librusticl = static_library(
     rusticl_llvm_gen,
     rusticl_opencl_gen,
     rusticl_proc_macros,
+    rusticl_kernels_spv,
   ],
 )
 

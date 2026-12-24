@@ -628,8 +628,6 @@ optimize_once(nir_shader *shader)
    nir_opt_uub_options uub_options = {};
    uub_options.opt_imul = true;
    NIR_PASS(progress, shader, nir_opt_uub, &uub_options);
-   if (shader->options->has_bitfield_select)
-      NIR_PASS(progress, shader, nir_opt_generate_bfi);
    NIR_PASS(progress, shader, nir_opt_constant_folding);
    NIR_PASS(progress, shader, nir_opt_copy_prop_vars);
    NIR_PASS(progress, shader, nir_opt_remove_phis);
@@ -935,6 +933,9 @@ r600_lower_and_optimize_nir(nir_shader *sh,
    if (!int_tg4_pre_lowered)
       NIR_PASS(_, sh, r600_nir_lower_int_tg4);
    NIR_PASS(_, sh, nir_lower_bit_size, r600_lower_bit_size_callback, NULL);
+
+   if (gfx_level < EVERGREEN)
+      NIR_PASS(_, sh, r600::r600_nir_lower_buf_txf_pre_eg);
    NIR_PASS(_, sh, r600::r600_nir_lower_tex_to_backend, gfx_level);
 
    if (lower_64bit_io_to_vec2) {

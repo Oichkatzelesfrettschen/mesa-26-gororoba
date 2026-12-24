@@ -37,14 +37,15 @@ resize_deref(nir_builder *b, nir_deref_instr *deref,
 }
 
 static bool
-lower_rt_io_derefs(nir_shader *shader, const struct intel_device_info *devinfo)
+lower_rt_io_derefs(nir_shader *shader, const struct intel_device_info *devinfo,
+                   bool sector_layout)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
 
    nir_metadata metadata = nir_metadata_all;
 
    unsigned num_shader_call_vars = 0;
-   nir_foreach_variable_with_modes(var, shader, nir_var_shader_call_data)
+   nir_foreach_variable_with_modes(var, shader, nir_var_shader_call_data_in)
       num_shader_call_vars++;
 
    unsigned num_ray_hit_attrib_vars = 0;
@@ -76,7 +77,9 @@ lower_rt_io_derefs(nir_shader *shader, const struct intel_device_info *devinfo)
       assert(stage == MESA_SHADER_ANY_HIT ||
              stage == MESA_SHADER_CLOSEST_HIT ||
              stage == MESA_SHADER_INTERSECTION);
-      hit_attrib_addr = brw_nir_rt_hit_attrib_data_addr(&b, devinfo);
+      hit_attrib_addr = brw_nir_rt_hit_attrib_data_addr(&b,
+                                                        stage == MESA_SHADER_CLOSEST_HIT,
+                                                        devinfo, sector_layout);
 
       /* For tri, we store tri_bary at hit_attrib_data_addr.
        * The reason we don't directly provide the address where u and v is
@@ -88,7 +91,7 @@ lower_rt_io_derefs(nir_shader *shader, const struct intel_device_info *devinfo)
       {
          nir_def* tri_bary =
             brw_nir_rt_load_tri_bary_from_addr(&b,
-                                               brw_nir_rt_stack_addr(&b, devinfo),
+                                               brw_nir_rt_stack_addr(&b, devinfo, sector_layout),
                                                stage == MESA_SHADER_CLOSEST_HIT,
                                                devinfo);
          nir_store_global(&b, tri_bary, hit_attrib_addr);
@@ -104,7 +107,11 @@ lower_rt_io_derefs(nir_shader *shader, const struct intel_device_info *devinfo)
             continue;
 
          nir_deref_instr *deref = nir_instr_as_deref(instr);
-         if (nir_deref_mode_is(deref, nir_var_shader_call_data)) {
+         if (nir_deref_mode_is(deref, nir_var_shader_call_data_out)) {
+            deref->modes = nir_var_shader_temp;
+            if (deref->deref_type == nir_deref_type_var)
+               deref->var->data.mode = nir_var_shader_temp;
+         } else if (nir_deref_mode_is(deref, nir_var_shader_call_data_in)) {
             deref->modes = nir_var_function_temp;
             if (deref->deref_type == nir_deref_type_var) {
                b.cursor = nir_before_instr(&deref->instr);
@@ -132,7 +139,7 @@ lower_rt_io_derefs(nir_shader *shader, const struct intel_device_info *devinfo)
           * 64-bit addresses.  We need to resize all our derefs first or else
           * nir_lower_explicit_io will have a fit.
           */
-         if (nir_deref_mode_is(deref, nir_var_function_temp) &&
+         if (nir_deref_mode_is_one_of(deref, nir_var_function_temp | nir_var_shader_temp) &&
              resize_deref(&b, deref, 1, 64))
             metadata &= nir_metadata_control_flow;
       }
@@ -177,7 +184,7 @@ lower_rt_io_derefs(nir_shader *shader, const struct intel_device_info *devinfo)
  * variable down the call stack.
  */
 static void
-lower_rt_io_and_scratch(nir_shader *nir, const struct intel_device_info *devinfo)
+lower_rt_io_and_scratch(nir_shader *nir, const struct brw_nir_lower_rt_state *state)
 {
    /* First, we to ensure all the I/O variables have explicit types.  Because
     * these are shader-internal and don't come in from outside, they don't
@@ -185,12 +192,17 @@ lower_rt_io_and_scratch(nir_shader *nir, const struct intel_device_info *devinfo
     */
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
               nir_var_function_temp |
-              nir_var_shader_call_data |
+              nir_var_shader_call_data_out |
+              nir_var_shader_call_data_in |
               nir_var_ray_hit_attrib,
               glsl_get_natural_size_align_bytes);
 
    /* Now patch any derefs to I/O vars */
-   NIR_PASS(_, nir, lower_rt_io_derefs, devinfo);
+   NIR_PASS(_, nir, lower_rt_io_derefs, state->devinfo,
+            brw_rt_uses_sector_layout(state->devinfo, state->key->base.use_efficient_64bit));
+
+   /* Outgoing shader call data is now shader_temp, turn it into function_temp */
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
    /* Finally, lower any remaining function_temp, mem_constant, or
     * ray_hit_attrib access to 64-bit global memory access.
@@ -203,12 +215,13 @@ lower_rt_io_and_scratch(nir_shader *nir, const struct intel_device_info *devinfo
 }
 
 static void
-build_terminate_ray(nir_builder *b, const struct intel_device_info *devinfo)
+build_terminate_ray(nir_builder *b, const struct intel_device_info *devinfo,
+                    bool sector_layout)
 {
    nir_def *skip_closest_hit = nir_test_mask(b, nir_load_ray_flags(b),
       BRW_RT_RAY_FLAG_SKIP_CLOSEST_HIT_SHADER);
 
-   brw_nir_rt_commit_hit(b, devinfo);
+   brw_nir_rt_commit_hit(b, devinfo, sector_layout);
    nir_push_if(b, skip_closest_hit);
    {
       /* The shader that calls traceRay() is unable to access any ray hit
@@ -244,10 +257,12 @@ build_terminate_ray(nir_builder *b, const struct intel_device_info *devinfo)
  */
 static bool
 lower_ray_walk_intrinsics(nir_shader *shader,
-                          const struct intel_device_info *devinfo)
+                          const struct intel_device_info *devinfo,
+                          const struct brw_bs_prog_key *key)
 {
    assert(shader->info.stage == MESA_SHADER_ANY_HIT ||
           shader->info.stage == MESA_SHADER_INTERSECTION);
+   const bool sector_layout = brw_rt_uses_sector_layout(devinfo, key->base.use_efficient_64bit);
 
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
 
@@ -275,7 +290,7 @@ lower_ray_walk_intrinsics(nir_shader *shader,
                               nir_load_btd_global_arg_addr_intel(&b),
                               nir_imm_int(&b, BRW_RT_BVH_LEVEL_OBJECT),
                               nir_imm_int(&b, GEN_RT_TRACE_RAY_CONTINUE),
-                              false);
+                              false, key->base.use_efficient_64bit, devinfo);
             nir_jump(&b, nir_jump_halt);
             nir_pop_if(&b, NULL);
             progress = true;
@@ -289,7 +304,7 @@ lower_ray_walk_intrinsics(nir_shader *shader,
                BRW_RT_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
             nir_push_if(&b, terminate);
             {
-               build_terminate_ray(&b, devinfo);
+               build_terminate_ray(&b, devinfo, sector_layout);
             }
             nir_push_else(&b, NULL);
             {
@@ -297,7 +312,7 @@ lower_ray_walk_intrinsics(nir_shader *shader,
                                  nir_load_btd_global_arg_addr_intel(&b),
                                  nir_imm_int(&b, BRW_RT_BVH_LEVEL_OBJECT),
                                  nir_imm_int(&b, GEN_RT_TRACE_RAY_COMMIT),
-                                 false);
+                                 false, key->base.use_efficient_64bit, devinfo);
                nir_jump(&b, nir_jump_halt);
             }
             nir_pop_if(&b, NULL);
@@ -307,7 +322,7 @@ lower_ray_walk_intrinsics(nir_shader *shader,
 
          case nir_intrinsic_terminate_ray: {
             b.cursor = nir_instr_remove(&intrin->instr);
-            build_terminate_ray(&b, devinfo);
+            build_terminate_ray(&b, devinfo, sector_layout);
             progress = true;
             break;
          }
@@ -322,58 +337,58 @@ lower_ray_walk_intrinsics(nir_shader *shader,
 }
 
 void
-brw_nir_lower_raygen(nir_shader *nir, const struct intel_device_info *devinfo)
+brw_nir_lower_raygen(nir_shader *nir, const struct brw_nir_lower_rt_state *state)
 {
    assert(nir->info.stage == MESA_SHADER_RAYGEN);
    NIR_PASS(_, nir, brw_nir_lower_shader_returns);
-   lower_rt_io_and_scratch(nir, devinfo);
+   lower_rt_io_and_scratch(nir, state);
 }
 
 void
-brw_nir_lower_any_hit(nir_shader *nir, const struct intel_device_info *devinfo)
+brw_nir_lower_any_hit(nir_shader *nir, const struct brw_nir_lower_rt_state *state)
 {
    assert(nir->info.stage == MESA_SHADER_ANY_HIT);
    NIR_PASS(_, nir, brw_nir_lower_shader_returns);
-   NIR_PASS(_, nir, lower_ray_walk_intrinsics, devinfo);
-   lower_rt_io_and_scratch(nir, devinfo);
+   NIR_PASS(_, nir, lower_ray_walk_intrinsics, state->devinfo, state->key);
+   lower_rt_io_and_scratch(nir, state);
 }
 
 void
-brw_nir_lower_closest_hit(nir_shader *nir, const struct intel_device_info *devinfo)
+brw_nir_lower_closest_hit(nir_shader *nir, const struct brw_nir_lower_rt_state *state)
 {
    assert(nir->info.stage == MESA_SHADER_CLOSEST_HIT);
    NIR_PASS(_, nir, brw_nir_lower_shader_returns);
-   lower_rt_io_and_scratch(nir, devinfo);
+   lower_rt_io_and_scratch(nir, state);
 }
 
 void
-brw_nir_lower_miss(nir_shader *nir, const struct intel_device_info *devinfo)
+brw_nir_lower_miss(nir_shader *nir, const struct brw_nir_lower_rt_state *state)
 {
    assert(nir->info.stage == MESA_SHADER_MISS);
    NIR_PASS(_, nir, brw_nir_lower_shader_returns);
-   lower_rt_io_and_scratch(nir, devinfo);
+   lower_rt_io_and_scratch(nir, state);
 }
 
 void
-brw_nir_lower_callable(nir_shader *nir, const struct intel_device_info *devinfo)
+brw_nir_lower_callable(nir_shader *nir, const struct brw_nir_lower_rt_state *state)
 {
    assert(nir->info.stage == MESA_SHADER_CALLABLE);
    NIR_PASS(_, nir, brw_nir_lower_shader_returns);
-   lower_rt_io_and_scratch(nir, devinfo);
+   lower_rt_io_and_scratch(nir, state);
 }
 
 void
 brw_nir_lower_combined_intersection_any_hit(nir_shader *intersection,
                                             const nir_shader *any_hit,
-                                            const struct intel_device_info *devinfo)
+                                            const struct brw_nir_lower_rt_state *state)
 {
    assert(intersection->info.stage == MESA_SHADER_INTERSECTION);
    assert(any_hit == NULL || any_hit->info.stage == MESA_SHADER_ANY_HIT);
    NIR_PASS(_, intersection, brw_nir_lower_shader_returns);
    NIR_PASS(_, intersection, brw_nir_lower_intersection_shader,
-              any_hit, devinfo);
-   NIR_PASS(_, intersection, lower_ray_walk_intrinsics, devinfo);
-   lower_rt_io_and_scratch(intersection, devinfo);
+              any_hit, state);
+   NIR_PASS(_, intersection, lower_ray_walk_intrinsics, state->devinfo, state->key);
+   lower_rt_io_and_scratch(intersection, state);
 }
 
 static nir_def *
@@ -392,6 +407,7 @@ build_load_uniform(nir_builder *b, unsigned offset,
 
 nir_shader *
 brw_nir_create_raygen_trampoline(const struct brw_compiler *compiler,
+                                 const struct brw_cs_prog_key *key,
                                  void *mem_ctx)
 {
    const struct intel_device_info *devinfo = compiler->devinfo;
@@ -430,15 +446,16 @@ brw_nir_create_raygen_trampoline(const struct brw_compiler *compiler,
       nir_if_phi(&b, raygen_indirect_bsr_addr, raygen_param_bsr_addr);
 
    nir_def *global_id = nir_load_workgroup_id(&b);
-   nir_def *simd_channel = nir_load_subgroup_invocation(&b);
+   nir_def *local_index = nir_load_local_invocation_index(&b);
    nir_def *local_x =
-      nir_ubfe(&b, simd_channel, nir_imm_int(&b, 0),
+      nir_ubfe(&b, local_index, nir_imm_int(&b, 0),
                   nir_channel(&b, local_shift, 0));
    nir_def *local_y =
-      nir_ubfe(&b, simd_channel, nir_channel(&b, local_shift, 0),
+      nir_ubfe(&b, local_index,
+                  nir_channel(&b, local_shift, 0),
                   nir_channel(&b, local_shift, 1));
    nir_def *local_z =
-      nir_ubfe(&b, simd_channel,
+      nir_ubfe(&b, local_index,
                   nir_iadd(&b, nir_channel(&b, local_shift, 0),
                               nir_channel(&b, local_shift, 1)),
                   nir_channel(&b, local_shift, 2));
@@ -474,8 +491,7 @@ brw_nir_create_raygen_trampoline(const struct brw_compiler *compiler,
    struct brw_nir_compiler_opts opts = {};
    brw_preprocess_nir(compiler, nir, &opts);
 
-   struct brw_cs_prog_key key = {};
-   NIR_PASS(_, nir, brw_nir_lower_rt_intrinsics, &key.base, devinfo);
+   NIR_PASS(_, nir, brw_nir_lower_rt_intrinsics, &key->base, devinfo);
 
    b = nir_builder_create(nir_shader_get_entrypoint(b.shader));
    /* brw_nir_lower_rt_intrinsics will leave us with a btd_global_arg_addr
@@ -500,13 +516,14 @@ brw_nir_create_raygen_trampoline(const struct brw_compiler *compiler,
    }
 
    NIR_PASS(_, nir, brw_nir_lower_cs_intrinsics, devinfo, NULL);
+   NIR_PASS(_, nir, nir_opt_dce);
 
    brw_pass_tracker pt = {
       .nir = nir,
       .compiler = compiler,
    };
 
-   brw_nir_optimize(&pt);
+   brw_nir_optimize(&pt, true);
    /* brw_nir_optimize undoes late lowerings. */
    NIR_PASS(_, nir, nir_opt_algebraic_late);
 

@@ -536,7 +536,6 @@ UploadYcbcrBlocks(struct vl_mpeg12_decoder *dec,
    }
 
    /* TODO: Implement 422, 444 */
-   //assert(ctx->base.chroma_format == PIPE_VIDEO_CHROMA_FORMAT_420);
 
    for (tb = 1; tb < 3; ++tb) {
       if (mb->coded_block_pattern & const_empty_block_mask_420[tb][0][0]) {
@@ -581,7 +580,6 @@ static void
 vl_mpeg12_destroy(struct pipe_video_codec *decoder)
 {
    struct vl_mpeg12_decoder *dec = (struct vl_mpeg12_decoder*)decoder;
-   unsigned i;
 
    assert(decoder);
 
@@ -617,10 +615,6 @@ vl_mpeg12_destroy(struct pipe_video_codec *decoder)
    pipe_sampler_view_reference(&dec->zscan_normal, NULL);
    pipe_sampler_view_reference(&dec->zscan_alternate, NULL);
 
-   for (i = 0; i < 4; ++i)
-      if (dec->dec_buffers[i])
-         vl_mpeg12_destroy_buffer(dec->dec_buffers[i]);
-
    vl_mpeg12_dump_cleanup(&dec->dump);
    dec->context->destroy(dec->context);
 
@@ -638,10 +632,6 @@ vl_mpeg12_get_decode_buffer(struct vl_mpeg12_decoder *dec, struct pipe_video_buf
    priv = get_video_buffer_private(dec, target);
    if (priv->buffer)
       return priv->buffer;
-
-   buffer = dec->dec_buffers[dec->current_buffer];
-   if (buffer)
-      return buffer;
 
    buffer = CALLOC_STRUCT(vl_mpeg12_buffer);
    if (!buffer)
@@ -665,10 +655,7 @@ vl_mpeg12_get_decode_buffer(struct vl_mpeg12_decoder *dec, struct pipe_video_buf
    if (dec->base.entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM)
       vl_mpg12_bs_init(&buffer->bs, &dec->base);
 
-   if (dec->base.expect_chunked_decode)
-      priv->buffer = buffer;
-   else
-      dec->dec_buffers[dec->current_buffer] = buffer;
+   priv->buffer = buffer;
 
    return buffer;
 
@@ -1000,8 +987,6 @@ vl_mpeg12_end_frame(struct pipe_video_codec *decoder,
       }
    }
    dec->context->flush(dec->context, NULL, 0);
-   ++dec->current_buffer;
-   dec->current_buffer %= 4;
 
    if (vl_mpeg12_dump_enabled(&dec->dump)) {
       uint64_t dump_frame = dec->dump.frame;
@@ -1169,7 +1154,7 @@ init_idct(struct vl_mpeg12_decoder *dec, const struct format_config* format_conf
    /* vl_video_buffer_create_ex2 retains the resource count described by
     * buffer_format and releases surplus resources as auxiliary planes.  The
     * IDCT source provides three R16_SNORM resources, so its format identity
-    * must retain all three in Y/U/V order; chroma_format supplies their 4:2:0
+    * must retain all three in Y/U/V order; buffer_format supplies their 4:2:0
     * dimensions. */
    templat.buffer_format = PIPE_FORMAT_IYUV;
    templat.width = dec->base.width / 4;
@@ -1338,22 +1323,10 @@ vl_create_mpeg12_decoder(struct pipe_context *context,
    dec->num_blocks = (dec->base.width * dec->base.height) / block_size_pixels;
    dec->width_in_macroblocks = align(dec->base.width, VL_MACROBLOCK_WIDTH) / VL_MACROBLOCK_WIDTH;
 
-   /* TODO: Implement 422, 444 */
-   assert(dec->base.chroma_format == PIPE_VIDEO_CHROMA_FORMAT_420);
-
-   if (dec->base.chroma_format == PIPE_VIDEO_CHROMA_FORMAT_420) {
-      dec->chroma_width = dec->base.width / 2;
-      dec->chroma_height = dec->base.height / 2;
-      dec->num_blocks = dec->num_blocks * 2;
-   } else if (dec->base.chroma_format == PIPE_VIDEO_CHROMA_FORMAT_422) {
-      dec->chroma_width = dec->base.width / 2;
-      dec->chroma_height = dec->base.height;
-      dec->num_blocks = dec->num_blocks * 2 + dec->num_blocks;
-   } else {
-      dec->chroma_width = dec->base.width;
-      dec->chroma_height = dec->base.height;
-      dec->num_blocks = dec->num_blocks * 3;
-   }
+   /* The decoder samples 4:2:0 content only. */
+   dec->chroma_width = dec->base.width / 2;
+   dec->chroma_height = dec->base.height / 2;
+   dec->num_blocks = dec->num_blocks * 2;
 
    dec->quads = vl_vb_upload_quads(dec->context);
    dec->pos = vl_vb_upload_pos(

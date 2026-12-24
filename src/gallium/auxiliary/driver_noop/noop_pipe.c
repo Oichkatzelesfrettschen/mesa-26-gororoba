@@ -394,7 +394,7 @@ static void noop_replace_buffer_storage(struct pipe_context *ctx,
                                         struct pipe_resource *dst,
                                         struct pipe_resource *src,
                                         unsigned num_rebinds,
-                                        uint32_t rebind_mask,
+                                        uint64_t rebind_mask,
                                         uint32_t delete_buffer_id)
 {
 }
@@ -797,8 +797,9 @@ struct pipe_screen *noop_screen_create(struct pipe_screen *oscreen)
    screen->fence_finish = noop_fence_finish;
    screen->query_memory_info = noop_query_memory_info;
    screen->get_disk_shader_cache = noop_get_disk_shader_cache;
-   screen->finalize_nir = noop_finalize_nir;
-   if (screen->create_fence_win32)
+   if (oscreen->finalize_nir)
+      screen->finalize_nir = noop_finalize_nir;
+   if (oscreen->create_fence_win32)
       screen->create_fence_win32 = noop_create_fence_win32;
    screen->check_resource_capability = noop_check_resource_capability;
    screen->set_max_shader_compiler_threads = noop_set_max_shader_compiler_threads;

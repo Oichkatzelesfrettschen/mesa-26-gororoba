@@ -80,8 +80,8 @@ struct si_state_rasterizer {
    unsigned ngg_cull_flags_lines : 16;
    unsigned sprite_coord_enable : 8;
    unsigned clip_plane_enable : 8;
-   bool ngg_cull_front : 1;
-   bool ngg_cull_back : 1;
+   bool ngg_cull_face_negative_determinant : 1;
+   bool ngg_cull_face_positive_determinant : 1;
    unsigned half_pixel_center : 1;
    unsigned flatshade : 1;
    unsigned flatshade_first : 1;
@@ -332,6 +332,12 @@ enum
    BITFIELD_RANGE(SI_DESCS_FIRST_SHADER + MESA_SHADER_##name * SI_NUM_SHADER_DESCS,             \
                      SI_NUM_SHADER_DESCS)
 
+static inline bool si_descriptors_idx_is_compute(unsigned idx)
+{
+   return idx >= SI_DESCS_FIRST_COMPUTE &&
+          idx < SI_DESCS_FIRST_COMPUTE + SI_NUM_SHADER_DESCS;
+}
+
 static inline unsigned si_const_and_shader_buffer_descriptors_idx(unsigned shader)
 {
    return SI_DESCS_FIRST_SHADER + shader * SI_NUM_SHADER_DESCS +
@@ -469,12 +475,14 @@ void si_ps_key_update_framebuffer(struct si_context *sctx);
 void si_update_ps_iter_samples(struct si_context *sctx);
 void si_save_qbo_state(struct si_context *sctx, struct si_qbo_state *st);
 void si_restore_qbo_state(struct si_context *sctx, struct si_qbo_state *st);
+bool si_is_format_supported(struct pipe_screen *screen, enum pipe_format format,
+                            enum pipe_texture_target target, unsigned sample_count,
+                            unsigned storage_sample_count, unsigned usage);
 
 /* si_state_binning.c */
 void si_emit_dpbb_state(struct si_context *sctx, unsigned index);
 
 /* si_state_shaders.cpp */
-bool si_shader_mem_ordered(struct si_shader *shader);
 void si_init_shader_functions(struct si_context *sctx);
 void si_schedule_initial_compile(struct si_context *sctx, mesa_shader_stage stage,
                                  struct util_queue_fence *ready_fence,
@@ -512,7 +520,7 @@ void si_cp_dma_prefetch(struct radeon_cmdbuf *cs,
                         unsigned offset, unsigned size);
 MESAPROC void si_set_vertex_buffer_descriptor(struct si_screen *sscreen, struct si_vertex_elements *velems,
                                           const struct pipe_vertex_buffer *vb, unsigned element_index,
-                                          uint32_t *out) TAILV;
+                                          uint32_t *out, uint32_t *format_dword) TAILV;
 void si_emit_buffered_compute_sh_regs(struct si_context *sctx, struct radeon_cmdbuf *cs);
 void si_emit_buffered_gfx_sh_regs_for_mesh(struct si_context *sctx);
 void si_emit_rasterizer_prim_state_for_mesh(struct si_context *sctx);
@@ -527,6 +535,7 @@ void si_init_draw_functions_GFX11(struct si_context *sctx);
 void si_init_draw_functions_GFX11_5(struct si_context *sctx);
 void si_init_draw_functions_GFX11_7(struct si_context *sctx);
 void si_init_draw_functions_GFX12(struct si_context *sctx);
+void si_init_draw_functions_GFX13(struct si_context *sctx);
 
 /* si_state_msaa.c */
 extern unsigned si_msaa_max_distance[5];

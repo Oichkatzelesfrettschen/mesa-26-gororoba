@@ -9,9 +9,9 @@
 #include "nir_builder.h"
 #include "radv_constants.h"
 #include "radv_nir.h"
-#include "radv_pipeline_graphics.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
+#include "radv_shader_graphics.h"
 
 #define GET_SGPR_FIELD_NIR(arg, field)                                                                                 \
    ac_nir_unpack_arg(b, &s->args->ac, arg, field##__SHIFT, util_bitcount(field##__MASK))
@@ -112,9 +112,15 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       /* Note, the HW always assumes there is at least 1 per-vertex param. */
       const unsigned total_num_params = MAX2(1, s->info->outinfo.param_exports) + s->info->outinfo.prim_param_exports;
 
-      nir_def *dword1 = nir_channel(b, replacement, 1);
-      dword1 = nir_ior_imm(b, dword1, S_008F04_STRIDE(16 * total_num_params));
-      replacement = nir_vector_insert_imm(b, replacement, dword1, 1);
+      if (s->gfx_level >= GFX13) {
+         nir_def *dword3 = nir_channel(b, replacement, 3);
+         dword3 = nir_ior_imm(b, dword3, S_008F0C_STRIDE(16 * total_num_params));
+         replacement = nir_vector_insert_imm(b, replacement, dword3, 3);
+      } else {
+         nir_def *dword1 = nir_channel(b, replacement, 1);
+         dword1 = nir_ior_imm(b, dword1, S_008F04_STRIDE(16 * total_num_params));
+         replacement = nir_vector_insert_imm(b, replacement, dword1, 1);
+      }
       break;
 
    case nir_intrinsic_load_patch_vertices_in:
@@ -171,19 +177,17 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
 
       nir_def *mask =
          nir_bcsel(b, small_workgroup, nir_imm_int(b, radv_nggc_none),
-                   nir_imm_int(b, radv_nggc_front_face | radv_nggc_back_face | radv_nggc_small_primitives));
+                   nir_imm_int(b, radv_nggc_cull_face_negative_determinant | radv_nggc_cull_face_positive_determinant |
+                                     radv_nggc_small_primitives));
       nir_def *settings = ac_nir_load_arg(b, &s->args->ac, s->args->nggc_settings);
       replacement = nir_ine_imm(b, nir_iand(b, settings, mask), 0);
       break;
    }
-   case nir_intrinsic_load_cull_front_face_enabled_amd:
-      replacement = nggc_bool_setting(b, radv_nggc_front_face, s);
+   case nir_intrinsic_load_cull_face_negative_determinant_enabled_amd:
+      replacement = nggc_bool_setting(b, radv_nggc_cull_face_negative_determinant, s);
       break;
-   case nir_intrinsic_load_cull_back_face_enabled_amd:
-      replacement = nggc_bool_setting(b, radv_nggc_back_face, s);
-      break;
-   case nir_intrinsic_load_cull_ccw_amd:
-      replacement = nggc_bool_setting(b, radv_nggc_face_is_ccw, s);
+   case nir_intrinsic_load_cull_face_positive_determinant_enabled_amd:
+      replacement = nggc_bool_setting(b, radv_nggc_cull_face_positive_determinant, s);
       break;
    case nir_intrinsic_load_cull_small_triangles_enabled_amd:
       replacement = nggc_bool_setting(b, radv_nggc_small_primitives, s);
@@ -314,9 +318,9 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
          unsigned provoking_vertex = 0;
          if (s->gfx_state->rs.provoking_vtx_last) {
             if (stage == MESA_SHADER_VERTEX) {
-               provoking_vertex = radv_get_num_vertices_per_prim(s->gfx_state) - 1;
+               provoking_vertex = radv_get_num_vertices_per_prim(s->gfx_level, s->gfx_state) - 1;
             } else if (stage == MESA_SHADER_GEOMETRY) {
-               provoking_vertex = b->shader->info.gs.vertices_in - 1;
+               provoking_vertex = radv_conv_gl_prim_to_gs_out(b->shader->info.gs.output_primitive);
             } else {
                /* TES won't use this intrinsic, because it can get primitive id directly
                 * instead of using this intrinsic to pass primitive id by LDS.
@@ -386,7 +390,7 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
          if (s->info->vs.dynamic_num_verts_per_prim) {
             replacement = GET_SGPR_FIELD_NIR(s->args->ngg_state, NGG_STATE_NUM_VERTS_PER_PRIM);
          } else {
-            replacement = nir_imm_int(b, radv_get_num_vertices_per_prim(s->gfx_state));
+            replacement = nir_imm_int(b, radv_get_num_vertices_per_prim(s->gfx_level, s->gfx_state));
          }
       } else if (stage == MESA_SHADER_TESS_EVAL) {
          if (s->info->tes.point_mode) {
@@ -422,14 +426,37 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       break;
    case nir_intrinsic_load_fully_covered: {
       nir_def *sample_coverage = ac_nir_load_arg(b, &s->args->ac, s->args->ac.sample_coverage);
-      replacement = nir_ine_imm(b, sample_coverage, 0);
+      if (s->gfx_level >= GFX10_3 && !s->gfx_state->has_vrs_ds_export_bug) {
+         nir_def *sample_count = NULL;
+         if (s->gfx_state->dynamic_rasterization_samples) {
+            sample_count = GET_SGPR_FIELD_NIR(s->args->ps_state, PS_STATE_NUM_SAMPLES);
+         } else {
+            sample_count = nir_imm_int(b, s->gfx_state->ms.rasterization_samples);
+         }
+         sample_count = nir_imax_imm(b, sample_count, 1);
+
+         nir_def *ancillary = ac_nir_load_arg(b, &s->args->ac, s->args->ac.ancillary);
+         nir_def *x_rate = nir_ishl(b, nir_imm_int(b, 1), nir_ubfe_imm(b, ancillary, 2, 2));
+         nir_def *y_rate = nir_ishl(b, nir_imm_int(b, 1), nir_ubfe_imm(b, ancillary, 4, 2));
+
+         /* sample_count * x_rate * y_rate */
+         nir_def *coarse_sample_count = nir_imul(b, sample_count, nir_imul(b, x_rate, y_rate));
+
+         nir_def *sample_coverage_count = nir_bit_count(b, sample_coverage);
+
+         /* fragment is fully covered if all samples of all pixels are covered */
+         replacement = nir_ieq(b, sample_coverage_count, coarse_sample_count);
+      } else {
+         replacement = nir_ine_imm(b, sample_coverage, 0);
+      }
       break;
    }
-   case nir_intrinsic_load_poly_line_smooth_enabled: {
-      nir_def *line_rast_mode = GET_SGPR_FIELD_NIR(s->args->ps_state, PS_STATE_LINE_RAST_MODE);
-      replacement = nir_ieq_imm(b, line_rast_mode, VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH);
+   case nir_intrinsic_load_poly_line_smooth_enabled:
+      replacement = nir_ieq_imm(b, GET_SGPR_FIELD_NIR(s->args->ps_state, PS_STATE_SMOOTH_LINES), 1);
       break;
-   }
+   case nir_intrinsic_load_poly_line_smooth_coverage:
+      replacement = ac_nir_load_arg(b, &s->args->ac, s->args->ac.sample_coverage);
+      break;
    case nir_intrinsic_load_initial_edgeflags_amd:
       replacement = nir_imm_int(b, 0);
       break;
@@ -437,7 +464,6 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       replacement = ac_nir_load_arg(b, &s->args->ac, s->args->ac.load_provoking_vtx);
       break;
    case nir_intrinsic_load_rasterization_primitive_amd:
-      assert(s->gfx_state->unknown_rast_prim);
       /* Load the primitive topology from an user SGPR when it's unknown at compile time (GPL). */
       replacement = GET_SGPR_FIELD_NIR(s->args->ps_state, PS_STATE_RAST_PRIM);
       break;
@@ -452,6 +478,11 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       break;
    case nir_intrinsic_load_use_sample_mask_in_amd:
       replacement = nir_ine_imm(b, GET_SGPR_FIELD_NIR(s->args->ps_state, PS_STATE_USE_SAMPLE_MASK_IN), 0);
+      break;
+   case nir_intrinsic_load_front_face_select_amd:
+      /* Extract it manually because GET_SGPR_FIELD_NIR doesn't sign-extend. */
+      replacement =
+         nir_ishr_imm(b, ac_nir_load_arg(b, &s->args->ac, s->args->ps_state), PS_STATE_FRONT_FACE_SELECT__SHIFT);
       break;
    default:
       progress = false;

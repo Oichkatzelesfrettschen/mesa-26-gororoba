@@ -13,30 +13,32 @@ extern "C" {
 #endif
 
 /* brw_reg_allocate.cpp */
-void brw_alloc_reg_sets(struct brw_compiler *compiler);
+void brw_alloc_reg_sets(struct brw_compiler *compiler, int debug);
 
 /* brw_disasm.c */
 extern const char *const conditional_modifier[16];
 extern const char *const pred_ctrl_align16[16];
 
-const unsigned *brw_compile_vs(const struct brw_compiler *compiler,
-                               struct brw_compile_vs_params *params);
-const unsigned *brw_compile_tcs(const struct brw_compiler *compiler,
-                                struct brw_compile_tcs_params *params);
-const unsigned *brw_compile_tes(const struct brw_compiler *compiler,
-                                struct brw_compile_tes_params *params);
-const unsigned *brw_compile_gs(const struct brw_compiler *compiler,
-                               struct brw_compile_gs_params *params);
-const unsigned *brw_compile_task(const struct brw_compiler *compiler,
-                                 struct brw_compile_task_params *params);
-const unsigned *brw_compile_mesh(const struct brw_compiler *compiler,
-                                 struct brw_compile_mesh_params *params);
-const unsigned *brw_compile_fs(const struct brw_compiler *compiler,
-                               struct brw_compile_fs_params *params);
-const unsigned *brw_compile_cs(const struct brw_compiler *compiler,
-                               struct brw_compile_cs_params *params);
-const unsigned *brw_compile_bs(const struct brw_compiler *compiler,
-                               struct brw_compile_bs_params *params);
+intel_shader_bin *brw_compile_vs(const struct brw_compiler *compiler,
+                                 struct brw_compile_params *params);
+intel_shader_bin *brw_compile_tcs(const struct brw_compiler *compiler,
+                                  struct brw_compile_params *params);
+intel_shader_bin *brw_compile_tes(const struct brw_compiler *compiler,
+                                  struct brw_compile_params *params);
+intel_shader_bin *brw_compile_gs(const struct brw_compiler *compiler,
+                                 struct brw_compile_params *params);
+intel_shader_bin *brw_compile_task(const struct brw_compiler *compiler,
+                                   struct brw_compile_params *params);
+intel_shader_bin *brw_compile_mesh(const struct brw_compiler *compiler,
+                                   struct brw_compile_params *params);
+intel_shader_bin *brw_compile_fs(const struct brw_compiler *compiler,
+                                 struct brw_compile_params *params);
+intel_shader_bin *brw_compile_cs(const struct brw_compiler *compiler,
+                                 struct brw_compile_params *params);
+intel_shader_bin *brw_compile_bs(const struct brw_compiler *compiler,
+                                 struct brw_compile_params *params);
+
+unsigned brw_geometry_stage_dispatch_width(const struct intel_device_info *devinfo);
 
 typedef struct brw_pass_tracker {
    nir_shader *nir;
@@ -45,6 +47,8 @@ typedef struct brw_pass_tracker {
    const struct brw_compiler *compiler;
 
    const struct brw_base_prog_key *key;
+
+   enum intel_code_motion code_motion;
 
    bool progress;
 
@@ -124,8 +128,6 @@ pass_tracker_new_iteration(brw_pass_tracker *pt)
 
 #ifdef __cplusplus
 
-#include <variant>
-
 unsigned brw_required_dispatch_width(const struct shader_info *info);
 
 static constexpr int SIMD_COUNT = 3;
@@ -133,15 +135,25 @@ static constexpr int SIMD_COUNT = 3;
 struct brw_simd_selection_state {
    const struct intel_device_info *devinfo;
 
-   std::variant<struct brw_cs_prog_data *,
-                struct brw_bs_prog_data *> prog_data;
+   mesa_shader_stage stage;
+
+   /* Local workgroup size for compute-family stages (all zero when the
+    * workgroup size is variable), NULL otherwise.
+    */
+   const uint32_t *cs_local_size;
 
    unsigned required_width;
+
+   bool uses_btd_stack_ids;
+
+   /* The shader's own SIMD modes, as in brw_compile_params::simd_override. */
+   uint8_t simd_override;
 
    const char *error[SIMD_COUNT];
 
    bool compiled[SIMD_COUNT];
    bool spilled[SIMD_COUNT];
+   bool failed[SIMD_COUNT];
    bool beyond_threshold[SIMD_COUNT];
 };
 
@@ -159,21 +171,18 @@ inline bool brw_simd_any_compiled(const brw_simd_selection_state &state)
    return brw_simd_first_compiled(state) >= 0;
 }
 
-unsigned brw_geometry_stage_dispatch_width(const struct intel_device_info *devinfo);
-
 bool brw_simd_should_compile(brw_simd_selection_state &state, unsigned simd);
 
 void brw_simd_mark_compiled(brw_simd_selection_state &state, unsigned simd, bool spilled);
 
+void brw_simd_mark_failed(brw_simd_selection_state &state, unsigned simd, const char *error);
+
 int brw_simd_select(const brw_simd_selection_state &state);
 
 int brw_simd_select_for_workgroup_size(const struct intel_device_info *devinfo,
-                                       const struct brw_cs_prog_data *prog_data,
+                                       const struct intel_shader_info *info,
                                        const unsigned *sizes);
 
-bool brw_should_print_shader(const nir_shader *shader, uint64_t debug_flag, uint32_t source_hash);
-
-void brw_prog_data_init(struct brw_stage_prog_data *prog_data,
-                        const struct brw_compile_params *params);
+bool brw_should_print_shader(const nir_shader *shader, uint64_t debug_flag, uint64_t source_hash);
 
 #endif // __cplusplus

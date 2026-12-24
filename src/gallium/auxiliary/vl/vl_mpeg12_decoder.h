@@ -78,9 +78,6 @@ struct vl_mpeg12_decoder
 
    void *dsa;
 
-   unsigned current_buffer;
-   struct vl_mpeg12_buffer *dec_buffers[4];
-
    struct vl_mpeg12_dump dump;
 
    struct list_head buffer_privates;

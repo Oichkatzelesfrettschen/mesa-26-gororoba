@@ -35,12 +35,10 @@
 
 void
 panvk_per_arch(get_physical_device_extensions)(
-   const struct panvk_physical_device *device,
    const struct panvk_instance *instance,
+   const struct panvk_physical_device *device,
    struct vk_device_extension_table *ext)
 {
-   bool has_vk1_1 = PAN_ARCH >= 10;
-   bool has_vk1_2 = PAN_ARCH >= 10;
    bool has_gralloc = vk_android_get_ugralloc() != NULL;
 
    *ext = (struct vk_device_extension_table){
@@ -52,7 +50,9 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_calibrated_timestamps =
          device->kmod.dev->props.gpu_can_query_timestamp,
       .KHR_compute_shader_derivatives = PAN_ARCH >= 9,
+      .KHR_cooperative_matrix = PAN_ARCH >= 11,
       .KHR_copy_commands2 = true,
+      .KHR_copy_memory_indirect = PAN_ARCH >= 10,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_descriptor_update_template = true,
@@ -63,6 +63,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
       .KHR_dynamic_rendering_local_read = true,
+      .KHR_extended_flags = true,
       .KHR_external_fence = true,
       .KHR_external_fence_fd = true,
       .KHR_external_memory = true,
@@ -81,12 +82,14 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_maintenance1 = true,
       .KHR_maintenance2 = true,
       .KHR_maintenance3 = true,
-      .KHR_maintenance4 = has_vk1_1,
-      .KHR_maintenance5 = has_vk1_1,
-      .KHR_maintenance6 = has_vk1_1,
-      .KHR_maintenance7 = has_vk1_1,
-      .KHR_maintenance8 = has_vk1_1,
+      .KHR_maintenance4 = true,
+      .KHR_maintenance5 = true,
+      .KHR_maintenance6 = true,
+      .KHR_maintenance7 = true,
+      .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
+      .KHR_maintenance10 = true,
+      .KHR_maintenance11 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_binary = true,
@@ -99,25 +102,27 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_clock = device->kmod.dev->props.gpu_can_query_timestamp,
+      .KHR_shader_constant_data = true,
       .KHR_shader_draw_parameters = true,
       .KHR_shader_expect_assume = true,
       .KHR_shader_float_controls = true,
-      .KHR_shader_float_controls2 = has_vk1_1,
+      .KHR_shader_float_controls2 = true,
       .KHR_shader_float16_int8 = true,
       .KHR_shader_fma = true,
       .KHR_shader_integer_dot_product = true,
-      .KHR_shader_maximal_reconvergence = has_vk1_1,
+      .KHR_shader_maximal_reconvergence = PAN_ARCH >= 9,
       .KHR_shader_non_semantic_info = true,
-      .KHR_shader_quad_control = has_vk1_2,
+      .KHR_shader_quad_control = PAN_ARCH >= 9,
       .KHR_shader_relaxed_extended_instruction = true,
-      .KHR_shader_subgroup_extended_types = has_vk1_1,
+      .KHR_shader_subgroup_extended_types = true,
       .KHR_shader_subgroup_rotate = true,
-      .KHR_shader_subgroup_uniform_control_flow = has_vk1_1,
+      .KHR_shader_subgroup_uniform_control_flow = PAN_ARCH >= 9,
       .KHR_shader_terminate_invocation = true,
       .KHR_shader_untyped_pointers = PAN_ARCH >= 9,
-      .KHR_spirv_1_4 = PAN_ARCH >= 10,
+      .KHR_spirv_1_4 = true,
       .KHR_storage_buffer_storage_class = true,
 #ifdef PANVK_USE_WSI_PLATFORM
+      .KHR_incremental_present = true,
       .KHR_present_id = true,
       .KHR_present_id2 = true,
       .KHR_present_wait = true,
@@ -159,11 +164,13 @@ panvk_per_arch(get_physical_device_extensions)(
 #endif
       .EXT_descriptor_indexing = PAN_ARCH >= 9,
       .EXT_dynamic_rendering_unused_attachments = true,
+      .EXT_descriptor_buffer = PAN_ARCH >= 9,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_external_semaphore_drm_syncobj = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -171,6 +178,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_host_image_copy = true,
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
+      .EXT_image_compression_control = true,
       /* EXT_image_drm_format_modifier depends on KHR_sampler_ycbcr_conversion */
       .EXT_image_drm_format_modifier = true,
       .EXT_image_robustness = true,
@@ -206,6 +214,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
       .EXT_shader_demote_to_helper_invocation = true,
+      .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
       .EXT_shader_module_identifier = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_stencil_export = true,
@@ -213,20 +222,22 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_shader_subgroup_vote = true,
       .EXT_shader_tile_image = PAN_ARCH >= 9,
       .EXT_shader_uniform_buffer_unsized_array = true,
-      .EXT_subgroup_size_control = has_vk1_1,
+      .EXT_subgroup_size_control = true,
 #ifdef PANVK_USE_WSI_PLATFORM
       .EXT_swapchain_maintenance1 = true,
 #endif
       .EXT_texel_buffer_alignment = true,
-      .EXT_astc_decode_mode = PAN_ARCH >= 9,
+      .EXT_astc_decode_mode = PAN_ARCH >= 7,
       .EXT_texture_compression_astc_hdr = true,
       .EXT_tooling_info = true,
       .EXT_vertex_attribute_divisor = true,
+      .EXT_vertex_attribute_robustness = true,
       .EXT_vertex_input_dynamic_state = true,
       .EXT_ycbcr_2plane_444_formats = PAN_ARCH >= 10,
       .EXT_ycbcr_image_arrays = PAN_ARCH >= 10,
       .EXT_zero_initialize_device_memory = true,
       .EXT_inline_uniform_block = true,
+      .ANDROID_external_format_resolve = has_gralloc && PAN_ARCH >= 10,
       .ANDROID_external_memory_android_hardware_buffer = has_gralloc,
       .ANDROID_native_buffer = has_gralloc,
       .GOOGLE_decorate_string = true,
@@ -235,12 +246,13 @@ panvk_per_arch(get_physical_device_extensions)(
 #endif
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
+      .INTEL_shader_integer_functions2 = true,
 
       .VALVE_mutable_descriptor_type = PAN_ARCH >= 9,
 
-      .ARM_shader_core_builtins = PAN_ARCH >= 9,
-      .ARM_shader_core_properties = has_vk1_1,
-      .ARM_scheduling_controls = PAN_ARCH >= 10,
+      .ARM_shader_core_builtins = true,
+      .ARM_shader_core_properties = true,
+      .ARM_scheduling_controls = true,
       .ARM_rasterization_order_attachment_access = PAN_ARCH >= 10,
    };
 }
@@ -293,6 +305,7 @@ panvk_per_arch(get_physical_device_features)(
    const struct panvk_instance *instance,
    const struct panvk_physical_device *device, struct vk_features *features)
 {
+   const bool has_gralloc = vk_android_get_ugralloc() != NULL;
    bool has_sparse = PAN_ARCH >= 10;
 
    *features = (struct vk_features){
@@ -301,7 +314,7 @@ panvk_per_arch(get_physical_device_features)(
       .fullDrawIndexUint32 = true,
       .imageCubeArray = true,
       .independentBlend = true,
-      .geometryShader = false,
+      .geometryShader = instance->drirc.misc.enable_gs_xfb,
       .tessellationShader = false,
       .sampleRateShading = true,
       .dualSrcBlend = true,
@@ -328,7 +341,8 @@ panvk_per_arch(get_physical_device_features)(
          (PAN_ARCH >= 13 && instance->drirc.misc.enable_vertex_pipeline_stores_atomics) ||
          instance->drirc.misc.force_enable_shader_atomics,
       .fragmentStoresAndAtomics = true,
-      .shaderTessellationAndGeometryPointSize = false,
+      .shaderTessellationAndGeometryPointSize =
+        instance->drirc.misc.enable_gs_xfb,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
@@ -422,7 +436,7 @@ panvk_per_arch(get_physical_device_features)(
       .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = true,
       .shaderOutputViewportIndex = false,
-      .shaderOutputLayer = false,
+      .shaderOutputLayer = PAN_ARCH >= 10,
       .subgroupBroadcastDynamicId = true,
 
       /* Vulkan 1.3 */
@@ -476,6 +490,10 @@ panvk_per_arch(get_physical_device_features)(
       .computeDerivativeGroupQuads = PAN_ARCH >= 9,
       .computeDerivativeGroupLinear = PAN_ARCH >= 9,
 
+      /* VK_KHR_cooperative_matrix */
+      .cooperativeMatrix = PAN_ARCH >= 11,
+      .cooperativeMatrixRobustBufferAccess = false,
+
       /* VK_KHR_maintenance7 */
       .maintenance7 = true,
 
@@ -484,6 +502,15 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_KHR_maintenance9 */
       .maintenance9 = true,
+
+      /* VK_EXT_vertex_attribute_robustness */
+      .vertexAttributeRobustness = true,
+
+      /* VK_KHR_maintenance10 */
+      .maintenance10 = true,
+
+      /* VK_KHR_maintenance11 */
+      .maintenance11 = true,
 
       /* VK_KHR_internally_synchronized_queues */
       .internallySynchronizedQueues = true,
@@ -566,6 +593,9 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_color_write_enable */
       .colorWriteEnable = true,
 
+      /* VK_KHR_copy_memory_indirect */
+      .indirectMemoryCopy = PAN_ARCH >= 10,
+
       /* VK_EXT_conditional_rendering */
       .conditionalRendering = PAN_ARCH >= 10,
       .inheritedConditionalRendering = PAN_ARCH >= 10,
@@ -580,6 +610,9 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_image_2d_view_of_3d */
       .image2DViewOf3D = true,
       .sampler2DViewOf3D = true,
+
+      /* VK_EXT_image_compression_control */
+      .imageCompressionControl = true,
 
       /* VK_EXT_image_sliced_view_of_3d */
       .imageSlicedViewOf3D = true,
@@ -621,6 +654,9 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_KHR_shader_clock */
       .shaderSubgroupClock = device->kmod.dev->props.gpu_can_query_timestamp,
       .shaderDeviceClock = device->kmod.dev->props.timestamp_device_coherent,
+
+      /* VK_KHR_shader_constant_data */
+      .shaderConstantData = true,
 
       /* VK_KHR_shader_quad_control */
       .shaderQuadControl = true,
@@ -665,6 +701,10 @@ panvk_per_arch(get_physical_device_features)(
       .shaderImageFloat32AtomicAdd = false,
       .sparseImageFloat32Atomics = has_sparse,
       .sparseImageFloat32AtomicAdd = false,
+
+      /* VK_EXT_shader_image_atomic_int64 */
+      .shaderImageInt64Atomics = PAN_ARCH >= 9,
+      .sparseImageInt64Atomics = false,
 
       /* VK_EXT_texel_buffer_alignment */
       .texelBufferAlignment = true,
@@ -730,11 +770,14 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_device_memory_report */
       .deviceMemoryReport = true,
 
+      /* VK_INTEL_shader_integer_functions2 */
+      .shaderIntegerFunctions2 = true,
+
       /* VK_ARM_shader_core_builtins */
-      .shaderCoreBuiltins = PAN_ARCH >= 9,
+      .shaderCoreBuiltins = true,
 
       /* VK_ARM_scheduling_controls */
-      .schedulingControls = PAN_ARCH >= 10,
+      .schedulingControls = true,
 
 #ifdef PANVK_USE_WSI_PLATFORM
       /* KHR_swapchain_maintenance1 */
@@ -755,6 +798,21 @@ panvk_per_arch(get_physical_device_features)(
       .rasterizationOrderColorAttachmentAccess = PAN_ARCH >= 10,
       .rasterizationOrderDepthAttachmentAccess = PAN_ARCH >= 10,
       .rasterizationOrderStencilAttachmentAccess = PAN_ARCH >= 10,
+
+      /* VK_ANDROID_external_format_resolve */
+      .externalFormatResolve = has_gralloc && PAN_ARCH >= 10,
+
+      /* VK_KHR_extended_flags */
+      .extendedFlags = true,
+
+      /* VK_EXT_descriptor_buffer */
+      .descriptorBuffer = PAN_ARCH >= 9,
+      .descriptorBufferCaptureReplay = false,
+      .descriptorBufferPushDescriptors = PAN_ARCH >= 9,
+      .descriptorBufferImageLayoutIgnored = PAN_ARCH >= 9,
+
+      /* VK_EXT_external_semaphore_drm_syncobj */
+      .externalSemaphoreDrmSyncobj = true,
    };
 }
 
@@ -768,16 +826,30 @@ get_api_version()
    if (PAN_ARCH >= 10)
       return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
 
-   return VK_MAKE_API_VERSION(0, 1, 0, VK_HEADER_VERSION);
+   return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
 }
 
 static VkConformanceVersion
 get_conformance_version()
 {
    if (PAN_ARCH == 10)
-      return (VkConformanceVersion){1, 4, 1, 2};
+      return (VkConformanceVersion){1, 4, 5, 2};
 
    return (VkConformanceVersion){0, 0, 0, 0};
+}
+
+static uint32_t
+get_device_id(uint64_t gpu_id)
+{
+   if (PAN_ARCH >= 15)
+      return ((PAN_ID64_32BIT_ARCH_MAJOR_COMPAT << 28) |
+              (PAN_ID64_ARCH_MAJOR(gpu_id) << 20) |
+              (PAN_ID64_ARCH_MINOR(gpu_id) << 12) |
+              ((PAN_ID64_PRODUCT_MAJOR(gpu_id) & 0xF) << 8) |
+              ((PAN_ID64_VERSION_MAJOR(gpu_id) & 0xF) << 4) |
+              (PAN_ID64_VERSION_MINOR(gpu_id) & 0xF));
+   assert(gpu_id <= UINT32_MAX);
+   return gpu_id;
 }
 
 void
@@ -797,9 +869,11 @@ panvk_per_arch(get_physical_device_properties)(
    os_get_page_size(&os_page_size);
 
    const bool has_disk_cache = device->vk.disk_cache != NULL;
+   unsigned max_threads_per_wg =
+      pan_max_threads_per_wg(&device->kmod.dev->props);
 
    /* Ensure that the max threads count per workgroup is valid for Bifrost */
-   assert(PAN_ARCH > 8 || device->kmod.dev->props.max_threads_per_wg <= 1024);
+   assert(PAN_ARCH > 8 || max_threads_per_wg <= 1024);
 
    float pointSizeRangeMin;
    float pointSizeRangeMax;
@@ -818,7 +892,7 @@ panvk_per_arch(get_physical_device_properties)(
       .driverVersion = vk_get_driver_version(),
       .vendorID =
          instance->drirc.debug.force_vk_vendor ? instance->drirc.debug.force_vk_vendor : ARM_VENDOR_ID,
-      .deviceID = device->kmod.dev->props.gpu_id,
+      .deviceID = get_device_id(device->kmod.dev->props.gpu_id),
       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
 
       /* Vulkan 1.0 limits */
@@ -829,10 +903,15 @@ panvk_per_arch(get_physical_device_properties)(
       .maxImageDimensionCube = (1 << 16),
       .maxImageArrayLayers = (1 << 16),
       .maxTexelBufferElements = UINT64_C(1) << (util_logbase2(panvk_get_max_buffer_size(device) / 16)),
-      /* Each uniform entry is 16-byte and the number of entries is encoded in a
-       * 12-bit field, with the minus(1) modifier, which gives 2^20.
+      /* PAN_ARCH < 9:
+       *   Each uniform entry is 16-byte and the number of entries is encoded in a
+       *   12-bit field, with the minus(1) modifier, which gives 2^16.
+       * PAN_ARCH >= 9:
+       *   A UBO is a generic Buffer descriptor with a 32-bit size field and loads
+       *   use a 32-bit offset. Use 2^31 as descriptor writes do align(range, 16),
+       *   which would overflow if UINT32_MAX is used.
        */
-      .maxUniformBufferRange = 1 << 20,
+      .maxUniformBufferRange = PAN_ARCH >= 9 ? (1u << 31) : (1 << 16),
       /* Storage buffer access is lowered to globals, so there's no limit here,
        * except for the SW-descriptor we use to encode storage buffer
        * descriptors, where the size is a 32-bit field.
@@ -928,11 +1007,10 @@ panvk_per_arch(get_physical_device_properties)(
       /* We could also split into serveral jobs but this has many limitations.
        * As such we limit to the max threads per workgroup supported by the GPU.
        */
-      .maxComputeWorkGroupInvocations =
-         device->kmod.dev->props.max_threads_per_wg,
-      .maxComputeWorkGroupSize = {device->kmod.dev->props.max_threads_per_wg,
-                                  device->kmod.dev->props.max_threads_per_wg,
-                                  device->kmod.dev->props.max_threads_per_wg},
+      .maxComputeWorkGroupInvocations = max_threads_per_wg,
+      .maxComputeWorkGroupSize = {max_threads_per_wg,
+                                  max_threads_per_wg,
+                                  max_threads_per_wg},
       /* 8-bit subpixel precision. */
       .subPixelPrecisionBits = 8,
       .subTexelPrecisionBits = 8,
@@ -1121,8 +1199,7 @@ panvk_per_arch(get_physical_device_properties)(
       .minSubgroupSize = pan_subgroup_size(PAN_ARCH),
       .maxSubgroupSize = pan_subgroup_size(PAN_ARCH),
       .maxComputeWorkgroupSubgroups =
-         device->kmod.dev->props.max_threads_per_wg /
-         pan_subgroup_size(PAN_ARCH),
+         max_threads_per_wg / pan_subgroup_size(PAN_ARCH),
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
       .maxInlineUniformBlockSize = MAX_INLINE_UNIFORM_BLOCK_SIZE,
       .maxPerStageDescriptorInlineUniformBlocks =
@@ -1185,7 +1262,7 @@ panvk_per_arch(get_physical_device_properties)(
       .nonStrictSinglePixelWideLinesUseParallelogram = false,
       .nonStrictWideLinesUseParallelogram = false,
       .blockTexelViewCompatibleMultipleLayers = true,
-      .maxCombinedImageSamplerDescriptorCount = 1,
+      .maxCombinedImageSamplerDescriptorCount = 3,
       /* We don't implement VK_KHR_fragment_shading_rate */
       .fragmentShadingRateClampCombinerInputs = false,
       .defaultRobustnessStorageBuffers =
@@ -1207,6 +1284,9 @@ panvk_per_arch(get_physical_device_properties)(
 
       /* VK_KHR_compute_shader_derivatives */
       .meshAndTaskShaderDerivatives = false,
+
+      /* VK_KHR_cooperative_matrix */
+      .cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* VK_KHR_robustness2 */
       .robustStorageBufferAccessSizeAlignment = 4,
@@ -1236,6 +1316,11 @@ panvk_per_arch(get_physical_device_properties)(
       /* Sparse binding not supported yet. */
       .image2DViewOf3DSparse = false,
       .defaultVertexAttributeValue = VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ZERO_KHR,
+
+      /* VK_KHR_maintenance10 */
+      .rgba4OpaqueBlackSwizzled = true,
+      .resolveSrgbFormatAppliesTransferFunction = true,
+      .resolveSrgbFormatSupportsTransferFunctionControl = true,
 
       /* VK_EXT_conservative_rasterization */
       .primitiveOverestimationSize = 1.0f / 512.0f,
@@ -1270,6 +1355,11 @@ panvk_per_arch(get_physical_device_properties)(
       .shaderTileImageReadSampleFromPixelRateInvocation = PAN_ARCH >= 9,
       .shaderTileImageReadFromHelperInvocation = PAN_ARCH >= 9,
 
+      /* VK_ANDROID_external_format_resolve */
+      .nullColorAttachmentWithExternalFormatResolve = true,
+      .externalFormatResolveChromaOffsetX = VK_CHROMA_LOCATION_MIDPOINT,
+      .externalFormatResolveChromaOffsetY = VK_CHROMA_LOCATION_MIDPOINT,
+
       /* VK_ANDROID_native_buffer */
       .sharedImage = vk_android_get_front_buffer_usage() != 0,
 
@@ -1287,6 +1377,68 @@ panvk_per_arch(get_physical_device_properties)(
       /* VK_ARM_scheduling_controls */
       .schedulingControlsFlags =
          VK_PHYSICAL_DEVICE_SCHEDULING_CONTROLS_SHADER_CORE_COUNT_ARM,
+
+      /* VK_KHR_copy_memory_indirect */
+      .supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+
+      /* VK_EXT_descriptor_buffer */
+      .combinedImageSamplerDescriptorSingleArray = PAN_ARCH >= 9,
+      .bufferlessPushDescriptors = PAN_ARCH >= 9,
+      .descriptorBufferOffsetAlignment =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .maxDescriptorBufferBindings =
+         PAN_ARCH >= 9 ? MAX_SETS : 0,
+      .maxResourceDescriptorBufferBindings =
+         PAN_ARCH >= 9 ? MAX_SETS : 0,
+      .maxSamplerDescriptorBufferBindings =
+         PAN_ARCH >= 9 ? MAX_SETS : 0,
+      .maxEmbeddedImmutableSamplerBindings =
+         PAN_ARCH >= 9 ? MAX_SETS : 0,
+      .maxEmbeddedImmutableSamplers =
+         PAN_ARCH >= 9 ? MAX_PER_SET_SAMPLERS * MAX_SETS : 0,
+      .bufferCaptureReplayDescriptorDataSize = 0,
+      .imageCaptureReplayDescriptorDataSize = 0,
+      .imageViewCaptureReplayDescriptorDataSize = 0,
+      .samplerCaptureReplayDescriptorDataSize = 0,
+      .accelerationStructureCaptureReplayDescriptorDataSize = 0,
+      .EDBsamplerDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .combinedImageSamplerDescriptorSize =
+         PAN_ARCH >= 9 ? 2 * PANVK_DESCRIPTOR_SIZE : 0,
+      .sampledImageDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .storageImageDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .uniformTexelBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .robustUniformTexelBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .storageTexelBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .robustStorageTexelBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .uniformBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .robustUniformBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .storageBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .robustStorageBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .inputAttachmentDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .accelerationStructureDescriptorSize = 0,
+      .maxSamplerDescriptorBufferRange =
+         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .maxResourceDescriptorBufferRange =
+         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .resourceDescriptorBufferAddressSpaceSize =
+         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .samplerDescriptorBufferAddressSpaceSize =
+         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .descriptorBufferAddressSpaceSize =
+         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+
    };
 
    snprintf(properties->deviceName, sizeof(properties->deviceName), "%s",
@@ -1313,6 +1465,18 @@ panvk_per_arch(get_physical_device_properties)(
    snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "panvk");
    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+
+   if (instance->drirc.misc.enable_gs_xfb) {
+      properties->maxGeometryShaderInvocations = 32;
+      /* These are the same as maxVertexOutputComponents. GS outputs
+       * components is only limited by the HW VS limit. GS input is limited by
+       * the SW VS limit.
+       */
+      properties->maxGeometryInputComponents = 128;
+      properties->maxGeometryOutputComponents = 128;
+      properties->maxGeometryOutputVertices = 1024;
+      properties->maxGeometryTotalOutputComponents = 1024;
+   }
 
    /* VK_EXT_physical_device_drm */
    if (device->drm.primary_rdev) {
@@ -1346,26 +1510,22 @@ panvk_per_arch(get_physical_device_properties)(
       VK_IMAGE_LAYOUT_PREINITIALIZED,
       VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT,
 
-      /* Only if vk1.1+ is supported */
-#if PAN_ARCH >= 10
-      /*  Vulkan 1.1 */
+      /*  Vulkan 1.1 or VK_KHR_maintenance2 */
       VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
       VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
 
-      /*  Vulkan 1.2 */
+      /*  Vulkan 1.2 or VK_KHR_separate_depth_stencil_layouts */
       VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
       VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
       VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
       VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
 
-      /* Vulkan 1.3 */
+      /* Vulkan 1.3 or VK_KHR_synchronization2 */
       VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
       VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
 
-      /* Vulkan 1.4 */
+      /* Vulkan 1.4 or VK_KHR_dynamic_rendering_local_read */
       VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
-
-#endif
 
       /* VK_EXT_attachment_feedback_loop_layout */
       VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,

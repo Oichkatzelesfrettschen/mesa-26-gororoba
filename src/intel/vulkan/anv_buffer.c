@@ -29,7 +29,7 @@ anv_bind_buffer_memory(struct anv_device *device,
       buffer->address = ANV_NULL_ADDRESS;
    }
 
-   buffer->vk.device_address = anv_address_physical(buffer->address);
+   buffer->vk.device_address = anv_address_physical(device->info, buffer->address);
 
    ANV_RMV(buffer_bind, device, buffer);
 
@@ -86,22 +86,47 @@ anv_get_buffer_memory_requirements(struct anv_device *device,
       (device->info->verx10 <= 120 &&
        (usage & VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT));
 
+   /* Bspec 56933 and HSD 14028776404 recommend disabling compression on ray
+    * tracing buffers for better performance. Disable compression if a buffer
+    * will only be used for that purpose.
+    */
+   bool prefer_uncompressed_buffer = (usage & ~(
+      VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+      VK_BUFFER_USAGE_2_MICROMAP_STORAGE_BIT_EXT |
+      VK_BUFFER_USAGE_2_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT
+      )) == 0;
+
    uint32_t memory_types;
    if (flags & VK_BUFFER_CREATE_PROTECTED_BIT)
       memory_types = device->physical->memory.protected_mem_types;
    else if (need_dynamic_visible_buffer)
       memory_types = device->physical->memory.dynamic_visible_mem_types;
-   else if (device->physical->instance->drirc.debug.enable_buffer_comp)
+   else if (prefer_uncompressed_buffer)
+      memory_types = device->physical->memory.default_buffer_mem_types;
+   else
       memory_types = device->physical->memory.default_buffer_mem_types |
                      device->physical->memory.compressed_mem_types;
-   else
-      memory_types = device->physical->memory.default_buffer_mem_types;
 
    /* The GPU appears to write back to main memory in cachelines. Writes to a
     * buffers should not clobber with writes to another buffers so make sure
     * those are in different cachelines.
     */
    uint32_t alignment = 64;
+
+   /* Video encoders need a 4K-aligned bitstream address. Align the buffer
+    * rather than using anv_address_align_down(), as AV1 has no field for
+    * the remaining offset.
+    *
+    * ACM PRMs, Volume 2a: Command Reference: Instructions,
+    * HCP_IND_OBJ_BASE_ADDR_STATE, HCP PAK-BSE Object Base Address:
+    *    "Specifies the 4K-byte aligned memory base address for the
+    *     write-only data pointed by the PAK engine for writing out the
+    *     compressed bitstream."
+    */
+   if (usage & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR)
+      alignment = 4096;
 
    /* From the spec, section "Sparse Buffer and Fully-Resident Image Block
     * Size":
@@ -130,17 +155,17 @@ anv_get_buffer_memory_requirements(struct anv_device *device,
 
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
 
-   vk_foreach_struct(ext, pMemoryRequirements->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
-         VkMemoryDedicatedRequirements *requirements = (void *)ext;
+         VkMemoryDedicatedRequirements *requirements = ext;
          requirements->prefersDedicatedAllocation = false;
          requirements->requiresDedicatedAllocation = false;
          break;
       }
 
       default:
-         vk_debug_ignored_stype(ext->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -218,7 +243,7 @@ VkResult anv_CreateBuffer(
       uint64_t client_address = 0;
 
       if (buffer->vk.create_flags & VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) {
-         alloc_flags = ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS;
+         alloc_flags = ANV_BO_ALLOC_CAPTURE_REPLAY;
          const VkBufferOpaqueCaptureAddressCreateInfo *opaque_addr_info =
             vk_find_struct_const(pCreateInfo->pNext,
                                  BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO);
@@ -227,7 +252,7 @@ VkResult anv_CreateBuffer(
       }
 
       if (buffer->vk.create_flags & VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) {
-         alloc_flags = ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS;
+         alloc_flags = ANV_BO_ALLOC_CAPTURE_REPLAY;
 
          const VkOpaqueCaptureDescriptorDataCreateInfoEXT *opaque_info =
             vk_find_struct_const(pCreateInfo->pNext,
@@ -242,7 +267,7 @@ VkResult anv_CreateBuffer(
       if (buffer->vk.usage & (VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
                               VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
                               VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT)) {
-         alloc_flags |= ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL;
+         alloc_flags |= device->physical->uses_efficient_64bit ? ANV_BO_ALLOC_DESCRIPTOR_POOL : ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL;
       }
 
       VkResult result = anv_init_sparse_bindings(device, buffer->vk.size,
@@ -254,7 +279,7 @@ VkResult anv_CreateBuffer(
          return result;
       }
 
-      buffer->vk.device_address = anv_address_physical(buffer->address);
+      buffer->vk.device_address = anv_address_physical(device->info, buffer->address);
 
       ANV_ADDR_BINDING_REPORT_ADDR_BIND(device, &buffer->vk.base,
                                         buffer->vk.device_address,
@@ -300,20 +325,25 @@ VkDeviceAddress anv_GetBufferDeviceAddress(
     VkDevice                                    device,
     const VkBufferDeviceAddressInfo*            pInfo)
 {
+   ANV_FROM_HANDLE(anv_device, anv_device, device);
    ANV_FROM_HANDLE(anv_buffer, buffer, pInfo->buffer);
 
    assert(!anv_address_is_null(buffer->address));
 
-   return anv_address_physical(buffer->address);
+   return anv_address_physical(anv_device->info, buffer->address);
 }
 
 uint64_t anv_GetBufferOpaqueCaptureAddress(
     VkDevice                                    device,
     const VkBufferDeviceAddressInfo*            pInfo)
 {
+   ANV_FROM_HANDLE(anv_device, anv_device, device);
    ANV_FROM_HANDLE(anv_buffer, buffer, pInfo->buffer);
 
-   return anv_address_physical(buffer->address);
+   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+      return anv_address_physical(anv_device->info, buffer->address);
+   else
+      return 0;
 }
 
 VkResult anv_GetBufferOpaqueCaptureDescriptorDataEXT(
@@ -321,9 +351,14 @@ VkResult anv_GetBufferOpaqueCaptureDescriptorDataEXT(
     const VkBufferCaptureDescriptorDataInfoEXT* pInfo,
     void*                                       pData)
 {
+   ANV_FROM_HANDLE(anv_device, anv_device, device);
    ANV_FROM_HANDLE(anv_buffer, buffer, pInfo->buffer);
 
-   *((uint64_t *)pData) = anv_address_physical(buffer->address);
+   uint64_t address = anv_address_physical(anv_device->info, buffer->address);
+   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+      memcpy(pData, &address, sizeof(address));
+   else
+      memset(pData, 0, sizeof(address));
 
    return VK_SUCCESS;
 }
@@ -332,11 +367,10 @@ uint64_t anv_GetDeviceMemoryOpaqueCaptureAddress(
     VkDevice                                    device,
     const VkDeviceMemoryOpaqueCaptureAddressInfo* pInfo)
 {
+   ANV_FROM_HANDLE(anv_device, anv_device, device);
    ANV_FROM_HANDLE(anv_device_memory, memory, pInfo->memory);
 
-   assert(memory->bo->alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS);
-
-   return intel_48b_address(memory->bo->offset);
+   return intel_uncanonical_address(anv_device->info, memory->bo->offset);
 }
 
 void
@@ -351,7 +385,7 @@ anv_fill_buffer_surface_state(struct anv_device *device,
    if (address.bo && address.bo->alloc_flags & ANV_BO_ALLOC_PROTECTED)
       usage |= ISL_SURF_USAGE_PROTECTED_BIT;
    isl_buffer_fill_state(&device->isl_dev, surface_state_ptr,
-                         .address = anv_address_physical(address),
+                         .address = anv_address_physical(device->info, address),
                          .mocs = isl_mocs(&device->isl_dev, usage,
                                           address.bo && anv_bo_is_external(address.bo)),
                          .size_B = range,

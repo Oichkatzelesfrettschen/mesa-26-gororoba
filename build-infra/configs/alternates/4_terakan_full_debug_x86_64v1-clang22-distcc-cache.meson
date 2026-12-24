@@ -40,7 +40,7 @@ platforms = ['x11', 'wayland']
 gallium-drivers = ['r600', 'zink', 'softpipe', 'llvmpipe']
 vulkan-drivers = ['amd_terascale']
 llvm = 'enabled'
-amd-use-llvm = true
+amd-options = ['use-llvm']
 draw-use-llvm = true
 
 # Maximal OpenGL/GLES surface (desktop GL, GLES1, GLES2).

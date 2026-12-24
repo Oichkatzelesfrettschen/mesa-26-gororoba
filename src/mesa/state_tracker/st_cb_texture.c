@@ -75,9 +75,9 @@
 #include "util/log.h"
 #include "util/u_inlines.h"
 #include "util/u_upload_mgr.h"
-#include "pipe/p_shader_tokens.h"
 #include "util/u_tile.h"
 #include "util/format/u_format.h"
+#include "util/format/u_formats.h"
 #include "util/u_surface.h"
 #include "util/u_sampler.h"
 #include "util/u_math.h"
@@ -249,7 +249,7 @@ copy_to_staging_dest(struct gl_context * ctx, struct pipe_resource *dst,
    struct gl_texture_object *stObj = texImage->TexObject;
    ASSERTED struct pipe_resource *src = stObj->pt;
    enum pipe_format dst_format = dst->format;
-   mesa_format mesa_format;
+   mesa_format dst_mesa_format;
    GLenum gl_target = texImage->TexObject->Target;
    unsigned dims;
    struct pipe_transfer *tex_xfer;
@@ -264,11 +264,11 @@ copy_to_staging_dest(struct gl_context * ctx, struct pipe_resource *dst,
       goto end;
    }
 
-   mesa_format = st_pipe_format_to_mesa_format(dst_format);
+   dst_mesa_format = st_pipe_format_to_mesa_format(dst_format);
    dims = _mesa_get_texture_dimensions(gl_target);
 
    /* copy/pack data into user buffer */
-   if (_mesa_format_matches_format_and_type(mesa_format, format, type,
+   if (_mesa_format_matches_format_and_type(dst_mesa_format, format, type,
                                             ctx->Pack.SwapBytes, NULL)) {
       /* memcpy */
       const uint bytesPerRow = width * util_format_get_blocksize(dst_format);
@@ -1091,9 +1091,24 @@ guess_and_alloc_texture(struct st_context *st,
                              firstImage->Depth2,
                              firstImage->Level,
                              &width, &height, &depth)) {
-      if (stImage->Width2 == u_minify(width, stImage->Level) &&
-          stImage->Height2 == u_minify(height, stImage->Level) &&
-          stImage->Depth2 == u_minify(depth, stImage->Level))
+      /* Compare the sizes as gallium sizes, because the GL height or depth
+       * of an array texture is its number of layers, which doesn't change
+       * between mipmap levels.
+       */
+      unsigned base_w, base_h, img_w, img_h;
+      uint16_t base_d, base_layers, img_d, img_layers;
+
+      st_gl_texture_dims_to_pipe_dims(stObj->Target, width, height, depth,
+                                      &base_w, &base_h, &base_d,
+                                      &base_layers);
+      st_gl_texture_dims_to_pipe_dims(stObj->Target, stImage->Width2,
+                                      stImage->Height2, stImage->Depth2,
+                                      &img_w, &img_h, &img_d, &img_layers);
+
+      if (img_w == u_minify(base_w, stImage->Level) &&
+          img_h == u_minify(base_h, stImage->Level) &&
+          img_d == u_minify(base_d, stImage->Level) &&
+          img_layers == base_layers)
          guessed_box = true;
    }
 
@@ -1577,10 +1592,10 @@ format_is_swizzled_rgba(enum pipe_format format)
 {
     const struct util_format_description *desc = util_format_description(format);
 
-    if ((desc->swizzle[0] == TGSI_SWIZZLE_X || desc->swizzle[0] == PIPE_SWIZZLE_0) &&
-        (desc->swizzle[1] == TGSI_SWIZZLE_Y || desc->swizzle[1] == PIPE_SWIZZLE_0) &&
-        (desc->swizzle[2] == TGSI_SWIZZLE_Z || desc->swizzle[2] == PIPE_SWIZZLE_0) &&
-        (desc->swizzle[3] == TGSI_SWIZZLE_W || desc->swizzle[3] == PIPE_SWIZZLE_1))
+    if ((desc->swizzle[0] == PIPE_SWIZZLE_X || desc->swizzle[0] == PIPE_SWIZZLE_0) &&
+        (desc->swizzle[1] == PIPE_SWIZZLE_Y || desc->swizzle[1] == PIPE_SWIZZLE_0) &&
+        (desc->swizzle[2] == PIPE_SWIZZLE_Z || desc->swizzle[2] == PIPE_SWIZZLE_0) &&
+        (desc->swizzle[3] == PIPE_SWIZZLE_W || desc->swizzle[3] == PIPE_SWIZZLE_1))
        return false;
 
     return true;
@@ -1753,6 +1768,7 @@ try_pbo_upload_common(struct gl_context *ctx,
                         CSO_BIT_RENDER_CONDITION));
 
    cso_set_sample_mask(cso, ~0);
+   cso_set_sample_coverage(cso, 1.0f, false);
    cso_set_min_samples(cso, 1);
    cso_set_render_condition(cso, NULL, false, 0);
 
@@ -1836,6 +1852,7 @@ fail:
                                ST_INVALIDATE_SAMPLE_MASK |
                                ST_INVALIDATE_SAMPLE_SHADING |
                                ST_INVALIDATE_FS_CONSTBUF0 |
+                               ST_INVALIDATE_FS_SAMPLER_VIEWS |
                                ST_INVALIDATE_VS_STATE |
                                ST_INVALIDATE_FS_STATE |
                                ST_INVALIDATE_GS_STATE |
@@ -1859,7 +1876,6 @@ try_pbo_upload(struct gl_context *ctx, GLuint dims,
 {
    struct st_context *st = st_context(ctx);
    struct gl_texture_image *stImage = texImage;
-   struct gl_texture_object *stObj = texImage->TexObject;
    struct pipe_resource *texture = stImage->pt;
    struct pipe_screen *screen = st->screen;
    struct st_pbo_addresses addr;
@@ -1934,8 +1950,7 @@ try_pbo_upload(struct gl_context *ctx, GLuint dims,
       return false;
 
    /* Set up the surface */
-   unsigned level = stObj->pt != stImage->pt
-      ? 0 : texImage->TexObject->Attrib.MinLevel + texImage->Level;
+   unsigned level = st_texture_image_resource_level(stImage);
    unsigned max_layer = util_max_layer(texture, level);
 
    zoffset += texImage->Face + texImage->TexObject->Attrib.MinLayer;
@@ -2021,6 +2036,7 @@ try_pbo_download(struct st_context *st,
                         CSO_BIT_RENDER_CONDITION));
 
    cso_set_sample_mask(cso, ~0);
+   cso_set_sample_coverage(cso, 1.0f, false);
    cso_set_min_samples(cso, 1);
    cso_set_render_condition(cso, NULL, false, 0);
 
@@ -2124,6 +2140,7 @@ fail:
                                ST_INVALIDATE_SAMPLE_MASK |
                                ST_INVALIDATE_SAMPLE_SHADING |
                                ST_INVALIDATE_FS_CONSTBUF0 |
+                               ST_INVALIDATE_FS_SAMPLER_VIEWS |
                                ST_INVALIDATE_FS_IMAGES |
                                ST_INVALIDATE_VS_STATE |
                                ST_INVALIDATE_FS_STATE |
@@ -2145,7 +2162,6 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
                const struct gl_pixelstore_attrib *unpack)
 {
    struct st_context *st = st_context(ctx);
-   struct gl_texture_object *stObj = texImage->TexObject;
    struct pipe_context *pipe = st->pipe;
    struct pipe_screen *screen = st->screen;
    struct pipe_resource *dst = texImage->pt;
@@ -2159,15 +2175,12 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    unsigned bind;
    GLubyte *map;
    unsigned dstz = texImage->Face + texImage->TexObject->Attrib.MinLayer;
-   unsigned dst_level = 0;
+   unsigned dst_level = st_texture_image_resource_level(texImage);
    bool is_ms;
    bool throttled = false;
 
    st_flush_bitmap_cache(st);
    st_invalidate_readpix_cache(st);
-
-   if (stObj->pt == texImage->pt)
-      dst_level = texImage->TexObject->Attrib.MinLevel + texImage->Level;
 
    assert(!_mesa_is_format_etc2(texImage->TexFormat) &&
           !_mesa_is_format_astc_2d(texImage->TexFormat) &&
@@ -2306,8 +2319,14 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
                                    &src_templ.width0, &src_templ.height0,
                                    &src_templ.depth0, &src_templ.array_size);
 
-   /* Check for NPOT texture support. */
-   if (!screen->caps.npot_textures &&
+   /* This only needs level-zero NPOT sampling with clamp-to-edge, which is
+    * required desktop GL 2.0 and GLES2 even without an NPOT extension. */
+   const bool allow_npot_staging =
+      screen->caps.npot_textures ||
+      _mesa_is_gles2(ctx) ||
+      (_mesa_is_desktop_gl(ctx) && ctx->Version >= 20);
+
+   if (!allow_npot_staging &&
        (!util_is_power_of_two_or_zero(src_templ.width0) ||
         !util_is_power_of_two_or_zero(src_templ.height0) ||
         !util_is_power_of_two_or_zero(src_templ.depth0))) {
@@ -2361,19 +2380,19 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
             /* 1D array textures.
              * We need to convert gallium coords to GL coords.
              */
-            void *src = _mesa_image_address2d(unpack, pixels,
+            void *srcpx = _mesa_image_address2d(unpack, pixels,
                                                 width, depth, format,
                                                 type, slice, 0);
-            memcpy(map, src, bytesPerRow);
+            memcpy(map, srcpx, bytesPerRow);
          }
          else {
             uint8_t *slice_map = map;
 
             for (row = 0; row < (unsigned) height; row++) {
-               void *src = _mesa_image_address(dims, unpack, pixels,
+               void *srcpx = _mesa_image_address(dims, unpack, pixels,
                                                  width, height, format,
                                                  type, slice, row, 0);
-               memcpy(slice_map, src, bytesPerRow);
+               memcpy(slice_map, srcpx, bytesPerRow);
                slice_map += transfer->stride;
             }
          }
@@ -2472,7 +2491,6 @@ st_CompressedTexSubImage(struct gl_context *ctx, GLuint dims,
 {
    struct st_context *st = st_context(ctx);
    struct gl_texture_image *stImage = texImage;
-   struct gl_texture_object *stObj = texImage->TexObject;
    struct pipe_resource *buf;
    struct pipe_resource *texture = stImage->pt;
    struct pipe_screen *screen = st->screen;
@@ -2562,8 +2580,7 @@ st_CompressedTexSubImage(struct gl_context *ctx, GLuint dims,
    addr.image_height = store.TotalRowsPerSlice;
 
    /* Set up the surface. */
-   level = stObj->pt != stImage->pt
-      ? 0 : texImage->TexObject->Attrib.MinLevel + texImage->Level;
+   level = st_texture_image_resource_level(stImage);
    max_layer = util_max_layer(texture, level);
    layer = z + texImage->Face + texImage->TexObject->Attrib.MinLayer;
 
@@ -3013,7 +3030,6 @@ st_CopyTexSubImage(struct gl_context *ctx, GLuint dims,
                    GLint srcX, GLint srcY, GLsizei width, GLsizei height)
 {
    struct gl_texture_image *stImage = texImage;
-   struct gl_texture_object *stObj = texImage->TexObject;
    struct st_context *st = st_context(ctx);
    struct pipe_context *pipe = st->pipe;
    struct pipe_screen *screen = st->screen;
@@ -3090,8 +3106,7 @@ st_CopyTexSubImage(struct gl_context *ctx, GLuint dims,
    blit.src.box.depth = 1;
    blit.dst.resource = stImage->pt;
    blit.dst.format = dst_format;
-   blit.dst.level = stObj->pt != stImage->pt
-      ? 0 : texImage->Level + texImage->TexObject->Attrib.MinLevel;
+   blit.dst.level = st_texture_image_resource_level(stImage);
    blit.dst.box.x = destX;
    blit.dst.box.y = destY;
    blit.dst.box.z = stImage->Face + slice +
@@ -3136,11 +3151,7 @@ copy_image_data_to_texture(struct st_context *st,
    if (stImage->pt) {
       /* Copy potentially with the blitter:
        */
-      GLuint src_level;
-      if (stImage->pt->last_level == 0)
-         src_level = 0;
-      else
-         src_level = stImage->Level;
+      GLuint src_level = st_texture_image_resource_level(stImage);
 
       assert(src_level <= stImage->pt->last_level);
       assert(u_minify(stImage->pt->width0, src_level) == stImage->Width);
@@ -3237,8 +3248,15 @@ st_finalize_texture(struct gl_context *ctx,
 
       /* If we previously allocated a pipe texture and its sizes are
        * compatible, use them.
+       *
+       * The pipe texture must already have a level at the base level's
+       * index. A 1x1 base level image that got storage of its own sits at
+       * level 0 of a one-level pipe texture, and shrinking 1x1 still gives
+       * 1x1, so the size check would pass and we'd create a 1x1 texture
+       * with two levels, which isn't possible.
        */
       if (tObj->pt &&
+          tObj->pt->last_level >= firstImage->Level &&
           u_minify(tObj->pt->width0, firstImage->Level) == width &&
           u_minify(tObj->pt->height0, firstImage->Level) == height &&
           u_minify(tObj->pt->depth0, firstImage->Level) == depth) {
@@ -3329,6 +3347,16 @@ st_finalize_texture(struct gl_context *ctx,
       }
    }
 
+   /* Cache whether the extra YUV plane-view / lowering setup must run for
+    * this texture, so st_get_sampler_views() and st_get_external_sampler_key()
+    * can read a flag instead of re-deriving it on every call.
+    */
+   if (tObj->pt) {
+      tObj->needs_yuv_plane_views =
+         st_needs_yuv_plane_views(st->screen, st_get_view_format(tObj),
+                                  tObj->pt);
+   }
+
    /* Pull in any images not in the object's texture:
     */
    for (face = 0; face < nr_faces; face++) {
@@ -3361,6 +3389,9 @@ st_finalize_texture(struct gl_context *ctx,
                  stImage->Depth == depth)) {
                /* src image fits expected dest mipmap level size */
                copy_image_data_to_texture(st, tObj, level, stImage);
+               /* framebuffers rendering to the image have to follow it */
+               if (tObj->_RenderToTexture)
+                  ST_SET_FRAMEBUFFER_STATES(ctx->NewDriverState);
             }
          }
       }
@@ -3474,6 +3505,10 @@ st_texture_storage(struct gl_context *ctx,
    if (memObj) {
       memObj->TextureTiling = texObj->TextureTiling;
       bindings |= PIPE_BIND_SHARED;
+   } else {
+      if (ctx->Const.AllowGLTextureLinearTiling &&
+          texObj->TextureTiling == GL_LINEAR_TILING_EXT)
+         bindings |= PIPE_BIND_LINEAR;
    }
 
    if (texObj->IsProtected)
@@ -3637,6 +3672,15 @@ st_TestProxyTexImage(struct gl_context *ctx, GLenum target,
          pt.last_level = util_logbase2(MAX4(width, height, depth, 0));
       }
 
+      /* The size isn't validated yet at this point (teximage.c calls this
+       * even when _mesa_legal_texture_dimensions() fails), so last_level can
+       * be larger than the number of levels the driver supports.  Drivers
+       * size their per-level arrays for that limit, so report that it
+       * doesn't fit instead of passing it on.
+       */
+      if (pt.last_level >= _mesa_max_texture_levels(ctx, target))
+         return GL_FALSE;
+
       return st->screen->can_create_resource(st->screen, &pt);
    }
    else {
@@ -3684,6 +3728,15 @@ st_TextureView(struct gl_context *ctx,
    tex->surface_based = GL_TRUE;
    tex->surface_format =
       st_mesa_format_to_pipe_format(st_context(ctx), image->TexFormat);
+
+   /* Cache whether the extra YUV plane-view / lowering setup in
+    * st_get_sampler_views() and st_get_external_sampler_key() must run for
+    * this texture. st_finalize_texture() returns early for surface_based
+    * textures without computing this.
+    */
+   tex->needs_yuv_plane_views = tex->pt &&
+      st_needs_yuv_plane_views(st_context(ctx)->screen, tex->surface_format,
+                               tex->pt);
 
    tex->lastLevel = numLevels - 1;
 
@@ -3806,9 +3859,13 @@ st_SetTextureStorageForMemoryObject(struct gl_context *ctx,
                                     GLsizei height, GLsizei depth,
                                     GLuint64 offset, const char *func)
 {
-   return st_texture_storage(ctx, texObj, levels,
-                             width, height, depth,
-                             memObj, offset, func);
+   if (!st_texture_storage(ctx, texObj, levels,
+                           width, height, depth,
+                           memObj, offset, func))
+      return GL_FALSE;
+
+   texObj->FromMemoryObject = true;
+   return GL_TRUE;
 }
 
 GLboolean

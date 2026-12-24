@@ -6,31 +6,103 @@
  *    Rob Clark <robclark@freedesktop.org>
  */
 
+#include "util/os_mman.h"
+
 #include "msm_priv.h"
+
+int
+msm_bo_set_iova(struct fd_device *dev, uint32_t handle, uint64_t iova)
+{
+   struct drm_msm_gem_info req = {
+      .handle = handle,
+      .info = MSM_INFO_SET_IOVA,
+      .value = iova,
+   };
+
+   return drmCommandWriteRead(dev->fd, DRM_MSM_GEM_INFO, &req, sizeof(req));
+}
+
+void
+msm_device_reap_iovas(struct fd_device *dev, bool wait)
+{
+   struct drm_msm_gem_cpu_prep req = {
+      .op = MSM_PREP_READ | MSM_PREP_WRITE | (wait ? 0 : MSM_PREP_NOSYNC),
+   };
+
+   simple_mtx_assert_locked(&table_lock);
+
+   get_abs_timeout(&req.timeout, wait ? 3000000000ULL : 0);
+
+   foreach_bo_safe (bo, &to_msm_device(dev)->zombie_vmas) {
+      req.handle = bo->handle;
+      if (drmCommandWrite(dev->fd, DRM_MSM_GEM_CPU_PREP, &req, sizeof(req)))
+         continue;
+
+      if (bo->iova && msm_bo_set_iova(dev, bo->handle, 0))
+         continue;
+
+      msm_common_gem_close(dev->fd, bo->handle);
+
+      if (bo->alloc_flags & FD_BO_NO_VMA) {
+         if (bo->iova)
+            fd_dev_frontend_vm_unbind(dev, bo->iova);
+      } else {
+         fd_dev_free_iova(dev, bo->iova, bo->size);
+      }
+      list_del(&bo->node);
+      free(bo);
+   }
+}
+
+static void
+msm_bo_destroy(struct fd_bo *bo)
+{
+   struct fd_device *dev = bo->dev;
+
+   if (!dev->has_userspace_iova) {
+      fd_bo_fini_common(bo);
+      return;
+   }
+
+   VG_BO_FREE(bo);
+   fd_bo_fini_fences(bo);
+   bo->nr_fences = 0;
+   bo->fences = &bo->_inline_fence;
+
+   if (bo->map) {
+      os_munmap(bo->map, bo->size);
+      bo->map = NULL;
+   }
+
+   simple_mtx_lock(&table_lock);
+   _mesa_hash_table_remove_key(dev->handle_table, &bo->handle);
+   if (bo->name)
+      _mesa_hash_table_remove_key(dev->name_table, &bo->name);
+
+   bo->name = 0;
+   bo->alloc_flags &= FD_BO_NO_VMA;
+   bo->bo_reuse = NO_CACHE;
+   list_del(&bo->node);
+   list_addtail(&bo->node, &to_msm_device(dev)->zombie_vmas);
+   msm_device_reap_iovas(dev, false);
+   simple_mtx_unlock(&table_lock);
+}
 
 static int
 bo_allocate(struct msm_bo *msm_bo)
 {
    struct fd_bo *bo = &msm_bo->base;
    if (!msm_bo->offset) {
-      struct drm_msm_gem_info req = {
-         .handle = bo->handle,
-         .info = MSM_INFO_GET_OFFSET,
-      };
-      int ret;
-
       /* if the buffer is already backed by pages then this
        * doesn't actually do anything (other than giving us
        * the offset)
        */
-      ret =
-         drmCommandWriteRead(bo->dev->fd, DRM_MSM_GEM_INFO, &req, sizeof(req));
+      int ret = msm_common_gem_info_get(bo->dev->fd, bo->handle,
+                                        MSM_INFO_GET_OFFSET, &msm_bo->offset);
       if (ret) {
          ERROR_MSG("alloc failed: %s", strerror(errno));
          return ret;
       }
-
-      msm_bo->offset = req.value;
    }
 
    return 0;
@@ -81,95 +153,96 @@ msm_bo_madvise(struct fd_bo *bo, int willneed)
    return req.retained;
 }
 
+static int
+msm_bo_assign_iova(struct fd_bo *bo, uint64_t iova)
+{
+   struct fd_device *dev = bo->dev;
+   uint64_t size = bo->size;
+   int ret;
+
+   if (!dev->has_userspace_iova || !(bo->alloc_flags & FD_BO_NO_VMA))
+      return -EINVAL;
+
+   if (!iova) {
+      if (!bo->iova)
+         return 0;
+
+      ret = msm_bo_cpu_prep(bo, NULL, FD_BO_PREP_READ | FD_BO_PREP_WRITE);
+      if (ret)
+         return ret;
+
+      ret = msm_bo_set_iova(dev, bo->handle, 0);
+      if (ret)
+         return ret;
+
+      fd_dev_frontend_vm_unbind(dev, bo->iova);
+      bo->iova = 0;
+      return 0;
+   }
+
+   if (bo->iova || !util_is_aligned(iova, os_page_size))
+      return -EINVAL;
+
+   if (!fd_dev_frontend_vm_bind(dev, iova, size))
+      return -EINVAL;
+
+   ret = msm_bo_set_iova(dev, bo->handle, iova);
+   if (ret) {
+      simple_mtx_lock(&table_lock);
+      msm_device_reap_iovas(dev, true);
+      simple_mtx_unlock(&table_lock);
+      ret = msm_bo_set_iova(dev, bo->handle, iova);
+   }
+   if (ret) {
+      fd_dev_frontend_vm_unbind(dev, iova);
+      return ret;
+   }
+
+   bo->iova = iova;
+   return 0;
+}
+
 static uint64_t
 msm_bo_iova(struct fd_bo *bo)
 {
-   struct drm_msm_gem_info req = {
-      .handle = bo->handle,
-      .info = MSM_INFO_GET_IOVA,
-   };
-   int ret;
+   if (bo->dev->has_userspace_iova)
+      return bo->iova;
 
-   ret = drmCommandWriteRead(bo->dev->fd, DRM_MSM_GEM_INFO, &req, sizeof(req));
+   uint64_t value;
+   int ret = msm_common_gem_info_get(bo->dev->fd, bo->handle, MSM_INFO_GET_IOVA,
+                                     &value);
    if (ret)
       return 0;
 
-   return req.value;
+   return value;
 }
 
 static void
 msm_bo_set_name(struct fd_bo *bo, const char *fmt, va_list ap)
 {
-   struct drm_msm_gem_info req = {
-      .handle = bo->handle,
-      .info = MSM_INFO_SET_NAME,
-   };
-   char buf[32];
+   char buf[FD_MSM_GEM_NAME_LENGTH + 1];
    int sz;
 
    if (bo->dev->version < FD_VERSION_SOFTPIN)
       return;
 
    sz = vsnprintf(buf, sizeof(buf), fmt, ap);
+   sz = MIN2(sz, FD_MSM_GEM_NAME_LENGTH);
 
-   req.value = VOID2U64(buf);
-   req.len = MIN2(sz, sizeof(buf));
-
-   drmCommandWrite(bo->dev->fd, DRM_MSM_GEM_INFO, &req, sizeof(req));
+   msm_common_bo_set_name(bo->dev->fd, bo->handle, buf, sz);
 }
 
 static void
 msm_bo_set_metadata(struct fd_bo *bo, void *metadata, uint32_t metadata_size)
 {
-   struct drm_msm_gem_info req = {
-      .handle = bo->handle,
-      .info = MSM_INFO_SET_METADATA,
-      .value = (uintptr_t)(void *)metadata,
-      .len = metadata_size,
-   };
-
-   int ret = drmCommandWrite(bo->dev->fd, DRM_MSM_GEM_INFO, &req, sizeof(req));
-   if (ret) {
-      mesa_logw_once("Failed to set BO metadata with DRM_MSM_GEM_INFO: %d",
-                     ret);
-   }
+   msm_common_set_metadata(bo->dev->fd, bo->handle, metadata, metadata_size);
 }
 
 static int
 msm_bo_get_metadata(struct fd_bo *bo, void *metadata, uint32_t metadata_size)
 {
-   /* Zero-initialize the caller's buffer so that any bytes the kernel does
-    * not fill (e.g. when no metadata was ever set on this BO) are zero
-    * rather than left uninitialized, and so that we are robust to kernels
-    * that don't report the actual stored length in req.len.
-    */
-   memset(metadata, 0, metadata_size);
-
-   struct drm_msm_gem_info req = {
-      .handle = bo->handle,
-      .info = MSM_INFO_GET_METADATA,
-      .value = (uintptr_t)(void *)metadata,
-      .len = metadata_size,
-   };
-
-   /* drmCommandWriteRead() (not drmCommandWrite()) so that the kernel's
-    * req.len -- the actual length of the stored metadata -- is copied back.
-    */
-   int ret = drmCommandWriteRead(bo->dev->fd, DRM_MSM_GEM_INFO, &req, sizeof(req));
-   if (ret) {
-      mesa_logw_once("Failed to get BO metadata with DRM_MSM_GEM_INFO: %d",
-                     ret);
-      return ret;
-   }
-
-   /* If the kernel has no metadata stored for this BO (or stored less than
-    * the caller requested), signal ENODATA so callers fall back to their own
-    * layout defaults instead of trusting a partial/zeroed struct.
-    */
-   if (req.len < metadata_size)
-      return -ENODATA;
-
-   return 0;
+   return msm_common_get_metadata(bo->dev->fd, bo->handle, metadata,
+                                  metadata_size);
 }
 
 static const struct fd_bo_funcs funcs = {
@@ -178,40 +251,35 @@ static const struct fd_bo_funcs funcs = {
    .cpu_prep = msm_bo_cpu_prep,
    .madvise = msm_bo_madvise,
    .iova = msm_bo_iova,
+   .set_iova = msm_bo_assign_iova,
    .set_name = msm_bo_set_name,
    .set_metadata = msm_bo_set_metadata,
    .get_metadata = msm_bo_get_metadata,
    .dmabuf = fd_bo_dmabuf_drm,
-   .destroy = fd_bo_fini_common,
+   .destroy = msm_bo_destroy,
 };
+
+static struct fd_bo *bo_from_handle(struct fd_device *dev, uint32_t size,
+                                    uint32_t handle, uint32_t flags);
 
 /* allocate a buffer handle: */
 static int
 new_handle(struct fd_device *dev, uint32_t size, uint32_t flags, uint32_t *handle)
 {
-   struct drm_msm_gem_new req = {
-      .size = size,
-   };
-   int ret;
+   uint32_t msm_flags = 0;
 
    if (flags & FD_BO_SCANOUT)
-      req.flags |= MSM_BO_SCANOUT;
+      msm_flags |= MSM_BO_SCANOUT;
 
    if (flags & FD_BO_GPUREADONLY)
-      req.flags |= MSM_BO_GPU_READONLY;
+      msm_flags |= MSM_BO_GPU_READONLY;
 
    if (flags & FD_BO_CACHED_COHERENT)
-      req.flags |= MSM_BO_CACHED_COHERENT;
+      msm_flags |= MSM_BO_CACHED_COHERENT;
    else
-      req.flags |= MSM_BO_WC;
+      msm_flags |= MSM_BO_WC;
 
-   ret = drmCommandWriteRead(dev->fd, DRM_MSM_GEM_NEW, &req, sizeof(req));
-   if (ret)
-      return ret;
-
-   *handle = req.handle;
-
-   return 0;
+   return msm_common_gem_new(dev->fd, size, msm_flags, handle);
 }
 
 /* allocate a new buffer object */
@@ -221,19 +289,50 @@ msm_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
    uint32_t handle;
    int ret;
 
+   if ((flags & FD_BO_NO_VMA) && !dev->has_userspace_iova)
+      return NULL;
+
    ret = new_handle(dev, size, flags, &handle);
+   if (ret && dev->has_userspace_iova) {
+      simple_mtx_lock(&table_lock);
+      msm_device_reap_iovas(dev, true);
+      simple_mtx_unlock(&table_lock);
+      ret = new_handle(dev, size, flags, &handle);
+   }
    if (ret)
       return NULL;
 
-   return msm_bo_from_handle(dev, size, handle);
+   simple_mtx_lock(&table_lock);
+   struct fd_bo *bo = bo_from_handle(dev, size, handle, flags);
+   simple_mtx_unlock(&table_lock);
+
+   if (!bo)
+      msm_common_gem_close(dev->fd, handle);
+
+   return bo;
 }
 
 /* allocate a new buffer object from existing handle (import) */
-struct fd_bo *
-msm_bo_from_handle(struct fd_device *dev, uint32_t size, uint32_t handle)
+static struct fd_bo *
+bo_from_handle(struct fd_device *dev, uint32_t size, uint32_t handle,
+               uint32_t flags)
 {
    struct msm_bo *msm_bo;
    struct fd_bo *bo;
+
+   if (dev->has_userspace_iova) {
+      simple_mtx_assert_locked(&table_lock);
+
+      foreach_bo (zombie, &to_msm_device(dev)->zombie_vmas) {
+         if (zombie->handle != handle ||
+             (zombie->alloc_flags & FD_BO_NO_VMA))
+            continue;
+
+         list_delinit(&zombie->node);
+         fd_bo_init_common(zombie, dev);
+         return zombie;
+      }
+   }
 
    msm_bo = calloc(1, sizeof(*msm_bo));
    if (!msm_bo)
@@ -243,8 +342,37 @@ msm_bo_from_handle(struct fd_device *dev, uint32_t size, uint32_t handle)
    bo->size = size;
    bo->handle = handle;
    bo->funcs = &funcs;
+   bo->alloc_flags = flags & FD_BO_NO_VMA;
+
+   if (dev->has_userspace_iova && !(flags & FD_BO_NO_VMA)) {
+      assert(size && util_is_aligned(size, os_page_size));
+
+      msm_device_reap_iovas(dev, false);
+      bo->iova = fd_dev_alloc_iova(dev, size, flags);
+      if (!bo->iova) {
+         msm_device_reap_iovas(dev, true);
+         bo->iova = fd_dev_alloc_iova(dev, size, flags);
+      }
+      if (!bo->iova)
+         goto fail;
+
+      if (msm_bo_set_iova(dev, handle, bo->iova)) {
+         fd_dev_free_iova(dev, bo->iova, size);
+         goto fail;
+      }
+   }
 
    fd_bo_init_common(bo, dev);
 
    return bo;
+
+fail:
+   free(msm_bo);
+   return NULL;
+}
+
+struct fd_bo *
+msm_bo_from_handle(struct fd_device *dev, uint32_t size, uint32_t handle)
+{
+   return bo_from_handle(dev, size, handle, 0);
 }

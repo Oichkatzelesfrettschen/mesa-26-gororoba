@@ -1,28 +1,27 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * Value-parity guard for transform_DP2 (radeon_program_alu.c radeonTransformALU).
+ * Value-parity guard for the fragment two-term dot (RC_OPCODE_DP2A).
  *
- * The R300/R500 fragment ALU has no native two-term dot, so RC_OPCODE_DP2 is
- * lowered to RC_OPCODE_DP3 with the Z and W swizzles of both sources forced to
- * RC_SWIZZLE_ZERO -- the three-term dot's third term becomes 0*0, so the result
- * is the true two-term dot regardless of what the DP2 sources carried in Z/W.
+ * The R300/R500 fragment ALU computes D2A = A.x*B.x + A.y*B.y + C.z, so
+ * nir_to_rc and the classic emitter issue a two-term dot as DP2A with a zero
+ * third source.  The native rewrite leaves DP2A alone, and rc_pair_translate
+ * keeps the opcode in the RGB lane and in the Alpha lane that broadcasts it.
  *
- * This lowering had no test.  The classic-FS pair value oracle
- * (r300_classic_pair_value_test.c) never sees DP2 because this pass runs before
- * the pair scheduler, and r300_classic_parity_test.c only evaluates opcode
- * semantics -- nothing pinned the lowering itself.  A drift that left Z/W
- * un-neutralized (or dropped the negate clear) would silently turn dot2 into a
- * three- or four-term dot, and this guard would catch it.
+ * The first two sources carry live values and negates in Z/W.  A drift that
+ * dotted those channels, or that read another channel of the addend, turns
+ * dot2 into a longer sum, and this guard catches it.
  */
 
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "radeon_compiler.h"
 #include "radeon_program.h"
 #include "radeon_program_alu.h"
 #include "radeon_program_constants.h"
+#include "radeon_program_pair.h"
 #include "radeon_regalloc.h"
 
 static unsigned g_failures;
@@ -61,21 +60,21 @@ int
 main(void)
 {
    struct rc_regalloc_state rs;
-   struct radeon_compiler c;
+   struct r300_fragment_program_compiler fc;
+   memset(&fc, 0, sizeof(fc));
    rc_init_regalloc_state(&rs, RC_FRAGMENT_PROGRAM);
-   rc_init(&c, &rs);
-   c.type = RC_FRAGMENT_PROGRAM;
+   rc_init(&fc.Base, &rs);
+   struct radeon_compiler *c = &fc.Base;
+   c->type = RC_FRAGMENT_PROGRAM;
 
-   printf("r300 transform_DP2 (DP2 -> DP3 lowering) value parity:\n");
+   printf("r300 fragment two-term dot (DP2A) value parity:\n");
 
-   /* Build one DP2: TEMP[0].xyzw = DP2(TEMP[1], TEMP[2]).  Both sources carry a
-    * full XYZW swizzle, and src0 additionally negates Z/W -- so the lowering's
-    * swizzle-ZERO and negate-clear on Z/W are observable.  If transform_DP2
-    * failed to neutralize Z/W, the DP3's third term would pick up TEMP[1].z *
-    * TEMP[2].z (or its negation) and diverge from the two-term dot. */
+   /* TEMP[0].xyzw = DP2A(TEMP[1], TEMP[2], 0).  Both dot sources carry a full
+    * XYZW swizzle, and src0 additionally negates Z/W, so any use of those
+    * channels is observable. */
    struct rc_instruction *inst =
-      rc_insert_new_instruction(&c, c.Program.Instructions.Prev);
-   inst->U.I.Opcode        = RC_OPCODE_DP2;
+      rc_insert_new_instruction(c, c->Program.Instructions.Prev);
+   inst->U.I.Opcode        = RC_OPCODE_DP2A;
    inst->U.I.DstReg.File   = RC_FILE_TEMPORARY;
    inst->U.I.DstReg.Index  = 0;
    inst->U.I.DstReg.WriteMask = RC_MASK_XYZW;
@@ -87,45 +86,41 @@ main(void)
    inst->U.I.SrcReg[1].Index   = 2;
    inst->U.I.SrcReg[1].Swizzle = RC_SWIZZLE_XYZW;
    inst->U.I.SrcReg[1].Negate  = 0;
+   inst->U.I.SrcReg[2].Swizzle = RC_SWIZZLE_0000;
 
-   /* Run the production ALU-native rewrite on this instruction. */
-   const int handled = radeonTransformALU(&c, inst, NULL);
-   CHECK(handled == 1, "radeonTransformALU claims the DP2");
+   const int handled = radeonTransformALU(c, inst, NULL);
+   CHECK(handled == 0, "radeonTransformALU leaves the native DP2A alone");
+   CHECK(c->Program.Instructions.Next == inst && inst->Next == &c->Program.Instructions,
+         "exactly one instruction remains");
+   CHECK(inst->U.I.Opcode == RC_OPCODE_DP2A, "opcode stays DP2A");
 
-   /* transform_DP2 emits the DP3 before inst and removes inst, so the DP3 is now
-    * the program's sole instruction. */
-   struct rc_instruction *dp3 = c.Program.Instructions.Next;
-   CHECK(dp3 != &c.Program.Instructions, "a lowered instruction remains");
-   CHECK(dp3->Next == &c.Program.Instructions, "exactly one instruction remains");
-   CHECK(dp3->U.I.Opcode == RC_OPCODE_DP3, "DP2 lowered to DP3");
+   unsigned srcmasks[3];
+   rc_compute_sources_for_writemask(inst, RC_MASK_XYZW, srcmasks);
+   CHECK(srcmasks[0] == RC_MASK_XY && srcmasks[1] == RC_MASK_XY,
+         "dot sources read X and Y only");
+   CHECK(srcmasks[2] == RC_MASK_Z, "addend reads Z only");
 
-   const struct rc_src_register *s0 = &dp3->U.I.SrcReg[0];
-   const struct rc_src_register *s1 = &dp3->U.I.SrcReg[1];
-   CHECK(GET_SWZ(s0->Swizzle, 0) == RC_SWIZZLE_X, "src0 X preserved");
-   CHECK(GET_SWZ(s0->Swizzle, 1) == RC_SWIZZLE_Y, "src0 Y preserved");
-   CHECK(GET_SWZ(s0->Swizzle, 2) == RC_SWIZZLE_ZERO, "src0 Z swizzle zeroed");
-   CHECK(GET_SWZ(s0->Swizzle, 3) == RC_SWIZZLE_ZERO, "src0 W swizzle zeroed");
-   CHECK(GET_SWZ(s1->Swizzle, 2) == RC_SWIZZLE_ZERO, "src1 Z swizzle zeroed");
-   CHECK(GET_SWZ(s1->Swizzle, 3) == RC_SWIZZLE_ZERO, "src1 W swizzle zeroed");
-   CHECK((s0->Negate & (RC_MASK_Z | RC_MASK_W)) == 0, "src0 Z/W negate cleared");
-
-   /* Value parity: evaluate the DP3 (three-term) and confirm it equals the true
-    * two-term dot for concrete inputs whose Z/W are large -- so a surviving third
-    * term would swamp the result. */
    const float temps[3][4] = {
       {0, 0, 0, 0},          /* TEMP[0] dst, unused as a source */
       {2, 3, 100, 200},      /* TEMP[1] */
       {5, 7, 300, 400},      /* TEMP[2] */
    };
-   float dp3_val = 0.0f;
-   for (unsigned ch = 0; ch < 3; ch++)
-      dp3_val += resolve_chan(s0, ch, temps) * resolve_chan(s1, ch, temps);
+   const struct rc_src_register *src = inst->U.I.SrcReg;
+   const float d2a = resolve_chan(&src[0], 0, temps) * resolve_chan(&src[1], 0, temps) +
+                     resolve_chan(&src[0], 1, temps) * resolve_chan(&src[1], 1, temps) +
+                     resolve_chan(&src[2], 2, temps);
    const float dot2 = temps[1][0] * temps[2][0] + temps[1][1] * temps[2][1];
-   CHECK(dp3_val == dot2, "lowered DP3 evaluates to the two-term dot");
-   printf("  info - DP3=%.1f dot2=%.1f (Z/W = 100*300+200*400 = %.0f excluded)\n",
-          dp3_val, dot2, 100.0 * 300.0 + 200.0 * 400.0);
+   CHECK(d2a == dot2, "DP2A evaluates to the two-term dot");
+   printf("  info - DP2A=%.1f dot2=%.1f\n", d2a, dot2);
 
-   rc_destroy(&c);
+   rc_pair_translate(c, NULL);
+   const struct rc_pair_instruction *pair = &inst->U.P;
+   CHECK(!c->Error && inst->Type == RC_INSTRUCTION_PAIR, "DP2A translates to a pair");
+   CHECK(pair->RGB.Opcode == RC_OPCODE_DP2A, "RGB lane computes the dot");
+   CHECK(pair->Alpha.Opcode == RC_OPCODE_DP2A, "Alpha lane broadcasts the dot");
+   CHECK(GET_SWZ(pair->RGB.Arg[2].Swizzle, 2) == RC_SWIZZLE_ZERO, "RGB addend stays zero");
+
+   rc_destroy(c);
    rc_destroy_regalloc_state(&rs);
    printf("%s\n", g_failures ? "FAILED" : "PASSED");
    return g_failures ? 1 : 0;

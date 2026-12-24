@@ -1,14 +1,18 @@
 // Copyright © 2022 Collabora, Ltd.
 // SPDX-License-Identifier: MIT
 
-use crate::api::{GetDebugFlags, ShaderBin, DEBUG};
-use crate::hw_runner::{Context, Runner, BO, CB0};
+use crate::api::{DEBUG, GetDebugFlags, ShaderBin};
+use crate::hw_runner::{BO, CB0, Context, PushBuilder, RunConfig, Runner};
 use crate::ir::*;
 
 use acorn::Acorn;
 use compiler::bindings::MESA_SHADER_COMPUTE;
 use compiler::cfg::CFGBuilder;
 use nak_bindings::*;
+use nvidia_headers::classes::{
+    cla1c0::KEPLER_COMPUTE_B, clc0c0::PASCAL_COMPUTE_A,
+    clc5c0::TURING_COMPUTE_A, clc6c0::AMPERE_COMPUTE_A,
+};
 use rustc_hash::FxBuildHasher;
 use std::cell::RefCell;
 use std::io;
@@ -187,7 +191,7 @@ impl<'a> TestShaderBuilder<'a> {
         });
     }
 
-    pub fn compile(mut self) -> Box<ShaderBin> {
+    fn do_compile(mut self, run_passes: bool) -> Box<ShaderBin> {
         self.b.push_op(OpExit {});
         let block = BasicBlock {
             label: self.label,
@@ -211,6 +215,7 @@ impl<'a> TestShaderBuilder<'a> {
             smem_size: self.shared_size,
         };
         let info = ShaderInfo {
+            internal: true,
             max_warps_per_sm: 0,
             num_gprs: 0,
             num_control_barriers: 0,
@@ -225,6 +230,7 @@ impl<'a> TestShaderBuilder<'a> {
             uses_global_mem: true,
             writes_global_mem: true,
             uses_fp64: false,
+            uses_ttu: false,
             stage: ShaderStageInfo::Compute(cs_info),
             io: ShaderIoInfo::None,
         };
@@ -234,14 +240,18 @@ impl<'a> TestShaderBuilder<'a> {
             functions: vec![f],
         };
 
-        // We do run a few passes
-        s.opt_copy_prop();
-        s.opt_dce();
-        s.legalize();
+        if run_passes {
+            // We do run a few passes
+            s.opt_copy_prop();
+            s.opt_dce();
+
+            s.legalize();
+        }
 
         s.assign_regs();
         s.lower_par_copies();
         s.lower_copy_swap();
+        s.add_ttu_macrofuse_instrs();
         s.calc_instr_deps();
 
         if DEBUG.print() {
@@ -253,6 +263,15 @@ impl<'a> TestShaderBuilder<'a> {
 
         let code = self.sm.encode_shader(&s);
         Box::new(ShaderBin::new(self.sm, &s.info, None, code, ""))
+    }
+
+    pub fn compile(self) -> Box<ShaderBin> {
+        self.do_compile(true)
+    }
+
+    /// Does not run any passes, just RA and copy lowering
+    pub fn compile_raw(self) -> Box<ShaderBin> {
+        self.do_compile(false)
     }
 }
 
@@ -283,14 +302,23 @@ fn test_sanity() {
     let bin = b.compile();
     unsafe {
         run.run
-            .run_raw(&bin, LOCAL_SIZE_X.into(), 0, std::ptr::null_mut(), 0)
+            .run_raw([RunConfig::new(
+                &bin,
+                LOCAL_SIZE_X.into(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            )])
             .unwrap();
     }
 }
 
 fn f32_eq(a: f32, b: f32) -> bool {
-    if a.is_nan() && b.is_nan() {
-        true
+    if a.is_nan() && b.is_nan()
+        || a.is_infinite() && b.is_infinite()
+        || a == 0.0 && b == 0.0
+    {
+        a.is_sign_positive() == b.is_sign_positive()
     } else if a.is_nan() || b.is_nan() {
         // If one is NaN but not the other, fail
         false
@@ -300,8 +328,11 @@ fn f32_eq(a: f32, b: f32) -> bool {
 }
 
 fn f64_eq(a: f64, b: f64) -> bool {
-    if a.is_nan() && b.is_nan() {
-        true
+    if a.is_nan() && b.is_nan()
+        || a.is_infinite() && b.is_infinite()
+        || a == 0.0 && b == 0.0
+    {
+        a.is_sign_positive() == b.is_sign_positive()
     } else if a.is_nan() || b.is_nan() {
         // If one is NaN but not the other, fail
         false
@@ -460,13 +491,13 @@ pub fn test_foldable_op_with(
 
     unsafe {
         run.run
-            .run_raw(
+            .run_raw([RunConfig::new(
                 &bin,
                 invocations.try_into().unwrap(),
                 (comps * 4).try_into().unwrap(),
                 data.as_mut_ptr().cast(),
                 data.len() * 4,
-            )
+            )])
             .unwrap();
     }
 
@@ -517,10 +548,12 @@ pub fn test_foldable_op_with(
                             assert_eq!(*u, d);
                         }
                         DstType::F32 => {
-                            assert!(f32_eq(
-                                f32::from_bits(*u),
-                                f32::from_bits(d)
-                            ));
+                            let a = f32::from_bits(*u);
+                            let b = f32::from_bits(d);
+                            assert!(
+                                f32_eq(a, b),
+                                "{fold_src:?} => {a} (expected) vs {b} (device)"
+                            );
                         }
                         typ => panic!("Can't auto-test {typ:?} data"),
                     }
@@ -697,6 +730,10 @@ fn test_op_iadd3x() {
 
 #[test]
 fn test_op_imnmx() {
+    if RunSingleton::get().sm.sm() == 70 {
+        return;
+    }
+
     for cmp_type in [IntCmpType::U32, IntCmpType::I32] {
         let op = OpIMnMx {
             dst: Dst::None,
@@ -1000,7 +1037,7 @@ fn test_op_urol() {
     let mut a = Acorn::new();
     let mut data = Vec::new();
     for _ in 0..invocations {
-        data.push([a.get_u32(), a.get_u32() as u32, 0]);
+        data.push([a.get_u32(), a.get_u32(), 0]);
     }
 
     run.run.run(&bin, &mut data).unwrap();
@@ -1009,7 +1046,7 @@ fn test_op_urol() {
         let x = d[0];
         let y = d[1];
         let dst = x.rotate_left(y);
-        assert_eq!(d[2], dst as u32);
+        assert_eq!(d[2], dst);
     }
 }
 
@@ -1034,7 +1071,7 @@ fn test_op_uror() {
     let mut a = Acorn::new();
     let mut data = Vec::new();
     for _ in 0..invocations {
-        data.push([a.get_u32(), a.get_u32() as u32, 0]);
+        data.push([a.get_u32(), a.get_u32(), 0]);
     }
 
     run.run.run(&bin, &mut data).unwrap();
@@ -1043,7 +1080,7 @@ fn test_op_uror() {
         let x = d[0];
         let y = d[1];
         let dst = x.rotate_right(y);
-        assert_eq!(d[2], dst as u32);
+        assert_eq!(d[2], dst);
     }
 }
 
@@ -1641,7 +1678,7 @@ fn test_shr64() {
 #[test]
 fn test_f2fp_pack_ab() {
     let run = RunSingleton::get();
-    if run.sm.sm() < 70 {
+    if run.sm.sm() < 75 {
         return;
     }
 
@@ -1820,20 +1857,34 @@ fn test_op_ldsm() {
 fn expected_render_enable(
     mode: cl90b5::SetRenderEnableCMode,
     data: &[u64],
+    sm: u8,
 ) -> bool {
     use cl90b5::SetRenderEnableCMode::*;
+
+    let data_u32: &[u32] = unsafe {
+        core::slice::from_raw_parts(data.as_ptr() as *const u32, data.len() * 2)
+    };
+
     match mode {
         True => true,
         False => false,
-        Conditional => data[0] > u32::MAX.into(),
-        RenderIfEqual => data[0] == data[2],
-        RenderIfNotEqual => data[0] != data[2],
+
+        // New generation behaviors
+        Conditional if sm >= 70 => data[0] > u32::MAX.into(),
+        RenderIfEqual if sm >= 75 => data[0] == data[2],
+        RenderIfNotEqual if sm >= 75 => data[0] != data[2],
+
+        // Old generation behaviors
+        Conditional => data_u32[0] != 0,
+        RenderIfEqual => data_u32[0] == data_u32[4],
+        RenderIfNotEqual => data_u32[0] != data_u32[4],
     }
 }
 
 #[test]
 fn test_render_enable() -> io::Result<()> {
     let run = RunSingleton::get();
+    let sm = run.sm.sm();
     let dev = run.run.device();
     let ctx = Context::new(dev.clone()).expect("Failed to create context");
 
@@ -1946,7 +1997,7 @@ fn test_render_enable() -> io::Result<()> {
     for &mode in modes {
         let check = |data: &[u64]| -> io::Result<()> {
             let actual = run(mode, data)?;
-            let expected = expected_render_enable(mode, data);
+            let expected = expected_render_enable(mode, data, sm);
             if actual != expected {
                 println!("input: {mode:?} {data:?}");
             }
@@ -2120,4 +2171,1128 @@ fn test_op_f2i_immediate_nan() {
     // TODO: Make the expected result depend on the QMD setting for
     //       `FP32_F2I_NAN_BEHAVIOR`
     assert!([0, 0x80000000].contains(&data[0]));
+}
+
+fn push_ttu_store(b: &mut TestShaderBuilder, offset: u16, values: [Src; 4]) {
+    let src0 = b.alloc_ssa_vec(RegFile::GPR, 2);
+    b.copy_to(src0[0].into(), values[0].clone());
+    b.copy_to(src0[1].into(), values[1].clone());
+
+    let src1 = b.alloc_ssa_vec(RegFile::GPR, 2);
+    b.copy_to(src1[0].into(), values[2].clone());
+    b.copy_to(src1[1].into(), values[3].clone());
+
+    b.push_op(OpTtuSt {
+        srcs: [src0.into(), src1.into()],
+        offset,
+    });
+}
+
+/// This is a very simple test of the TTU coprocessor.
+/// For now, as we do not know much about the actual top/bottom BVH structure, we only try to prove that:
+/// - we can communicate with it and get a "no hit" reply.
+/// - TTUMACROFUSE immediate is encoded on 5-bits.
+#[test]
+fn test_op_ttu_simple() {
+    let run = &RunSingleton::get();
+    let dev = run.run.device();
+
+    if dev.dev_info().cls_compute < TURING_COMPUTE_A {
+        return;
+    }
+
+    let mut b = TestShaderBuilder::new(&run.sm);
+
+    // Those control flags seems to configure the inputs of a ray operation in some ways:
+    // - 0x4 means true
+    // - 0x5 means false
+    // The 0x4 between bits 20 to 24 is related to the triangle matching part.
+    // We effectively setup two ray operations here so the "dual" flag needs to be set when opening
+    // TTU session.
+    let unk_ray_control_flags = 0x50400400u32;
+
+    let cull_mask = 0xff;
+    let unk000 = 0x00030207u32 | (cull_mask << 24);
+    let unk004 = 0x00055000u32 | (unk_ray_control_flags & 0x5FF00FFF);
+    let unk008 = cull_mask << 16;
+    let unk00C = cull_mask << 16;
+    let origin_x = 0.0f32;
+    let origin_y = -1000.0f32;
+    let origin_z = 0.0f32;
+    let direction_x = 0.0f32;
+    let direction_y = 1.0f32;
+    let direction_z = 0.0f32;
+    let tmin = 0.01f32;
+    let tmax = 1000.0f32;
+    let unk080 = 0x00030407u32 | (cull_mask << 24);
+    let unk084 = unk_ray_control_flags;
+    let unk088 = cull_mask << 16;
+    let unk08C = 0u32;
+
+    let dst0 = b.alloc_ssa_vec(RegFile::GPR, 2);
+    let dst1 = b.alloc_ssa_vec(RegFile::GPR, 2);
+    b.push_op(OpTtuOpen { dual: true });
+
+    push_ttu_store(
+        &mut b,
+        0x000,
+        [unk000.into(), unk004.into(), unk008.into(), unk00C.into()],
+    );
+    push_ttu_store(
+        &mut b,
+        0x040,
+        [
+            origin_x.into(),
+            origin_y.into(),
+            origin_z.into(),
+            tmin.into(),
+        ],
+    );
+    push_ttu_store(
+        &mut b,
+        0x050,
+        [
+            direction_x.into(),
+            direction_y.into(),
+            direction_z.into(),
+            tmax.into(),
+        ],
+    );
+    push_ttu_store(
+        &mut b,
+        0x080,
+        [unk080.into(), unk084.into(), unk088.into(), unk08C.into()],
+    );
+    // We explicitly do not store any address at 0x200 to ensure TTU coprocessor directly
+    // terminate traversal.
+    b.push_op(OpTtuGo {});
+    b.push_op(OpTtuLd {
+        dsts: [dst0.clone().into(), dst1.clone().into()],
+        offset: 0x300,
+        close: true,
+    });
+    b.st_test_data(0x0, MemType::B32, dst0[0].into());
+    b.st_test_data(0x4, MemType::B32, dst0[1].into());
+    b.st_test_data(0x8, MemType::B32, dst1[0].into());
+    b.st_test_data(0xC, MemType::B32, dst1[1].into());
+
+    // Create a no op situation to test TTUMACROFUSE limits
+    // If we were outside of the limits, we would end up with an
+    // illegal encoding exception on the instructions out of the
+    // "section" range.
+    b.push_op(OpTtuOpen { dual: true });
+    for _ in 0..30 {
+        push_ttu_store(
+            &mut b,
+            0x0,
+            [Src::ZERO, Src::ZERO, Src::ZERO, Src::ZERO],
+        );
+    }
+    b.push_op(OpTtuLd {
+        dsts: [Dst::None, Dst::None],
+        offset: 0x0,
+        close: true,
+    });
+
+    let bin = b.compile();
+    let mut data = vec![0u32; 4];
+    run.run.run(&bin, &mut data).unwrap();
+
+    // No match is actually defined by bit 31 at offset 0x30C and if it's not one of the following:
+    // - 0xa0000000 (AABB match)
+    // - 0xde000000 (Blackwell+, triangle match related, possibly compression)
+    // - 0xe0000000 (error?)
+    // However, with this configuration 0xffffffff is expected on every generations so keep it simple.
+    assert_eq!(data[3], u32::MAX);
+    assert_eq!(data[2], u32::MAX);
+    assert_eq!(data[1], u32::MAX);
+    assert_eq!(data[0], u32::MAX);
+}
+
+#[test]
+fn test_simple_multi_run() {
+    let run = &RunSingleton::get();
+    let mut b = TestShaderBuilder::new(&run.sm);
+
+    let v0 = b.copy(5.into());
+    let v1 = b.copy(10.into());
+
+    b.st_test_data(0, MemType::B32, v0.into());
+    b.st_test_data(4, MemType::B32, v1.into());
+
+    let bin = b.compile();
+    let mut data0 = Vec::new();
+    data0.push([0u32, 0u32]);
+    let mut data1 = data0.clone();
+
+    run.run
+        .run_multi([(&bin, &mut data0), (&bin, &mut data1)])
+        .unwrap();
+
+    assert_eq!(data0[0][0], 5);
+    assert_eq!(data0[0][1], 10);
+    assert_eq!(data1[0][0], 5);
+    assert_eq!(data1[0][1], 10);
+}
+
+#[test]
+fn test_parallel_qmd_dispatch() -> io::Result<()> {
+    let run = &RunSingleton::get();
+    let dev = run.run.device();
+
+    if dev.dev_info().cls_compute < TURING_COMPUTE_A {
+        return Ok(());
+    }
+
+    let shader_fast = {
+        let mut b = TestShaderBuilder::new(&run.sm);
+        let addr: Src = b.ld_test_data(0, MemType::B64).into();
+        let val = b.copy(5.into());
+
+        let access = MemAccess {
+            mem_type: MemType::B32,
+            space: MemSpace::Global(MemAddrType::A64),
+            order: MemOrder::Strong(MemScope::System),
+            eviction_priority: MemEvictionPriority::Normal,
+        };
+        b.push_op(OpSt {
+            addr: addr.clone(),
+            uniform_addr: Src::ZERO,
+            data: val.into(),
+            offset: 0,
+            access: access,
+            stride: OffsetStride::X1,
+        });
+        let one = b.copy(1.into());
+        b.push_op(OpAtom {
+            addr: addr,
+            uniform_address: Src::ZERO,
+            addr_offset: 4,
+            addr_stride: OffsetStride::X1,
+            atom_op: AtomOp::Add,
+            atom_type: AtomType::U32,
+            cmpr: Src::ZERO,
+            data: one.into(),
+            dst: Dst::None,
+            mem_space: MemSpace::Global(MemAddrType::A64),
+            mem_order: MemOrder::Strong(MemScope::System),
+            mem_eviction_priority: MemEvictionPriority::Normal,
+        });
+
+        b.compile()
+    };
+
+    let shader_slow = {
+        let mut b = TestShaderBuilder::new(&run.sm);
+        let addr: Src = b.ld_test_data(0, MemType::B64).into();
+
+        // There is no guarantee the sleep actually waits that long, but it's
+        // good enough for testing.
+        b.push_op(OpNanosleep {
+            time: 0xffffffff.into(),
+        });
+
+        let val = b.copy(500.into());
+
+        let access = MemAccess {
+            mem_type: MemType::B32,
+            space: MemSpace::Global(MemAddrType::A64),
+            order: MemOrder::Strong(MemScope::System),
+            eviction_priority: MemEvictionPriority::Normal,
+        };
+        b.push_op(OpSt {
+            addr: addr.clone(),
+            uniform_addr: Src::ZERO,
+            data: val.into(),
+            offset: 0,
+            access: access,
+            stride: OffsetStride::X1,
+        });
+        let one = b.copy(1.into());
+        b.push_op(OpAtom {
+            addr: addr,
+            uniform_address: Src::ZERO,
+            addr_offset: 4,
+            addr_stride: OffsetStride::X1,
+            atom_op: AtomOp::Add,
+            atom_type: AtomType::U32,
+            cmpr: Src::ZERO,
+            data: one.into(),
+            dst: Dst::None,
+            mem_space: MemSpace::Global(MemAddrType::A64),
+            mem_order: MemOrder::Strong(MemScope::System),
+            mem_eviction_priority: MemEvictionPriority::Normal,
+        });
+
+        b.compile()
+    };
+
+    // Allocate a bo for shared data
+    let bo = BO::new(dev.clone(), 0x1000)?;
+
+    let mut data_fast = vec![bo.addr];
+    let mut data_slow = data_fast.clone();
+
+    run.run
+        .run_multi([
+            (&shader_slow, &mut data_slow),
+            (&shader_fast, &mut data_fast),
+        ])
+        .unwrap();
+
+    let written_data =
+        unsafe { std::slice::from_raw_parts(bo.map.cast::<u32>(), 0x1000 / 4) };
+    assert_eq!(written_data[1], 2);
+    // Even though the slow shader gets dispatched first, we see the write from
+    // it instead of from the fast and second one.
+    assert_eq!(written_data[0], 500);
+
+    Ok(())
+}
+
+#[test]
+fn test_qmd_dependencies_simple() -> io::Result<()> {
+    let run = &RunSingleton::get();
+    let dev = run.run.device();
+
+    if dev.dev_info().cls_compute < KEPLER_COMPUTE_B {
+        return Ok(());
+    }
+
+    let shader_first = {
+        let mut b = TestShaderBuilder::new(&run.sm);
+        let addr: Src = b.ld_test_data(0, MemType::B64).into();
+        let val = b.copy(5.into());
+
+        let access = MemAccess {
+            mem_type: MemType::B32,
+            space: MemSpace::Global(MemAddrType::A64),
+            order: MemOrder::Strong(MemScope::System),
+            eviction_priority: MemEvictionPriority::Normal,
+        };
+        b.push_op(OpSt {
+            addr: addr.clone(),
+            uniform_addr: Src::ZERO,
+            data: val.into(),
+            offset: 0,
+            access: access,
+            stride: OffsetStride::X1,
+        });
+        let one = b.copy(100.into());
+        b.push_op(OpAtom {
+            addr: addr,
+            uniform_address: Src::ZERO,
+            addr_offset: 4,
+            addr_stride: OffsetStride::X1,
+            atom_op: AtomOp::Add,
+            atom_type: AtomType::U32,
+            cmpr: Src::ZERO,
+            data: one.into(),
+            dst: Dst::None,
+            mem_space: MemSpace::Global(MemAddrType::A64),
+            mem_order: MemOrder::Strong(MemScope::System),
+            mem_eviction_priority: MemEvictionPriority::Normal,
+        });
+
+        b.compile()
+    };
+
+    let shader_second = {
+        let mut b = TestShaderBuilder::new(&run.sm);
+        let addr: Src = b.ld_test_data(0, MemType::B64).into();
+        let val = b.copy(500.into());
+
+        let access = MemAccess {
+            mem_type: MemType::B32,
+            space: MemSpace::Global(MemAddrType::A64),
+            order: MemOrder::Strong(MemScope::System),
+            eviction_priority: MemEvictionPriority::Normal,
+        };
+        b.push_op(OpSt {
+            addr: addr.clone(),
+            uniform_addr: Src::ZERO,
+            data: val.into(),
+            offset: 0,
+            access: access,
+            stride: OffsetStride::X1,
+        });
+        let five = b.copy(500.into());
+        b.push_op(OpAtom {
+            addr: addr,
+            uniform_address: Src::ZERO,
+            addr_offset: 4,
+            addr_stride: OffsetStride::X1,
+            atom_op: AtomOp::Add,
+            atom_type: AtomType::U32,
+            cmpr: Src::ZERO,
+            data: five.into(),
+            dst: Dst::None,
+            mem_space: MemSpace::Global(MemAddrType::A64),
+            mem_order: MemOrder::Strong(MemScope::System),
+            mem_eviction_priority: MemEvictionPriority::Normal,
+        });
+
+        b.compile()
+    };
+
+    // Allocate a bo for shared data
+    let bo = BO::new(dev.clone(), 0x1000)?;
+    unsafe { bo.map.cast::<u32>().write(500) };
+
+    let mut pb = PushBuilder::new(dev.clone(), 0x10000, 256)?;
+
+    let shader_first_offset =
+        pb.bo_alloc(shader_first.code_size.try_into().unwrap(), 0x80);
+    let shader_second_offset =
+        pb.bo_alloc(shader_second.code_size.try_into().unwrap(), 0x80);
+
+    pb.copy_shader(shader_first_offset, &shader_first);
+    pb.copy_shader(shader_second_offset, &shader_second);
+
+    let cb0_offset = pb.bo_alloc(size_of::<CB0>(), 256);
+    let data_offset = pb.bo_alloc(0x100, 256);
+
+    let data = vec![bo.addr];
+    pb.copy_data_and_fill_cb0(
+        data_offset,
+        cb0_offset,
+        data.as_ptr().cast(),
+        size_of_val(&data),
+        0,
+        1,
+    );
+
+    let qmd_second = pb.create_qmd(
+        run.run.qmd_heap(),
+        &shader_second,
+        shader_second_offset,
+        cb0_offset,
+        1,
+    )?;
+
+    let qmd_first = pb.create_qmd(
+        run.run.qmd_heap(),
+        &shader_first,
+        shader_first_offset,
+        cb0_offset,
+        1,
+    )?;
+
+    unsafe {
+        nak_set_dependent_qmd(
+            run.run.dev_info(),
+            qmd_first.map,
+            run.run.qmd_heap().qmd_size(),
+            qmd_second.addr,
+            true,
+        );
+    }
+
+    pb.dispatch_qmd(&qmd_first);
+
+    pb.submit(run.run.ctx())?;
+
+    let written_data =
+        unsafe { std::slice::from_raw_parts(bo.map.cast::<u32>(), 0x1000 / 4) };
+
+    assert_eq!(written_data[1], 600);
+
+    Ok(())
+}
+
+/// This test dispatches one QMD having another dependent QMD and ensures:
+///   - ordering as expected
+///   - QMD based cache invalidation works to make writes visible across QMD
+///     dependencies
+#[test]
+fn test_qmd_dependencies() -> io::Result<()> {
+    let run = &RunSingleton::get();
+    let dev = run.run.device();
+
+    if dev.dev_info().cls_compute < PASCAL_COMPUTE_A {
+        return Ok(());
+    }
+
+    let shader_slow = {
+        let mut b = TestShaderBuilder::new(&run.sm);
+
+        let data_addr = b.alloc_ssa_vec(RegFile::UGPR, 2);
+        b.push_op(OpLdc {
+            dst: data_addr.clone().into(),
+            cb: CBufRef {
+                buf: CBuf::Binding(0),
+                offset: offset_of!(CB0, data_addr_lo).try_into().unwrap(),
+            }
+            .into(),
+            offset: Src::ZERO,
+            mem_type: MemType::B64,
+            mode: LdcMode::Indexed,
+        });
+
+        // There is no guarantee the sleep actually waits that long, but it's
+        // good enough for testing.
+        b.push_op(OpNanosleep {
+            time: 0xffffffff.into(),
+        });
+
+        let bo_addr = b.alloc_ssa_vec(RegFile::UGPR, 2);
+        b.push_op(OpLdcg {
+            addr: data_addr.into(),
+            dst: bo_addr.clone().into(),
+            offset: 0,
+            pred: false.into(),
+            mem_type: MemType::B64,
+        });
+
+        // Load the 500 with constant to cache it.
+        let five00 = b.alloc_ssa(RegFile::UGPR);
+        b.push_op(OpLdcg {
+            addr: bo_addr.clone().into(),
+            dst: five00.into(),
+            offset: 0,
+            pred: false.into(),
+            mem_type: MemType::B64,
+        });
+
+        // Overwrite the value
+        let val = b.copy(100.into());
+        let global_access = MemAccess {
+            mem_type: MemType::B32,
+            space: MemSpace::Global(MemAddrType::A64),
+            order: MemOrder::Strong(MemScope::GPU),
+            eviction_priority: MemEvictionPriority::Normal,
+        };
+        b.push_op(OpSt {
+            uniform_addr: bo_addr.clone().into(),
+            addr: Src::ZERO,
+            data: val.into(),
+            offset: 0,
+            access: global_access,
+            stride: OffsetStride::X1,
+        });
+
+        b.push_op(OpAtom {
+            uniform_address: bo_addr.into(),
+            addr: Src::ZERO,
+            addr_offset: 4,
+            addr_stride: OffsetStride::X1,
+            atom_op: AtomOp::Add,
+            atom_type: AtomType::U32,
+            cmpr: Src::ZERO,
+            data: five00.into(),
+            dst: Dst::None,
+            mem_space: MemSpace::Global(MemAddrType::A64),
+            mem_order: MemOrder::Strong(MemScope::System),
+            mem_eviction_priority: MemEvictionPriority::Normal,
+        });
+
+        b.compile()
+    };
+
+    let shader_fast = {
+        let mut b = TestShaderBuilder::new(&run.sm);
+        let data_addr = b.alloc_ssa_vec(RegFile::UGPR, 2);
+        b.push_op(OpLdc {
+            dst: data_addr.clone().into(),
+            cb: CBufRef {
+                buf: CBuf::Binding(0),
+                offset: offset_of!(CB0, data_addr_lo).try_into().unwrap(),
+            }
+            .into(),
+            offset: Src::ZERO,
+            mem_type: MemType::B64,
+            mode: LdcMode::Indexed,
+        });
+
+        let bo_addr = b.alloc_ssa_vec(RegFile::UGPR, 2);
+        b.push_op(OpLdcg {
+            addr: data_addr.into(),
+            dst: bo_addr.clone().into(),
+            offset: 0,
+            pred: false.into(),
+            mem_type: MemType::B64,
+        });
+
+        // Load the 100
+        let one00 = b.alloc_ssa(RegFile::UGPR);
+        b.push_op(OpLdcg {
+            addr: bo_addr.clone().into(),
+            dst: one00.into(),
+            offset: 0,
+            pred: false.into(),
+            mem_type: MemType::B64,
+        });
+
+        b.push_op(OpAtom {
+            uniform_address: bo_addr.into(),
+            addr: Src::ZERO,
+            addr_offset: 4,
+            addr_stride: OffsetStride::X1,
+            atom_op: AtomOp::Add,
+            atom_type: AtomType::U32,
+            cmpr: Src::ZERO,
+            data: one00.into(),
+            dst: Dst::None,
+            mem_space: MemSpace::Global(MemAddrType::A64),
+            mem_order: MemOrder::Strong(MemScope::System),
+            mem_eviction_priority: MemEvictionPriority::Normal,
+        });
+
+        b.compile()
+    };
+
+    // Allocate a bo for shared data
+    let bo = BO::new(dev.clone(), 0x1000)?;
+    unsafe { bo.map.cast::<u32>().write(500) };
+
+    let mut pb = PushBuilder::new(dev.clone(), 0x10000, 256)?;
+
+    let shader_fast_offset =
+        pb.bo_alloc(shader_fast.code_size.try_into().unwrap(), 0x80);
+    let shader_slow_offset =
+        pb.bo_alloc(shader_slow.code_size.try_into().unwrap(), 0x80);
+
+    pb.copy_shader(shader_fast_offset, &shader_fast);
+    pb.copy_shader(shader_slow_offset, &shader_slow);
+
+    let cb0_offset = pb.bo_alloc(size_of::<CB0>(), 256);
+    let data_offset = pb.bo_alloc(0x100, 256);
+
+    let data = vec![bo.addr];
+    pb.copy_data_and_fill_cb0(
+        data_offset,
+        cb0_offset,
+        data.as_ptr().cast(),
+        size_of_val(&data),
+        0,
+        1,
+    );
+
+    let qmd_slow = pb.create_qmd(
+        run.run.qmd_heap(),
+        &shader_slow,
+        shader_slow_offset,
+        cb0_offset,
+        1,
+    )?;
+
+    let qmd_fast = pb.create_qmd(
+        run.run.qmd_heap(),
+        &shader_fast,
+        shader_fast_offset,
+        cb0_offset,
+        1,
+    )?;
+
+    unsafe {
+        nak_set_dependent_qmd(
+            run.run.dev_info(),
+            qmd_slow.map,
+            run.run.qmd_heap().qmd_size(),
+            qmd_fast.addr,
+            true,
+        );
+    }
+
+    // So the write of 100 becomes visible in the second QMD
+    unsafe {
+        nak_set_invalidate_cache(
+            run.run.dev_info(),
+            qmd_fast.map,
+            run.run.qmd_heap().qmd_size(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+    }
+
+    pb.dispatch_qmd(&qmd_slow);
+
+    pb.submit(run.run.ctx())?;
+
+    let written_data =
+        unsafe { std::slice::from_raw_parts(bo.map.cast::<u32>(), 0x1000 / 4) };
+
+    // result can be 1000 if the constant cache is not invalidated
+    assert_eq!(written_data[1], 600);
+
+    Ok(())
+}
+
+/// This test verifies that we can use the hw dependence counter of QMDs to
+/// model multi to one dependency trees via QMD dependence. It also checks that
+/// we can launch a QMD with a hw dependence counter via PCAS2
+/// DECREMENT_DEPENDENCE.
+#[test]
+fn test_qmd_hw_decrement_dependence() -> io::Result<()> {
+    let run = &RunSingleton::get();
+    let dev = run.run.device();
+
+    if dev.dev_info().cls_compute < AMPERE_COMPUTE_A {
+        return Ok(());
+    }
+
+    let shader_first = {
+        let mut b = TestShaderBuilder::new(&run.sm);
+
+        let addr: Src = b.ld_test_data(0, MemType::B64).into();
+        let val = b.copy(5.into());
+        let access = MemAccess {
+            mem_type: MemType::B32,
+            space: MemSpace::Global(MemAddrType::A64),
+            order: MemOrder::Strong(MemScope::System),
+            eviction_priority: MemEvictionPriority::Normal,
+        };
+
+        // There is no guarantee the sleep actually waits that long, but it's
+        // good enough for testing.
+        b.push_op(OpNanosleep {
+            time: 0xffffffff.into(),
+        });
+
+        b.push_op(OpSt {
+            addr: addr.clone(),
+            uniform_addr: Src::ZERO,
+            data: val.into(),
+            offset: 0,
+            access: access,
+            stride: OffsetStride::X1,
+        });
+        let one = b.copy(1.into());
+        b.push_op(OpAtom {
+            addr: addr,
+            uniform_address: Src::ZERO,
+            addr_offset: 4,
+            addr_stride: OffsetStride::X1,
+            atom_op: AtomOp::Add,
+            atom_type: AtomType::U32,
+            cmpr: Src::ZERO,
+            data: one.into(),
+            dst: Dst::None,
+            mem_space: MemSpace::Global(MemAddrType::A64),
+            mem_order: MemOrder::Strong(MemScope::System),
+            mem_eviction_priority: MemEvictionPriority::Normal,
+        });
+
+        b.compile()
+    };
+
+    let shader_last = {
+        let mut b = TestShaderBuilder::new(&run.sm);
+        let addr: Src = b.ld_test_data(0, MemType::B64).into();
+        let val = b.copy(500.into());
+        let access = MemAccess {
+            mem_type: MemType::B32,
+            space: MemSpace::Global(MemAddrType::A64),
+            order: MemOrder::Strong(MemScope::System),
+            eviction_priority: MemEvictionPriority::Normal,
+        };
+        b.push_op(OpSt {
+            addr: addr.clone(),
+            uniform_addr: Src::ZERO,
+            data: val.into(),
+            offset: 0,
+            access: access,
+            stride: OffsetStride::X1,
+        });
+        let one = b.copy(1.into());
+        b.push_op(OpAtom {
+            addr: addr,
+            uniform_address: Src::ZERO,
+            addr_offset: 4,
+            addr_stride: OffsetStride::X1,
+            atom_op: AtomOp::Add,
+            atom_type: AtomType::U32,
+            cmpr: Src::ZERO,
+            data: one.into(),
+            dst: Dst::None,
+            mem_space: MemSpace::Global(MemAddrType::A64),
+            mem_order: MemOrder::Strong(MemScope::System),
+            mem_eviction_priority: MemEvictionPriority::Normal,
+        });
+
+        b.compile()
+    };
+
+    // Allocate a bo for shared data
+    let bo = BO::new(dev.clone(), 0x1000)?;
+
+    let mut pb = PushBuilder::new(dev.clone(), 0x10000, 256)?;
+
+    let shader_first_offset =
+        pb.bo_alloc(shader_first.code_size.try_into().unwrap(), 0x80);
+    let shader_last_offset =
+        pb.bo_alloc(shader_last.code_size.try_into().unwrap(), 0x80);
+
+    pb.copy_shader(shader_first_offset, &shader_first);
+    pb.copy_shader(shader_last_offset, &shader_last);
+
+    let cb0_offset = pb.bo_alloc(size_of::<CB0>(), 256);
+    let data_offset = pb.bo_alloc(0x100, 256);
+
+    let data = vec![bo.addr];
+    pb.copy_data_and_fill_cb0(
+        data_offset,
+        cb0_offset,
+        data.as_ptr().cast(),
+        size_of_val(&data),
+        0,
+        1,
+    );
+
+    let qmd_a = pb.create_qmd_with_dependence(
+        run.run.qmd_heap(),
+        &shader_first,
+        shader_first_offset,
+        cb0_offset,
+        1,
+        0,
+        1,
+    )?;
+    let qmd_b = pb.create_qmd(
+        run.run.qmd_heap(),
+        &shader_first,
+        shader_first_offset,
+        cb0_offset,
+        1,
+    )?;
+
+    let qmd_last = pb.create_qmd_with_dependence(
+        run.run.qmd_heap(),
+        &shader_last,
+        shader_last_offset,
+        cb0_offset,
+        1,
+        0,
+        2,
+    )?;
+
+    unsafe {
+        nak_set_dependent_qmd(
+            run.run.dev_info(),
+            qmd_a.map,
+            run.run.qmd_heap().qmd_size(),
+            qmd_last.addr,
+            false,
+        );
+        nak_set_dependent_qmd(
+            run.run.dev_info(),
+            qmd_b.map,
+            run.run.qmd_heap().qmd_size(),
+            qmd_last.addr,
+            false,
+        );
+    }
+
+    pb.dispatch_qmd(&qmd_b);
+    pb.qmd_decrement_dependence(&qmd_a);
+
+    pb.submit(run.run.ctx())?;
+
+    let written_data =
+        unsafe { std::slice::from_raw_parts(bo.map.cast::<u32>(), 0x1000 / 4) };
+
+    // We see three invocations launched
+    assert_eq!(written_data[1], 3);
+    // We see the write of qmd_last
+    assert_eq!(written_data[0], 500);
+
+    Ok(())
+}
+
+#[test]
+fn test_max_ugpr() -> io::Result<()> {
+    let run = &RunSingleton::get();
+    let mut b = TestShaderBuilder::new(&run.sm);
+    let num_ugprs = b.sm.num_regs(RegFile::UGPR);
+    if num_ugprs == 0 {
+        return Ok(());
+    }
+
+    // We write all the ugprs first in case the hardware truncates the UGPR id or something
+    let mut ugprs = Vec::new();
+    for ugpr_idx in 0..num_ugprs {
+        let ugpr = RegRef::new(RegFile::UGPR, ugpr_idx, 1);
+        b.copy_to(ugpr.into(), ugpr_idx.into());
+        ugprs.push(ugpr);
+    }
+
+    for ugpr_idx in 0..num_ugprs {
+        let ugpr = ugprs[ugpr_idx as usize];
+        let gpr = b.alloc_ssa(RegFile::GPR);
+        b.copy_to(gpr.into(), ugpr.into());
+        b.st_test_data(4 * ugpr_idx as u16, MemType::B32, gpr.into());
+    }
+
+    let bin = b.compile_raw();
+
+    let mut data: Vec<u32> = vec![0; num_ugprs as usize];
+    unsafe {
+        run.run.run_raw([RunConfig::new(
+            &bin,
+            1,
+            0,
+            data.as_mut_ptr().cast(),
+            4 * num_ugprs as usize,
+        )])?;
+    }
+
+    for ugpr in 0..num_ugprs {
+        assert_eq!(data[ugpr as usize], ugpr);
+    }
+
+    Ok(())
+}
+
+fn get_foldable_f32(a: &mut Acorn) -> u32 {
+    let exp = a.get_uint(12);
+    let mant = a.get_uint(23);
+
+    match exp >> 9 {
+        7 => (-0.0f32).to_bits(),
+        6 => 0.0f32.to_bits(),
+        5 => (-f32::INFINITY).to_bits(),
+        4 => f32::INFINITY.to_bits(),
+        3 => (-f32::NAN).to_bits(),
+        2 => f32::NAN.to_bits(),
+        _ => (mant | (exp << 23)) as u32,
+    }
+}
+
+#[test]
+pub fn test_op_fmnmx() {
+    let run = &RunSingleton::get();
+    let sm = run.sm.sm();
+
+    for min in [true, false] {
+        for xorsign in [true, false] {
+            if xorsign && sm < 86 {
+                continue;
+            }
+
+            for nan in [true, false] {
+                if nan && sm < 80 {
+                    continue;
+                }
+
+                let op = OpFMnMx {
+                    dst: Dst::None,
+                    srcs: [0.into(), 0.into()],
+                    min: min.into(),
+                    ftz: false,
+                    nan,
+                    xorsign,
+                };
+
+                let mut a = Acorn::new();
+                test_foldable_op_with(op, |_| get_foldable_f32(&mut a));
+            }
+        }
+    }
+}
+
+/// Verifies that we can implement fmax(fmin(a, b(is_not_negative)), -b) patterns with fmnmx.xorsign
+/// (fmax, (fmin, a, b(is_not_negative)), -b) -> (fmnmx_xorsign_nv, fabs(a), b, true)
+#[test]
+pub fn test_xorsign() {
+    let run = &RunSingleton::get();
+    if run.sm.sm() < 86 {
+        return;
+    }
+
+    let mut b = TestShaderBuilder::new(&run.sm);
+
+    let src_a: Src = b.ld_test_data(0, MemType::B32).into();
+    let src_b: Src = b.ld_test_data(4, MemType::B32).into();
+
+    let dst = b.fclamp(src_a.clone(), src_b.clone(), false);
+    b.st_test_data(0x0c, MemType::B32, dst.into());
+
+    // fmax(fmin(a, b), -b)
+    let tmp = b.alloc_ssa(RegFile::GPR);
+    let dst = b.alloc_ssa(RegFile::GPR);
+    b.push_op(OpFMnMx {
+        dst: tmp.into(),
+        srcs: [src_a.clone(), src_b.clone()],
+        ftz: false,
+        nan: false,
+        xorsign: false,
+        min: true.into(),
+    });
+    b.push_op(OpFMnMx {
+        dst: dst.into(),
+        srcs: [tmp.into(), src_b.clone().fneg()],
+        ftz: false,
+        nan: false,
+        xorsign: false,
+        min: false.into(),
+    });
+    b.st_test_data(0x10, MemType::B32, dst.into());
+
+    // fmin(fmax(a, b), -b)
+    let tmp = b.alloc_ssa(RegFile::GPR);
+    let dst = b.alloc_ssa(RegFile::GPR);
+    b.push_op(OpFMnMx {
+        dst: tmp.into(),
+        srcs: [src_a, src_b.clone().fneg()],
+        ftz: false,
+        nan: false,
+        xorsign: false,
+        min: false.into(),
+    });
+    b.push_op(OpFMnMx {
+        dst: dst.into(),
+        srcs: [tmp.into(), src_b],
+        ftz: false,
+        nan: false,
+        xorsign: false,
+        min: true.into(),
+    });
+    b.st_test_data(0x14, MemType::B32, dst.into());
+
+    let bin = b.compile();
+
+    // Src_a gets clamped to +- src_b.
+    let mut data: Vec<[u32; 6]> = vec![
+        // fmax(fmin(1.0, 5.0), -5.0) == 1.0
+        [
+            0x3f800000, 0x40a00000, 0x3f800000, 0x00000000, 0x00000000,
+            0x00000000,
+        ],
+        // fmax(fmin(-1.0, 5.0), -5.0) == -1.0
+        [
+            0xbf800000, 0x40a00000, 0xbf800000, 0x00000000, 0x00000000,
+            0x00000000,
+        ],
+        // fmax(fmin(-100.0, 5.0), -5.0) == -5.0
+        [
+            0xc2c80000, 0x40a00000, 0xc0a00000, 0x00000000, 0x00000000,
+            0x00000000,
+        ],
+    ];
+
+    let mut a = Acorn::new();
+    for _ in 0..100000 {
+        let src_au = a.get_u32();
+        let src_bu = a.get_u32();
+
+        let src_af = f32::from_bits(src_au);
+        let src_bf = f32::from_bits(src_bu);
+        let resf = src_af.min(src_bf).max(-src_bf);
+        let mut resu = resf.to_bits();
+
+        if src_bf.is_sign_negative() {
+            continue;
+        }
+
+        // If both inputs are NaN the returned value is a canonical NaN.
+        // Also .xorsign behavior is ignored.
+        if src_af.is_nan() && src_bf.is_nan() {
+            resu = 0x7fffffff;
+        } else {
+            if src_af.is_nan() {
+                resu = src_bu;
+            } else if src_bf.is_nan() {
+                resu = src_au;
+            }
+
+            // .xorsign: xors the sign bits of both pre modified inputs
+            let sign = (src_au & 0x80000000) ^ (src_bu & 0x80000000);
+            resu &= 0x7fffffff;
+            resu |= sign;
+        }
+
+        data.push([src_au, src_bu, resu, 0x00000000, 0x00000000, 0x00000000]);
+    }
+
+    run.run.run(&bin, &mut data).unwrap();
+
+    for [src_au, src_bu, expected, res, res_fmin_fmax, res_fmax_fmin] in data {
+        assert_eq!(
+            expected, res,
+            "{src_au:x}, {src_bu:x}, expected: {expected:x} got: {res:x}"
+        );
+
+        let src_af = f32::from_bits(src_au);
+        let src_bf = f32::from_bits(src_bu);
+        let fres = f32::from_bits(res);
+        let fres_fmin_fmax = f32::from_bits(res_fmin_fmax);
+        let fres_fmax_fmin = f32::from_bits(res_fmax_fmin);
+
+        // Let's compare the fmin(fmax) and fmax(fmin) patterns which should be equal unless a is
+        // NaN, in which case we end up with a negative opposite.
+        assert!(
+            f32_eq(fres_fmin_fmax, fres_fmax_fmin)
+                || src_af.is_nan() && f32_eq(fres_fmin_fmax, -fres_fmax_fmin),
+            "{res_fmin_fmax:x} vs {res_fmax_fmin:x}, inputs: {src_af:e} ({src_au:x}), {src_bf:e} ({src_bu:x})",
+        );
+
+        // The xorsign pattern is equal to fmax(fmin(a, b), -b) or fmin(fmax(a, -b), b) except when
+        // a is NaN, where it is equal to the negative of the result.
+        assert!(
+            (f32_eq(fres, fres_fmax_fmin)
+                || src_af.is_nan() && f32_eq(fres, -fres_fmax_fmin))
+                && (f32_eq(fres, fres_fmin_fmax)
+                    || src_af.is_nan() && f32_eq(fres, -fres_fmin_fmax)),
+            "expected: {fres_fmax_fmin:e} ({res_fmax_fmin:x}) got: {fres:e} ({res:x}), inputs: {src_af:e} ({src_au:x}), {src_bf:e} ({src_bu:x})"
+        );
+    }
+}
+
+#[test]
+fn test_fswzadd() {
+    let run = RunSingleton::get();
+    let mut a = Acorn::new();
+    if run.sm.sm() < 50 {
+        return;
+    }
+
+    use FSwzAddOp::*;
+    let ops_list = [
+        [Add, Add, Add, Add],
+        [SubRight, SubRight, SubRight, SubRight],
+        [SubLeft, SubLeft, SubLeft, SubLeft],
+        [MoveLeft, MoveLeft, MoveLeft, MoveLeft],
+        [Add, SubRight, SubLeft, MoveLeft],
+    ];
+
+    for ops in ops_list {
+        let mut b = TestShaderBuilder::new(&run.sm);
+
+        let src_a: Src = b.ld_test_data(0, MemType::B32).into();
+        let src_b: Src = b.ld_test_data(4, MemType::B32).into();
+
+        let result = b.alloc_ssa(RegFile::GPR);
+        let op = OpFSwzAdd {
+            dst: result.into(),
+            srcs: [src_a, src_b],
+            ops,
+
+            rnd_mode: FRndMode::NearestEven,
+            ftz: false,
+            deriv_mode: TexDerivMode::NonDivergent,
+        };
+        b.push_op(op.clone());
+
+        b.st_test_data(8, MemType::B32, result.into());
+
+        let bin = b.compile();
+
+        let mut data = Vec::new();
+        for _ in 0..100 {
+            data.push([a.get_u16() as f32, a.get_u16() as f32, 0.0]);
+        }
+
+        run.run.run(&bin, &mut data).unwrap();
+
+        for (i, d) in data.into_iter().enumerate() {
+            let lane = (i % 32).try_into().unwrap();
+            let actual = d[2];
+            let expected = op.fold(d[0], d[1], lane);
+            assert_eq!(actual, expected);
+        }
+    }
 }

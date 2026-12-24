@@ -47,6 +47,32 @@ def test_number_type_info_is_equal_ignoring_sign_no_opposite():
     assert info.is_equal_ignoring_sign("UNORM") is False
 
 
+def test_each_table_slot_has_one_entry():
+    formats = _terascale_formats.u_format_parse.parse(
+        os.path.join(_format_dir, "u_format.yaml")
+    )
+    host_order = [fmt.name for fmt in _terascale_formats.table_formats(formats, False)]
+    fixed_le = [fmt.name for fmt in _terascale_formats.table_formats(formats, True)]
+    assert fixed_le
+    # A little-endian host resolves each fixed name to its host-order slot.
+    assert len(host_order) == len({name.removesuffix("_LE") for name in host_order})
+    assert {name.removesuffix("_LE") for name in fixed_le} <= set(host_order)
+    # A big-endian host owns one slot per name across both sections.
+    assert len(host_order + fixed_le) == len(formats)
+
+
+def test_generated_table_defines_the_endian_macro(capsys, monkeypatch):
+    # An undefined macro reads as zero in #if and drops the section in silence.
+    monkeypatch.setattr(
+        sys, "argv", [_module_path, os.path.join(_format_dir, "u_format.yaml")]
+    )
+    _terascale_formats.main()
+    lines = capsys.readouterr().out.splitlines()
+    assert lines.index('#include "util/u_endian.h"') < lines.index(
+        "#if UTIL_ARCH_BIG_ENDIAN"
+    )
+
+
 if __name__ == "__main__":
     import pytest
 

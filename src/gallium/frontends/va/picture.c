@@ -37,53 +37,6 @@
 
 #include "va_private.h"
 
-void
-vlVaSetSurfaceContext(vlVaDriver *drv, vlVaSurface *surf, vlVaContext *context)
-{
-   if (surf->ctx == context)
-      return;
-
-   if (surf->ctx) {
-      assert(_mesa_set_search(surf->ctx->surfaces, surf));
-      _mesa_set_remove_key(surf->ctx->surfaces, surf);
-
-      /* Only drivers supporting PIPE_VIDEO_ENTRYPOINT_PROCESSING will create
-       * decoder for postproc context and thus be able to wait on and destroy
-       * the surface fence. On other drivers we need to destroy the fence here
-       * otherwise vaQuerySurfaceStatus/vaSyncSurface will fail and we'll also
-       * potentially leak the fence.
-       */
-      if (surf->fence && !context->decoder &&
-          context->templat.entrypoint == PIPE_VIDEO_ENTRYPOINT_PROCESSING &&
-          surf->ctx->decoder && surf->ctx->decoder->destroy_fence &&
-          !drv->pipe->screen->get_video_param(drv->pipe->screen,
-                                              PIPE_VIDEO_PROFILE_UNKNOWN,
-                                              PIPE_VIDEO_ENTRYPOINT_PROCESSING,
-                                              PIPE_VIDEO_CAP_SUPPORTED)) {
-         surf->ctx->decoder->destroy_fence(surf->ctx->decoder, surf->fence);
-         surf->fence = NULL;
-      }
-   }
-
-   surf->ctx = context;
-   _mesa_set_add(surf->ctx->surfaces, surf);
-}
-
-static void
-vlVaSetBufferContext(vlVaDriver *drv, vlVaBuffer *buf, vlVaContext *context)
-{
-   if (buf->ctx == context)
-      return;
-
-   if (buf->ctx) {
-      assert(_mesa_set_search(buf->ctx->buffers, buf));
-      _mesa_set_remove_key(buf->ctx->buffers, buf);
-   }
-
-   buf->ctx = context;
-   _mesa_set_add(buf->ctx->buffers, buf);
-}
-
 VAStatus
 vlVaBeginPicture(VADriverContextP ctx, VAContextID context_id, VASurfaceID render_target)
 {
@@ -99,8 +52,8 @@ vlVaBeginPicture(VADriverContextP ctx, VAContextID context_id, VASurfaceID rende
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
    mtx_lock(&drv->mutex);
-   context = handle_table_get(drv->htab, context_id);
-   if (!context) {
+   context = vlVaLookupContext(drv, context_id);
+   if (!context || context->lost) {
       mtx_unlock(&drv->mutex);
       return VA_STATUS_ERROR_INVALID_CONTEXT;
    }
@@ -110,7 +63,7 @@ vlVaBeginPicture(VADriverContextP ctx, VAContextID context_id, VASurfaceID rende
       context->desc.mpeg12.non_intra_matrix = NULL;
    }
 
-   surf = handle_table_get(drv->htab, render_target);
+   surf = vlVaLookupSurface(drv, render_target);
    vlVaGetSurfaceBuffer(drv, surf);
    if (!surf || !surf->buffer) {
       mtx_unlock(&drv->mutex);
@@ -122,27 +75,17 @@ vlVaBeginPicture(VADriverContextP ctx, VAContextID context_id, VASurfaceID rende
       surf->coded_buf = NULL;
    }
 
-   /* Encode only reads from the surface and doesn't set surface fence. */
-   if (context->templat.entrypoint != PIPE_VIDEO_ENTRYPOINT_ENCODE)
-      vlVaSetSurfaceContext(drv, surf, context);
-
    context->target_id = render_target;
    context->target = surf->buffer;
 
    if (context->templat.entrypoint != PIPE_VIDEO_ENTRYPOINT_ENCODE)
       context->needs_begin_frame = true;
 
-   if (!context->decoder) {
-      mtx_unlock(&drv->mutex);
-      return VA_STATUS_SUCCESS;
-   }
-
    /* meta data and seis are per picture basis, it needs to be
     * cleared before rendering the picture. */
-   if (context->decoder->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE) {
+   if (context->templat.entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE) {
       switch (u_reduce_video_profile(context->templat.profile)) {
          case PIPE_VIDEO_FORMAT_AV1:
-            context->desc.av1enc.metadata_flags.value = 0;
             context->desc.av1enc.roi.num = 0;
             context->desc.av1enc.intra_refresh.mode = INTRA_REFRESH_MODE_NONE;
             break;
@@ -171,7 +114,7 @@ void
 vlVaGetReferenceFrame(vlVaDriver *drv, VASurfaceID surface_id,
                       struct pipe_video_buffer **ref_frame)
 {
-   vlVaSurface *surf = handle_table_get(drv->htab, surface_id);
+   vlVaSurface *surf = vlVaLookupSurface(drv, surface_id);
    if (surf)
       *ref_frame = vlVaGetSurfaceBuffer(drv, surf);
    else
@@ -195,8 +138,8 @@ vlVaRenderPicture(VADriverContextP ctx, VAContextID context_id, VABufferID *buff
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
    mtx_lock(&drv->mutex);
-   context = handle_table_get(drv->htab, context_id);
-   if (!context) {
+   context = vlVaLookupContext(drv, context_id);
+   if (!context || context->lost) {
       mtx_unlock(&drv->mutex);
       return VA_STATUS_ERROR_INVALID_CONTEXT;
    }
@@ -207,7 +150,7 @@ vlVaRenderPicture(VADriverContextP ctx, VAContextID context_id, VABufferID *buff
    }
 
    for (i = 0; i < num_buffers && vaStatus == VA_STATUS_SUCCESS; ++i) {
-      vlVaBuffer *buf = handle_table_get(drv->htab, buffers[i]);
+      vlVaBuffer *buf = vlVaLookupBuffer(drv, buffers[i]);
       if (!buf) {
          mtx_unlock(&drv->mutex);
          return VA_STATUS_ERROR_INVALID_BUFFER;
@@ -293,6 +236,7 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
    bool apply_av1_fg = false;
    struct pipe_video_buffer **out_target;
    int output_id;
+   VAStatus ret = VA_STATUS_SUCCESS;
 
    if (!ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
@@ -302,8 +246,8 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
    mtx_lock(&drv->mutex);
-   context = handle_table_get(drv->htab, context_id);
-   if (!context) {
+   context = vlVaLookupContext(drv, context_id);
+   if (!context || !context->decoder || context->lost) {
       mtx_unlock(&drv->mutex);
       return VA_STATUS_ERROR_INVALID_CONTEXT;
    }
@@ -316,17 +260,6 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
    output_id = context->target_id;
    context->target_id = 0;
 
-   if (!context->decoder) {
-      if (context->templat.profile != PIPE_VIDEO_PROFILE_UNKNOWN) {
-         mtx_unlock(&drv->mutex);
-         return VA_STATUS_ERROR_INVALID_CONTEXT;
-      }
-
-      /* VPP */
-      mtx_unlock(&drv->mutex);
-      return VA_STATUS_SUCCESS;
-   }
-
    if (context->needs_begin_frame) {
       mtx_unlock(&drv->mutex);
       return VA_STATUS_ERROR_OPERATION_FAILED;
@@ -335,17 +268,19 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
    out_target = &context->target;
    apply_av1_fg = vlVaQueryApplyFilmGrainAV1(context, &output_id, &out_target);
 
-   surf = handle_table_get(drv->htab, output_id);
+   surf = vlVaLookupSurface(drv, output_id);
    vlVaGetSurfaceBuffer(drv, surf);
    if (!surf || !surf->buffer) {
       mtx_unlock(&drv->mutex);
       return VA_STATUS_ERROR_INVALID_SURFACE;
    }
 
-   if (apply_av1_fg) {
-      vlVaSetSurfaceContext(drv, surf, context);
+   surf->entrypoint = context->decoder->entrypoint;
+   if (context->decoder->destroy_fence)
+      pipe_video_codec_reference(&surf->codec, context->decoder);
+
+   if (apply_av1_fg)
       *out_target = surf->buffer;
-   }
 
    if ((bool)(surf->templat.bind & PIPE_BIND_PROTECTED) != context->desc.base.protected_playback) {
       mtx_unlock(&drv->mutex);
@@ -361,7 +296,7 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
       if (coded_buf->coded_surf)
          coded_buf->coded_surf->coded_buf = NULL;
       vlVaGetBufferFeedback(coded_buf);
-      vlVaSetBufferContext(drv, coded_buf, context);
+      pipe_video_codec_reference(&coded_buf->codec, context->decoder);
 
       int driver_metadata_support = drv->pipe->screen->get_video_param(drv->pipe->screen,
                                                                        context->decoder->profile,
@@ -378,12 +313,9 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
       if (context->proc.dst_surface) {
          if (!context->decoder->process_frame ||
              context->decoder->process_frame(context->decoder, context->target, &context->proc.vpp) != 0) {
-            VAStatus ret =
-               vlVaPostProc(drv, NULL, context->target, context->proc.vpp.dst, &context->proc.vpp);
-            if (ret != VA_STATUS_SUCCESS) {
-               mtx_unlock(&drv->mutex);
-               return ret;
-            }
+            ret = vlVaPostProc(drv, NULL, context->target, context->proc.vpp.dst, &context->proc.vpp);
+            if (ret != VA_STATUS_SUCCESS)
+               goto out;
          }
          context->target = context->proc.vpp.dst;
       }
@@ -400,12 +332,15 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
       context->desc.base.out_pipe_fence = &surf->pipe_fence;
    }
 
-   if (!drv->pipe->screen->is_video_format_supported(drv->pipe->screen,
+   /* This only checks the hw processor supported formats, but for procssing
+    * we also have a shader fallback which may support different formats. */
+   if (context->decoder->entrypoint != PIPE_VIDEO_ENTRYPOINT_PROCESSING &&
+       !drv->pipe->screen->is_video_format_supported(drv->pipe->screen,
                                                      context->target->buffer_format,
                                                      context->decoder->profile,
                                                      context->decoder->entrypoint)) {
-      mtx_unlock(&drv->mutex);
-      return VA_STATUS_ERROR_INVALID_SURFACE;
+      ret = VA_STATUS_ERROR_INVALID_SURFACE;
+      goto out;
    }
 
    /* when there are external handles, we can't set PIPE_FLUSH_ASYNC */
@@ -413,8 +348,8 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
       context->desc.base.flush_flags = drv->has_external_handles ? 0 : PIPE_FLUSH_ASYNC;
 
    if (context->decoder->end_frame(context->decoder, context->target, &context->desc.base) != 0) {
-      mtx_unlock(&drv->mutex);
-      return VA_STATUS_ERROR_OPERATION_FAILED;
+      ret = VA_STATUS_ERROR_OPERATION_FAILED;
+      goto out;
    }
 
    if (drv->pipe->screen->get_video_param(drv->pipe->screen,
@@ -428,12 +363,9 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
       if (context->proc.dst_surface) {
          if (!context->decoder->process_frame ||
              context->decoder->process_frame(context->decoder, context->target, &context->proc.vpp) != 0) {
-            VAStatus ret =
-               vlVaPostProc(drv, NULL, context->target, context->proc.vpp.dst, &context->proc.vpp);
-            if (ret != VA_STATUS_SUCCESS) {
-               mtx_unlock(&drv->mutex);
-               return ret;
-            }
+            ret = vlVaPostProc(drv, NULL, context->target, context->proc.vpp.dst, &context->proc.vpp);
+            if (ret != VA_STATUS_SUCCESS)
+               goto out;
          }
       }
    } else if (context->decoder->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE) {
@@ -456,8 +388,13 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
       }
    }
 
+out:
+   if (drv->reset_status != PIPE_NO_RESET) {
+      vlVaHandleDeviceReset(drv);
+      ret = VA_STATUS_ERROR_INVALID_CONTEXT;
+   }
    mtx_unlock(&drv->mutex);
-   return VA_STATUS_SUCCESS;
+   return ret;
 }
 
 void

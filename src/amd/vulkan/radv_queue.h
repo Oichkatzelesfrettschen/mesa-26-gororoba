@@ -26,6 +26,7 @@ struct radv_queue_ring_info {
    uint32_t compute_scratch_waves;
    uint32_t esgs_ring_size;
    uint32_t gsvs_ring_size;
+   uint32_t task_payload_entry_size;
    bool tess_rings;
    bool task_rings;
    bool mesh_scratch_ring;
@@ -33,6 +34,7 @@ struct radv_queue_ring_info {
    bool gds;
    bool gds_oa;
    bool sample_positions;
+   bool dgc_eiv2;
 };
 
 enum radv_queue_family {
@@ -62,6 +64,7 @@ struct radv_queue_state {
    struct radeon_winsys_bo *ge_rings_bo;
    struct radeon_winsys_bo *gds_bo;
    struct radeon_winsys_bo *gds_oa_bo;
+   struct radeon_winsys_bo *dgc_eiv2_bo;
 
    struct radv_cmd_stream *initial_preamble_cs;
    struct radv_cmd_stream *initial_full_flush_preamble_cs;
@@ -103,9 +106,19 @@ radv_queue_device(const struct radv_queue *queue)
    return (struct radv_device *)queue->vk.base.device;
 }
 
-int radv_queue_init(struct radv_device *device, struct radv_queue *queue, int idx,
-                    const VkDeviceQueueCreateInfo *create_info,
-                    const VkDeviceQueueGlobalPriorityCreateInfo *global_priority);
+#define radv_queue_set_lost(queue, ...)                                                                                \
+   (radv_queue_handle_fault_state((queue)), vk_queue_set_lost(&(queue)->vk, __VA_ARGS__))
+
+void radv_queue_handle_fault_state(struct radv_queue *queue);
+
+VkResult radv_queue_init(struct radv_device *device, struct radv_queue *queue, int idx,
+                         const VkDeviceQueueCreateInfo *create_info,
+                         const VkDeviceQueueGlobalPriorityCreateInfo *global_priority);
+
+VkResult radv_queue_init_emulated(struct radv_device *device, struct radv_queue *queue, int idx,
+                                  const VkDeviceQueueCreateInfo *create_info,
+                                  const VkDeviceQueueGlobalPriorityCreateInfo *global_priority,
+                                  struct radv_queue *real_queue);
 
 void radv_queue_finish(struct radv_queue *queue);
 
