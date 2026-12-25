@@ -546,8 +546,10 @@ The ccache and distcc chains need the versioned names `clang-N` and
 `clang++-N`, because a volunteer must run the same compiler major as the
 client.  Arch-based hosts install `clang-N` but no `clang++-N`.  Use
 `COMPILER_CHAIN=direct` there: it accepts an unversioned tool when the tool
-reports the selected LLVM major.  The direct chain runs local compiles without
-ccache or distcc, so each clean build compiles every file again.
+reports the selected LLVM major.  The ccache and distcc chains trust the
+suffix and do not check the reported major, so a `clang-22` link to Clang 23
+passes there.  The direct chain runs local compiles without ccache or distcc,
+so each clean build compiles every file again.
 
 ```bash
 make -C build-infra configure \
