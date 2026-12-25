@@ -172,7 +172,7 @@ if with_gbm and with_dri2
   subdir('gbm/backends/dri')
 endif
 
-if with_tests and with_gallium_r300 and with_opengl and with_gles2 and with_egl and with_tools.contains('drm-shim')
+if with_tests and with_gallium_r300 and with_opengl and with_gles2 and with_egl and with_dri and with_tools.contains('drm-shim')
   subdir('gallium/drivers/r300/tests')
 endif
 
