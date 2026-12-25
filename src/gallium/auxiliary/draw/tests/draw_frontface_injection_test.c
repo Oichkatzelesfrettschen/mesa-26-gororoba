@@ -62,6 +62,7 @@ struct capture_stage {
    bool have_face;
    bool sprite_aliases_face;
    bool stride_holds_outputs;
+   uintptr_t last_point;
    float face[MAX_CAPTURED_VERTS];
    float generic[MAX_CAPTURED_VERTS];
    float sprite_sum;
@@ -80,13 +81,15 @@ capture(struct draw_stage *stage, struct prim_header *header, unsigned nr)
    if (face >= 0 && face == sprite)
       cap->sprite_aliases_face = true;
 
-   if (nr == 2) {
-      const size_t distance =
-         llabs((long long)((intptr_t)header->v[1] - (intptr_t)header->v[0]));
+   /* A point reaches this stage in the vertex buffer of the middle end; the
+    * flat-shade stage copies lines and triangles into roomier storage. */
+   if (nr == 1) {
+      const uintptr_t vertex = (uintptr_t)header->v[0];
       const size_t needed = sizeof(struct vertex_header) +
          draw_total_vs_outputs(draw) * 4 * sizeof(float);
-      if (distance < needed)
+      if (cap->last_point && vertex - cap->last_point < needed)
          cap->stride_holds_outputs = false;
+      cap->last_point = vertex;
    }
 
    for (unsigned i = 0; i < nr && cap->num_verts < MAX_CAPTURED_VERTS; i++) {
@@ -217,6 +220,7 @@ run_draw(struct draw_context *draw, struct capture_stage *cap,
    cap->have_face = false;
    cap->sprite_aliases_face = false;
    cap->stride_holds_outputs = true;
+   cap->last_point = 0;
    cap->sprite_sum = 0.0f;
    draw_vbo(draw, &info, 0, NULL, &range, 1, 0);
    draw_flush(draw);
@@ -313,16 +317,16 @@ run_cases(struct draw_context *draw)
          draw_need_pipeline(draw, &rast, MESA_PRIM_LINES),
          "points and lines take the pipeline for a face reader");
 
-   run_draw(draw, &cap, MESA_PRIM_LINES, 0, 6);
-   CHECK(all_verts(&cap, 6, 0.0f), "lines arrive front-facing");
+   run_draw(draw, &cap, MESA_PRIM_POINTS, 0, 6);
+   CHECK(all_verts(&cap, 6, 0.0f), "points arrive front-facing");
    CHECK(cap.stride_holds_outputs,
          "the first draw sizes its vertices for the face");
 
+   run_draw(draw, &cap, MESA_PRIM_LINES, 0, 6);
+   CHECK(all_verts(&cap, 6, 0.0f), "lines arrive front-facing");
+
    run_draw(draw, &cap, MESA_PRIM_LINE_STRIP, 0, 3);
    CHECK(all_verts(&cap, 4, 0.0f), "a line strip arrives front-facing");
-
-   run_draw(draw, &cap, MESA_PRIM_POINTS, 0, 6);
-   CHECK(all_verts(&cap, 6, 0.0f), "points arrive front-facing");
 
    run_draw(draw, &cap, MESA_PRIM_TRIANGLES, 0, 3);
    CHECK(all_verts(&cap, 3, 0.0f), "a front-facing triangle keeps its face");
