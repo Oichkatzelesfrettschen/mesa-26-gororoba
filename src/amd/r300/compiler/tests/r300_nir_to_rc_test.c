@@ -638,6 +638,18 @@ case_npot_cube_gradients_select_the_unpadded_level(void)
                   "cube face %c%c: the interior edge clamp keeps the 3x3 level",
                   negative ? '-' : '+', "XYZ"[major]);
          check_npot_cube_gradient_level(dir, oblique, true, name);
+
+         /* Every corner of the face, where the clamp moves zero, one or two
+          * minor coordinates. */
+         for (unsigned corner = 0; corner < 4; corner++) {
+            dir[s] = corner & 1 ? -1.9 : 1.9;
+            dir[t] = corner & 2 ? -1.8 : 1.8;
+            snprintf(name, sizeof(name),
+                     "cube face %c%c: the edge clamp at corner %u keeps the "
+                     "3x3 level",
+                     negative ? '-' : '+', "XYZ"[major], corner);
+            check_npot_cube_gradient_level(dir, oblique, true, name);
+         }
       }
    }
 }

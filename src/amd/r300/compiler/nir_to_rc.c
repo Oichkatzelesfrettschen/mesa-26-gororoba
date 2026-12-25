@@ -1975,8 +1975,7 @@ ntr_lower_backend_tex_cube(nir_builder *b, nir_def *coord, nir_def *factor,
    nir_def *lowered = nir_fadd(b, nir_fmul(b, xyz, scale),
                               nir_fmul(b, basis, offset));
 
-   /* The edge clamp below leaves the gradients alone: the level comes from the
-    * logical footprint, and the clamp only moves the sample position. */
+   nir_def *major_grads[2] = {NULL, NULL};
    for (unsigned i = 0; i < 2; i++) {
       if (!grads[i])
          continue;
@@ -1987,6 +1986,7 @@ ntr_lower_backend_tex_cube(nir_builder *b, nir_def *coord, nir_def *factor,
          nir_fcsel_ge(b, face_x, nir_channel(b, signed_grad, 0),
                       nir_fcsel_ge(b, face_y, nir_channel(b, signed_grad, 1),
                                    nir_channel(b, signed_grad, 2)));
+      major_grads[i] = major_grad;
       nir_def *grad_offset =
          nir_fmul(b, major_grad, nir_fsub(b, one, scale));
       grads[i] = nir_fadd(b, nir_fmul(b, grad, scale),
@@ -2010,8 +2010,21 @@ ntr_lower_backend_tex_cube(nir_builder *b, nir_def *coord, nir_def *factor,
                               nir_channel(b, oriented, 2)));
          *edge_delta = nir_fsub(b, min_oriented, edge);
       }
-      oriented = nir_fmax(b, oriented, edge);
-      lowered = nir_fmul(b, basis, oriented);
+      nir_def *clamped = nir_fmax(b, oriented, edge);
+
+      /* The face-local gradient is (dc * M - c * dM) / M^2.  The clamp moves
+       * the minor coordinate c, so dc grows by the shift times dM / M, and the
+       * level stays that of the logical footprint. */
+      for (unsigned i = 0; i < 2; i++) {
+         if (!grads[i])
+            continue;
+
+         nir_def *shift = nir_fsub(b, clamped, oriented);
+         nir_def *ratio = nir_fmul(b, major_grads[i], nir_frcp(b, major));
+         grads[i] = nir_fadd(b, grads[i],
+                             nir_fmul(b, basis, nir_fmul(b, shift, ratio)));
+      }
+      lowered = nir_fmul(b, basis, clamped);
    }
 
    return ntr_tex_coord_replace_xyz(b, coord, lowered);
