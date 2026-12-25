@@ -12,6 +12,7 @@
 
 #include "terakan_command_buffer.h"
 #include "terakan_buffer.h"
+#include "terakan_compute_resource.h"
 #include "terakan_barrier.h"
 #include "terakan_push_constants.h"
 #include "terakan_device.h"
@@ -120,9 +121,7 @@
 #endif
 
 
-/* ===================================================================
- *  CONTEXT MULTIPLEXER — Single-Ring Compute on TeraScale 1/2/3
- * ===================================================================
+/*  CONTEXT MULTIPLEXER — Single-Ring Compute on TeraScale 1/2/3
  *
  * EVERY TeraScale generation under the Linux radeon kernel runs compute
  * on the shared GFX ring:
@@ -907,6 +906,13 @@ terakan_compute_multiplex_end(
 static_assert(R600_IMAGE_REAL_RESOURCE_OFFSET - R600_IMAGE_IMMED_RESOURCE_OFFSET >=
                  TERAKAN_MAX_COMPUTE_STORAGE_IMAGES,
               "IMMED/REAL compute storage image slot windows must not overlap");
+/* The per-stage limits of terakan_instance.c keep every binding below those
+ * windows.  A sampled image takes two slots, for the gather-safe sibling. */
+static_assert(TERAKAN_SAMPLER_HW_COUNT_PER_STAGE + TERAKAN_RESOURCE_RANGE_MUTABLE_BASE +
+                    2 * TERAKAN_MAX_GATHER_SAFE_SAMPLED_IMAGES + TERAKAN_KCACHE_MAX_UNIFORM_BUFFERS +
+                    TERAKAN_COLOR_HW_RTV_AND_UAV_COUNT <=
+                 R600_IMAGE_IMMED_RESOURCE_OFFSET,
+              "compute bindings must not reach the storage image slot windows");
 
 /* Emit the KCACHE constant buffer setup for compute.
  *
@@ -1247,9 +1253,22 @@ terakan_emit_compute_resources(struct terakan_gfx_command_writer *command_writer
     *    shader-emitted BUFFER_ID to form the physical SQ fetch constant slot. */
    for (uint32_t n = 0; n < res_count; ++n) {
       uint32_t const idx = res_idxs[n];
-      /* Image UAVs do not participate in the VFETCH path; their
-       * reads go through the SQ_TEX_RESOURCE descriptor emitted at
-       * CS+168+m by the image-UAV branch below.  Skip the buffer
+      /* Texture fetches and image size queries read the texture descriptor
+       * at the resource index of the binding, for storage images too. */
+      if (terakan_resource_descriptor_is_texture(state->resource_descriptors.fs[idx])) {
+         uint32_t const texture_bo_ref = terakan_bo_reference_writer_add_reference(
+            &command_writer->base.bo_reference_writer, state->resource_bos.fs[idx], true, false,
+            TERAKAN_BO_PRIORITY_SHADER_READ_IMAGE);
+         uint32_t *texture_packet = terakan_gfx_command_writer_emit(
+            command_writer, TERAKAN_GFX_COMMAND_WRITER_EMIT_CONTENTS_OTHER,
+            TERAKAN_COMPUTE_TEXTURE_RESOURCE_DWORDS);
+         if (unlikely(texture_packet == NULL)) return;
+         texture_packet = terakan_compute_write_texture_resource(
+            texture_packet, idx, state->resource_descriptors.fs[idx], texture_bo_ref);
+         terakan_gfx_command_writer_emit_done(command_writer, texture_packet);
+         continue;
+      }
+      /* Image UAVs do not participate in the VFETCH path.  Skip the buffer
        * VFETCH here to avoid publishing a stale buffer-format
        * descriptor at CS+idx that the CB exporter could latch. */
       {
@@ -2021,7 +2040,7 @@ terakan_emit_compute_start(
    return true;
 }
 
-/* ---- Vulkan dispatch entrypoints ---- */
+/* Vulkan dispatch entrypoints. */
 
 static void
 terakan_cmd_dispatch_base(VkCommandBuffer const commandBuffer,
@@ -2085,7 +2104,7 @@ terakan_cmd_dispatch_base(VkCommandBuffer const commandBuffer,
     * (does nothing now that the default path is the Phase-3 path) for
     * diagnostic continuity with earlier recipes. */
 
-   /* ========== Context Multiplexer: BEGIN ==========
+   /* Context multiplexer begin.
     * Drain graphics waves, invalidate read caches, and reconfigure SQ
     * for the LS (compute) stage.  MUST happen before any compute state
     * emission because SQ_GPR_RESOURCE_MGMT_3 and SQ_THREAD_RESOURCE_MGMT_2
@@ -2516,7 +2535,7 @@ terakan_cmd_dispatch_base(VkCommandBuffer const commandBuffer,
       cmd->has_compute_work = true;
    }
 
-   /* ========== Context Multiplexer: END ==========
+   /* Context multiplexer end.
     * Drain compute waves, flush RAT writes, and mark 3D state pending
     * so the next draw re-emits shader programs and CB/DB surfaces the
     * compute dispatch stomped. */
@@ -2589,7 +2608,7 @@ terakan_CmdDispatchIndirect(VkCommandBuffer const commandBuffer,
       return;
    }
 
-   /* ========== Context Multiplexer: BEGIN ==========
+   /* Context multiplexer begin.
     * Same invariant as CmdDispatch: drain graphics waves, invalidate
     * read caches, reconfigure SQ for LS.  This REPLACES the previous
     * ad-hoc SURFACE_SYNC that only invalidated TC/VC/SH — the old code
@@ -2705,7 +2724,7 @@ terakan_CmdDispatchIndirect(VkCommandBuffer const commandBuffer,
    terakan_gfx_command_writer_emit_done(command_writer, packet);
    cmd->has_compute_work = true;
 
-   /* ========== Context Multiplexer: END ==========
+   /* Context multiplexer end.
     * Drain compute waves, flush RAT writes, mark 3D state pending. */
    terakan_compute_multiplex_end(command_writer);
 }

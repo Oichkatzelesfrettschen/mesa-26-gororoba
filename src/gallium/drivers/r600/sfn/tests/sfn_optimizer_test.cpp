@@ -200,6 +200,34 @@ EXPORT_DONE PIXEL 0 S3.xxxx
    check(sh, shader_expect);
 }
 
+TEST_F(TestShaderFromNir, PeepholeKeepsMoveOverwrittenInItsGroup)
+{
+   const char *shader_input =
+      R"(FS
+CHIPCLASS EVERGREEN
+REGISTERS R0.x
+PROP MAX_COLOR_EXPORTS:1
+PROP COLOR_EXPORTS:1
+PROP COLOR_EXPORT_MASK:15
+OUTPUT LOC:0 FRAG_RESULT:2 MASK:15
+SHADER
+ALU_GROUP_BEGIN
+ALU MOV S2.x : R0.x {W}
+ALU MOV R0.x : KC0[0].x {WL}
+ALU_GROUP_END
+ALU MUL_IEEE S3.x : S2.x KC0[0].y {W}
+EXPORT_DONE PIXEL 0 S3.xxxx
+)";
+
+   /* The transcendental slot takes the write of R0.x, and both slots read
+    * before either writes, so S2.x holds the value from before the group. */
+   auto sh = from_string(shader_input);
+   optimize(*sh);
+   std::ostringstream os;
+   sh->print(os);
+   EXPECT_NE(os.str().find(": S2.x@chan{s} KC0[0].y"), std::string::npos) << os.str();
+}
+
 TEST_F(TestShaderFromNir, CopyPropRegDestAndIndirectOverwrite)
 {
 const char *shader_input =
@@ -692,7 +720,7 @@ SHADER
 BLOCK_START
   ALU ADD S19.y@free{s} : L[0x40c00000] |KC0[0].x| {W}
   ALU ADD S9.z@free{s} : L[0xc1140000] KC0[0].y {W}
-  ALU ADD S10.w@free{s} : L[0xbfe00000] |KC0[0].z| {W}
+  ALU ADD S10.w@free{s} : L[0xbfe00000] -|KC0[0].z| {W}
   ALU ADD S11.x@free{s} : L[0x3fa00000] -|KC0[0].x| {W}
   ALU EXP_IEEE S18.x@group{s} : S19.y@free{s} + S19.y@free{s} + S19.y@free{s} {W}
   ALU EXP_IEEE S18.y@group{s} : S9.z@free{s} + S9.z@free{s} + S9.z@free{s} {W}

@@ -172,7 +172,7 @@ terakan_CmdBindDescriptorSets(VkCommandBuffer const commandBuffer,
          /* Compute shares the fragment SQC block. */
          mesa_shader_stage const sqc = stage == MESA_SHADER_COMPUTE ? MESA_SHADER_FRAGMENT : stage;
 
-         /* --- Resources (unified VTX/TEX, single pass with inline dynamic offsets) --- */
+         /* Resources: vertex and texture in one pass, with inline dynamic offsets. */
          {
             terakan_hw_state_sqc_set_resource_function const setter =
                terakan_hw_state_sqc_set_resource_for_stage[sqc];
@@ -307,7 +307,7 @@ terakan_CmdBindDescriptorSets(VkCommandBuffer const commandBuffer,
             }
          }
 
-         /* --- KCACHE UBOs (binding-based; banks mirror layout UBO assignment) --- */
+         /* KCACHE uniform buffers: the banks mirror the layout assignment. */
          {
             terakan_hw_state_sqc_set_kcache_function const setter =
                terakan_hw_state_sqc_set_kcache_for_stage[sqc];
@@ -388,7 +388,7 @@ terakan_CmdBindDescriptorSets(VkCommandBuffer const commandBuffer,
             }
          }
 
-         /* --- Samplers --- */
+         /* Samplers. */
          {
             terakan_hw_state_sqc_set_sampler_function const setter =
                terakan_hw_state_sqc_set_sampler_for_stage[sqc];
@@ -407,7 +407,7 @@ terakan_CmdBindDescriptorSets(VkCommandBuffer const commandBuffer,
          }
       }
 
-      /* --- Unordered access views (UAVs with robustness metadata) --- */
+      /* Unordered access views with their robustness metadata. */
       struct terakan_descriptor_set_layout_shader const * const sls_uav = &sl->shaders[uav_stage];
       if (sls_uav->uav_range_count != 0) {
          struct terakan_descriptor_set_uav const * const set_uavs =
@@ -514,6 +514,11 @@ terakan_CmdBindDescriptorSets(VkCommandBuffer const commandBuffer,
 
       set_dyn_off += sl->dynamic_offset_count;
    }
+
+   /* Dispatch writes the bound resources together with the compute pipeline, so
+    * a new set under the same pipeline must request both again. */
+   if (is_compute)
+      command_writer->compute_pipeline_dirty = true;
 }
 
 /* terakan_pipeline_layout_create is the authoritative enforcement

@@ -450,7 +450,7 @@ terakan_nir_load_robustness_slot_u32(nir_builder * const b,
  * exhausted, the compiler must flatten earlier control flow to free a slot.
  *
  * Hardware basis: MEM_RAT writes are NOT bounds-checked by Evergreen silicon
- * (Phase 5 Probe 7).  OOB MEM_RAT writes corrupt adjacent VRAM.  This is
+ * (shown by probe).  OOB MEM_RAT writes corrupt adjacent VRAM.  This is
  * the only defense.
  *
  * The UAV byte size is read from KCACHE bank 14 (robustness metadata buffer),
@@ -739,14 +739,14 @@ terakan_nir_lower_bindings_instr_load_ubo(nir_builder * const b, nir_intrinsic_i
     *   Tier 1 - KCACHE direct:  0 cycles, inline ALU operand.
     *            Requires: static offset, bank available, robustness OFF.
     *            KCACHE has a proven data leak within a 256-byte cache line
-    *            (Phase 6 Probe 9 on AMD PALM): static OOB within the same
+    *            (observed on AMD PALM): static OOB within the same
     *            locked line returns adjacent data instead of zero.  This is
     *            acceptable when robustness is disabled (app accepts undefined
     *            behavior) but violates robustBufferAccess which mandates zero.
     *
     *   Tier 2 - VFETCH bounded: 20-40 cycles, hardware OOB clamping.
     *            VTX SIZE_MINUS_1 enforces descriptor-range clamping;
-    *            Phase 5 Probes confirmed OOB reads return exactly zero.
+    *            probes show that OOB reads return exactly zero.
     *            Used for: all robust loads, dynamic offsets, bank overflow.
     *
     *   Tier 3 - KCACHE + MIN clamp: DEFERRED.
@@ -1159,7 +1159,7 @@ terakan_nir_lower_bindings_instr_store_ssbo(nir_builder * const b,
    assert(nir_intrinsic_write_mask(intrin) == 0b1);
 
    /* Write guard: MEM_RAT stores are NOT bounds-checked by Evergreen
-    * hardware (Phase 5 Probe 7).  When robust_buffer_access is enabled,
+    * hardware (shown by probe).  When robust_buffer_access is enabled,
     * emit an IF/ENDIF that suppresses the write when the store offset
     * exceeds the UAV's declared byte size. */
    bool const guarded = state->robust_buffer_access;
@@ -1495,7 +1495,7 @@ terakan_nir_lower_bindings_instr_image_deref_store(
    enum gl_access_qualifier const access = nir_intrinsic_access(intrin);
 
    /* Write guard: MEM_RAT STORE_TYPED is NOT bounds-checked by Evergreen
-    * hardware (Phase 5 Probe 7).  For buffer images (texel buffers), emit
+    * hardware (shown by probe).  For buffer images (texel buffers), emit
     * an IF/ENDIF guard comparing the raw element index against the view's
     * element count from KCACHE bank 14.
     *
@@ -1813,33 +1813,62 @@ terakan_nir_lower_bindings_instr_image_deref_size(
    b->cursor = nir_before_instr(&intrin->instr);
 
    mesa_shader_stage const stage = b->shader->info.stage;
+
+   /* Dispatch binds a storage texel buffer with a one-byte stride, so a buffer
+    * size query would count bytes.  The metadata bank holds the element count
+    * of the view.  Only fragment and compute shaders have that bank. */
+   if (image_dim == GLSL_SAMPLER_DIM_BUF &&
+       (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE)) {
+      bool apply_metadata_array_index;
+      unsigned const metadata_index = terakan_nir_get_binding_robustness_metadata(
+         &binding, state, stage, &apply_metadata_array_index);
+      if (unlikely(metadata_index == UINT_MAX)) {
+         terakan_nir_lower_bindings_instr_to_null(&intrin->instr);
+         return;
+      }
+      *state->kcache_needed |= (uint16_t)1 << TERAKAN_KCACHE_BUFFER_ROBUSTNESS_METADATA;
+      nir_def * const element_count = terakan_nir_load_robustness_slot_u32(
+         b, 16u + metadata_index,
+         apply_metadata_array_index ? binding.array_index : nir_imm_zero(b, 1, 32));
+      nir_def_rewrite_uses(&intrin->def, element_count);
+      nir_instr_remove(&intrin->instr);
+      return;
+   }
+
    uint8_t const resource_index_base = binding.set->first_shader_resources[stage] +
                                        binding.set_binding->first_shader_resources[stage] +
                                        TERAKAN_SAMPLER_HW_COUNT_PER_STAGE;
 
-   /* image_size queries via the texture cache: GET_TEXTURE_RESINFO does not
+   /* Size queries go via the texture cache: GET_TEXTURE_RESINFO does not
     * write or read the image's UAV, only its texture descriptor.  Same
     * resources-needed bookkeeping as the texture-cache load path. */
    BITSET_SET_RANGE(state->resources_needed,
                     resource_index_base + binding.array_index_range_first,
                     resource_index_base + binding.array_index_range_last);
 
-   nir_def * const array_index =
-      binding.array_index != NULL ? binding.array_index : nir_imm_zero(b, 1, 32);
+   /* The descriptor is bound at the resource index of the binding.  The SFN
+    * backend adds R600_IMAGE_REAL_RESOURCE_OFFSET, a gallium r600 slot, to the
+    * index of nir_image_size, so the query uses txs: SFN adds only the
+    * TERAKAN_SAMPLER_HW_COUNT_PER_STAGE resources below texture_index 0. */
+   unsigned texture_index = resource_index_base - TERAKAN_SAMPLER_HW_COUNT_PER_STAGE;
+   nir_def *texture_offset = binding.array_index;
+   if (texture_offset != NULL && nir_def_is_const(texture_offset)) {
+      texture_index += nir_def_as_load_const(texture_offset)->value[0].u32;
+      texture_offset = NULL;
+   }
+   /* SFN reads the level of every size query that is not a buffer query. */
+   bool const has_lod = image_dim != GLSL_SAMPLER_DIM_BUF;
 
-   nir_def * const sized = nir_image_size(
+   nir_def * const sized = nir_txs(
       b,
-      intrin->def.num_components,
-      32,
-      array_index,
-      nir_imm_zero(b, 1, 32),  /* LOD */
-      .image_dim = image_dim,
-      .image_array = image_is_array,
-      .format = nir_intrinsic_format(intrin),
-      .access = nir_intrinsic_access(intrin),
-      .range_base = resource_index_base);
+      .texture_index = texture_index,
+      .texture_offset = texture_offset,
+      .lod = has_lod ? nir_imm_zero(b, 1, 32) : NULL,
+      .dim = image_dim,
+      .is_array = image_is_array,
+      .dest_type = nir_type_int32);
 
-   nir_def_rewrite_uses(&intrin->def, sized);
+   nir_def_rewrite_uses(&intrin->def, nir_trim_vector(b, sized, intrin->def.num_components));
    nir_instr_remove(&intrin->instr);
 }
 

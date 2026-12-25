@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* --- Serialization format ---
+/* Serialization format.
  *
  * All values host-endian (caches are device-local, not portable).
  *
@@ -49,6 +49,9 @@
  *      allocation and compacted it from consumer-derived mutable resources.
  *   7: reflection.ps input interpolate and interpolate_location bytes hold
  *      glsl_interp_mode and r600_interp_location values.
+ *   8: SPI_PS_INPUT_CNTL in the pixel stage registers carries the SEL_LINEAR,
+ *      SEL_CENTROID and SEL_SAMPLE selectors.
+ *   9: storage image size queries read the resource index of the binding.
  *
  * When to bump TERAKAN_CACHE_BLOB_VERSION:
  *   REQUIRED:
@@ -65,7 +68,7 @@
  *     - cache-miss compilation path improvements (produce same bytecode)
  *     - pure comment/refactor changes
  */
-#define TERAKAN_CACHE_BLOB_VERSION 7
+#define TERAKAN_CACHE_BLOB_VERSION 9
 
 struct terakan_cached_shader_blob_header {
    uint32_t version;
@@ -77,7 +80,7 @@ struct terakan_cached_shader_blob_header {
    uint32_t reflection_size;
 };
 
-/* --- vk_pipeline_cache_object ops --- */
+/* Operations of vk_pipeline_cache_object. */
 
 static bool
 terakan_cached_shader_serialize(struct vk_pipeline_cache_object *object,
@@ -263,7 +266,7 @@ const struct vk_pipeline_cache_object_ops terakan_cached_shader_ops = {
    .destroy = terakan_cached_shader_destroy,
 };
 
-/* --- BLAKE3 cache key construction --- */
+/* BLAKE3 cache key construction. */
 
 void
 terakan_pipeline_cache_hash_shader(blake3_hash hash_out,
@@ -307,7 +310,7 @@ terakan_pipeline_cache_hash_shader(blake3_hash hash_out,
    _mesa_blake3_final(&ctx, hash_out);
 }
 
-/* --- Cache lookup / insert --- */
+/* Cache lookup / insert. */
 
 struct terakan_cached_shader *
 terakan_pipeline_cache_lookup(struct vk_pipeline_cache *cache,
@@ -464,7 +467,7 @@ skip_cache:
    return VK_SUCCESS;
 }
 
-/* --- Restore from cache --- */
+/* Restore from cache. */
 
 VkResult
 terakan_cached_shader_restore(struct terakan_cached_shader const *cached,

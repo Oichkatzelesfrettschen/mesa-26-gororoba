@@ -29,6 +29,7 @@
 #include "terakan_bo.h"
 #include "terakan_device.h"
 #include "terakan_physical_device.h"
+#include "terakan_spi_ps_input.h"
 #include "terakan_vertex_input.h"
 
 #include "compiler/shader_enums.h"
@@ -496,9 +497,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
          } else if (input.spi_sid != 0) {
             interpolator_count = MAX2(input.lds_pos + 1, interpolator_count);
             shader->static_state.stage.ps.spi_ps_input_cntl[input.lds_pos] =
-               S_028644_SEMANTIC(input.spi_sid) |
-               S_028644_FLAT_SHADE(input.interpolate == INTERP_MODE_FLAT) |
-               S_028644_PT_SPRITE_TEX(input.varying_slot == VARYING_SLOT_PNTC);
+               terakan_spi_ps_input_cntl(&input);
             bool const interpolator_is_linear = input.interpolate == INTERP_MODE_NOPERSPECTIVE;
             if (interpolator_is_linear || input.interpolate == INTERP_MODE_NONE ||
                 input.interpolate == INTERP_MODE_SMOOTH) {
