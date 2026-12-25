@@ -245,14 +245,15 @@ deblock_reference(int *pic, int w, int h,
             if (mb->transform_8x8 && (r == 4 || r == 12))
                continue;
             bool mb_boundary = (r == 0);
-            if (mb_boundary && vertical && mbx == 0)
-               continue;
-            if (mb_boundary && !vertical && mby == 0)
-               continue;
-            const struct vl_h264_mb_contract *mb_p = mb;
-            if (mb_boundary)
-               mb_p = vertical ? grid[mby * mbw + (mbx - 1)]
-                               : grid[(mby - 1) * mbw + mbx];
+            /* The macroblock on the other side of the edge.  An edge on the
+             * picture border has none and stays unfiltered. */
+            const struct vl_h264_mb_contract *mb_p = NULL;
+            if (!mb_boundary)
+               mb_p = mb;
+            else if (vertical && mbx > 0)
+               mb_p = grid[mby * mbw + (mbx - 1)];
+            else if (!vertical && mby > 0)
+               mb_p = grid[(mby - 1) * mbw + mbx];
             if (!mb_p)
                continue;
             /* Thresholds index by qPav = (qPp + qPq + 1) >> 1 (sec 8.7.2.2); for an
