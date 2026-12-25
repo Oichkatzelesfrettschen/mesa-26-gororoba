@@ -89,8 +89,11 @@ struct vl_h264_emit {
 };
 
 /* Added to an integer sample before a UNORM store.  A quarter step returns to the
- * integer from a store that floors and from one that rounds to nearest, and it is
- * far larger than the error of the scale by 1/255 in 24-bit floats. */
+ * integer from a store that floors and from one that rounds to nearest, as
+ * float_to_ubyte() in util/u_math.h does for softpipe.  The scale by 1/255 rounds
+ * twice, in the constant and in the product.  With the 16-bit mantissa of an R300
+ * fragment float, each rounding is at most 2^-16 of the value, so the error stays
+ * below 255 * 2^-15 = 0.008 of a step. */
 #define UNORM_STORE_BIAS 0.25f
 
 /* Integer-pel prediction kernel: sample the reference at the fragment's
