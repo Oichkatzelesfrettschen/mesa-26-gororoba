@@ -70,6 +70,8 @@ draw_pt_arrays(struct draw_context *draw,
       out_prim = get_tes_output_prim(&tess_info);
    }
 
+   draw_alloc_injected_frontface(draw);
+
    unsigned opt = PT_SHADE;
    if (!draw->render) {
       opt |= PT_PIPELINE;

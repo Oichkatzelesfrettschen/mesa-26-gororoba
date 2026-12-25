@@ -53,6 +53,9 @@ draw_need_pipeline(const struct draw_context *draw,
                    enum mesa_prim prim)
 {
    unsigned reduced_prim = u_reduced_prim(prim);
+   /* CPU-injected gl_FrontFacing: the winding of a filled triangle, and the
+    * front-facing constant of a point or a line. */
+   const bool inject_frontface = draw_injects_frontface(draw);
 
    /* If the driver has overridden this, use that version:
     */
@@ -65,6 +68,9 @@ draw_need_pipeline(const struct draw_context *draw,
     * pipeline *anyway* if unfilled mode is active.
     */
    if (reduced_prim == MESA_PRIM_LINES) {
+      if (inject_frontface)
+         return true;
+
       /* line stipple */
       if (rasterizer->line_stipple_enable && draw->pipeline.line_stipple)
          return true;
@@ -80,6 +86,9 @@ draw_need_pipeline(const struct draw_context *draw,
       if (draw_current_shader_num_written_culldistances(draw))
          return true;
    } else if (reduced_prim == MESA_PRIM_POINTS) {
+      if (inject_frontface)
+         return true;
+
       /* large points */
       if (rasterizer->point_size > draw->pipeline.wide_point_threshold)
          return true;
@@ -105,10 +114,7 @@ draw_need_pipeline(const struct draw_context *draw,
           rasterizer->fill_back != PIPE_POLYGON_MODE_FILL)
          return true;
 
-      /* CPU-injected gl_FrontFacing for filled triangles */
-      if (draw->pipeline.frontface_inject &&
-          draw->fs.fragment_shader &&
-          draw->fs.fragment_shader->info.uses_frontface)
+      if (inject_frontface)
          return true;
 
       /* CPU-injected screen-space derivatives for filled triangles.  The
@@ -220,9 +226,7 @@ validate_pipeline(struct draw_stage *stage)
 
    if (rast->fill_front != PIPE_POLYGON_MODE_FILL ||
        rast->fill_back != PIPE_POLYGON_MODE_FILL ||
-       (draw->pipeline.frontface_inject &&
-        draw->fs.fragment_shader &&
-        draw->fs.fragment_shader->info.uses_frontface) ||
+       draw_injects_frontface(draw) ||
        (draw->pipeline.derivative_inject &&
         draw->pipeline.derivative_src_generic >= 0)) {
       draw->pipeline.unfilled->next = next;

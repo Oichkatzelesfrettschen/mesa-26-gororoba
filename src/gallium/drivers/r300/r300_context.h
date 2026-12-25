@@ -632,9 +632,10 @@ struct r300_context {
      * r300_render_get_vertex_info. */
     bool in_swtcl_layout_rebuild;
     /* SWTCL gl_FrontFacing delivery on R300-class parts: the rasterizer has no
-     * RS WRITE_BACKFACE encoding (an R500 addition), so the draw module computes
-     * the face per filled triangle and the RS routes it as a vertex texcoord
-     * into the FS face input. Set per draw at draw entry. */
+     * RS WRITE_BACKFACE encoding (an R500 addition), so the draw module supplies
+     * the winding of a triangle or the front-facing constant of a point or line,
+     * and the RS routes it as a vertex texcoord into the FS face input. Set per
+     * draw at draw entry. */
     bool frontface_via_draw;
     /* SWTCL analytic-derivative delivery on R300-class parts: the FS has no
      * dFdx/dFdy hardware, so the draw module solves the per-triangle gradient of

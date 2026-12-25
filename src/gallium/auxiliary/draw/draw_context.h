@@ -1,4 +1,3 @@
-
 /**************************************************************************
  *
  * Copyright 2007 VMware, Inc.
@@ -187,6 +186,12 @@ draw_find_shader_output_location(const struct draw_context *draw,
 bool
 draw_will_inject_frontface(const struct draw_context *draw);
 
+bool
+draw_injects_frontface(const struct draw_context *draw);
+
+int
+draw_alloc_injected_frontface(struct draw_context *draw);
+
 unsigned
 draw_num_shader_outputs(const struct draw_context *draw);
 
@@ -368,9 +373,7 @@ draw_set_mapped_so_targets(struct draw_context *draw,
                            struct draw_so_target *targets[PIPE_MAX_SO_BUFFERS]);
 
 
-/***********************************************************************
- * draw_pt.c
- */
+/* draw_pt.c */
 
 void draw_vbo(struct draw_context *draw,
               const struct pipe_draw_info *info,
@@ -386,9 +389,7 @@ draw_mesh(struct draw_context *draw,
           struct draw_prim_info *prim_info);
 
 
-/*******************************************************************************
- * Driver backend interface
- */
+/* Driver backend interface */
 struct vbuf_render;
 void
 draw_set_render(struct draw_context *draw,
@@ -401,9 +402,7 @@ draw_set_driver_clipping(struct draw_context *draw,
                          bool guard_band_xy,
                          bool bypass_clip_points_lines);
 
-/*******************************************************************************
- * Draw statistics
- */
+/* Draw statistics */
 void
 draw_collect_pipeline_statistics(struct draw_context *draw,
                                  bool enable);
@@ -412,9 +411,7 @@ void
 draw_collect_primitives_generated(struct draw_context *draw,
                                   bool eanble);
 
-/*******************************************************************************
- * Draw pipeline
- */
+/* Draw pipeline */
 bool
 draw_need_pipeline(const struct draw_context *draw,
                    const struct pipe_rasterizer_state *rasterizer,
