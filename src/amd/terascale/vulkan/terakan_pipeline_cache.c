@@ -51,6 +51,7 @@
  *      glsl_interp_mode and r600_interp_location values.
  *   8: SPI_PS_INPUT_CNTL in the pixel stage registers carries the SEL_LINEAR,
  *      SEL_CENTROID and SEL_SAMPLE selectors.
+ *   9: storage image size queries read the resource index of the binding.
  *
  * When to bump TERAKAN_CACHE_BLOB_VERSION:
  *   REQUIRED:
@@ -67,7 +68,7 @@
  *     - cache-miss compilation path improvements (produce same bytecode)
  *     - pure comment/refactor changes
  */
-#define TERAKAN_CACHE_BLOB_VERSION 8
+#define TERAKAN_CACHE_BLOB_VERSION 9
 
 struct terakan_cached_shader_blob_header {
    uint32_t version;
@@ -79,7 +80,7 @@ struct terakan_cached_shader_blob_header {
    uint32_t reflection_size;
 };
 
-/* Vk_pipeline_cache_object ops. */
+/* Operations of vk_pipeline_cache_object. */
 
 static bool
 terakan_cached_shader_serialize(struct vk_pipeline_cache_object *object,

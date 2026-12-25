@@ -129,6 +129,7 @@ libterakan_files = files(
   'terakan_sampler.c',
   'terakan_sampler.h',
   'terakan_shader.c',
+  'terakan_compute_resource.h',
   'terakan_shader.h',
   'terakan_spi_ps_input.h',
   'terakan_shader_sfn.cpp',
@@ -393,6 +394,30 @@ if with_tests
   test(
     'terakan-draw-indirect-offset',
     terakan_draw_indirect_offset_test,
+    suite : ['terakan'],
+  )
+  terakan_image_size_resource_test = executable(
+    'terakan_image_size_resource_test',
+    files('tests/terakan_image_size_resource_test.c'),
+    include_directories : [
+      inc_include,
+      inc_src,
+      inc_mesa,
+      inc_gallium,
+      inc_gallium_aux,
+      inc_amd,
+      inc_amd_common,
+      inc_compiler,
+      inc_util,
+      include_directories('.'),
+    ],
+    objects : libvulkan_terascale.extract_all_objects(recursive : false),
+    dependencies : libterakan_deps,
+    gnu_symbol_visibility : 'hidden',
+  )
+  test(
+    'terakan-image-size-resource',
+    terakan_image_size_resource_test,
     suite : ['terakan'],
   )
   terakan_spi_ps_input_test = executable(
