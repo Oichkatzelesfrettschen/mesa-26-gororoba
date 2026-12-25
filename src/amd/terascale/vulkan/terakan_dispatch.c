@@ -906,6 +906,13 @@ terakan_compute_multiplex_end(
 static_assert(R600_IMAGE_REAL_RESOURCE_OFFSET - R600_IMAGE_IMMED_RESOURCE_OFFSET >=
                  TERAKAN_MAX_COMPUTE_STORAGE_IMAGES,
               "IMMED/REAL compute storage image slot windows must not overlap");
+/* The per-stage limits of terakan_instance.c keep every binding below those
+ * windows.  A sampled image takes two slots, for the gather-safe sibling. */
+static_assert(TERAKAN_SAMPLER_HW_COUNT_PER_STAGE + TERAKAN_RESOURCE_RANGE_MUTABLE_BASE +
+                    2 * TERAKAN_MAX_GATHER_SAFE_SAMPLED_IMAGES + TERAKAN_KCACHE_MAX_UNIFORM_BUFFERS +
+                    TERAKAN_COLOR_HW_RTV_AND_UAV_COUNT <=
+                 R600_IMAGE_IMMED_RESOURCE_OFFSET,
+              "compute bindings must not reach the storage image slot windows");
 
 /* Emit the KCACHE constant buffer setup for compute.
  *

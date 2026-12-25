@@ -23,8 +23,9 @@ terakan_resource_descriptor_is_texture(uint32_t const descriptor[8])
  *
  * resource_index is the fetch resource index that the shader instruction
  * carries, so a texture fetch or a size query of that index reads this
- * descriptor.  The kernel command stream parser takes one relocation for the
- * base address and one for the mip chain address.
+ * descriptor.  The PACKET3_SET_RESOURCE case of evergreen_packet3_check() in
+ * the kernel file drivers/gpu/drm/radeon/evergreen_cs.c takes one relocation
+ * for the base address of a texture and one for its mip chain address.
  */
 static inline uint32_t *
 terakan_compute_write_texture_resource(uint32_t * packet, uint32_t const resource_index,
