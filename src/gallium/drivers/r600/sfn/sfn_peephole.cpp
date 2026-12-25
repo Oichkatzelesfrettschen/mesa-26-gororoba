@@ -260,7 +260,9 @@ PeepholeVisitor::visit(IfInstr *instr)
  * must still hold the same value where the folded instruction reads it.  SSA
  * registers and constants always do.  Other registers and array elements must
  * not be written between the two instructions, and an indirectly addressed
- * element also depends on its address register. */
+ * element also depends on its address register.  The slots of one ALU group
+ * share an index and read their sources before any of them writes, so a write in
+ * the group of the move counts and a write in the group of the user does not. */
 static bool
 source_value_reaches_use(const AluInstr& move, PVirtualValue src, const AluInstr& use)
 {
@@ -273,7 +275,7 @@ source_value_reaches_use(const AluInstr& move, PVirtualValue src, const AluInstr
 
    for (auto parent : reg->parents()) {
       if (parent->block_id() == move.block_id() &&
-          parent->index() > move.index() && parent->index() < use.index())
+          parent->index() >= move.index() && parent->index() < use.index())
          return false;
    }
    return true;
