@@ -692,7 +692,7 @@ SHADER
 BLOCK_START
   ALU ADD S19.y@free{s} : L[0x40c00000] |KC0[0].x| {W}
   ALU ADD S9.z@free{s} : L[0xc1140000] KC0[0].y {W}
-  ALU ADD S10.w@free{s} : L[0xbfe00000] |KC0[0].z| {W}
+  ALU ADD S10.w@free{s} : L[0xbfe00000] -|KC0[0].z| {W}
   ALU ADD S11.x@free{s} : L[0x3fa00000] -|KC0[0].x| {W}
   ALU EXP_IEEE S18.x@group{s} : S19.y@free{s} + S19.y@free{s} + S19.y@free{s} {W}
   ALU EXP_IEEE S18.y@group{s} : S9.z@free{s} + S9.z@free{s} + S9.z@free{s} {W}
