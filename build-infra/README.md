@@ -542,6 +542,27 @@ Warm incremental: `ccache -> distcc -> clang` (use `COMPILER_CHAIN=ccache`).
 The distcc-pump profiles and Make targets were removed with the lane
 consolidation; remaining pump notes live only in archived provenance docs.
 
+The ccache and distcc chains need the versioned names `clang-N` and
+`clang++-N`, because a volunteer must run the same compiler major as the
+client.  Arch-based hosts install `clang-N` but no `clang++-N`.  Use
+`COMPILER_CHAIN=direct` there: it accepts an unversioned tool when the tool
+reports the selected LLVM major.  The ccache and distcc chains trust the
+suffix and do not check the reported major, so a `clang-22` link to Clang 23
+passes there.  The direct chain runs C and C++ compiles locally without ccache
+or distcc, so each clean build repeats them.  Rust compiles still run
+through sccache.
+
+```bash
+make -C build-infra configure \
+     PROFILE=4_terakan_full_debug_x86_64v1-clang22-distcc-cache \
+     HOSTENV=vostro1000-x86-64-v1-clang22-ccache-distcc COMPILER_CHAIN=direct \
+     PYTHON=/usr/bin/python3
+make -C build-infra build \
+     PROFILE=4_terakan_full_debug_x86_64v1-clang22-distcc-cache \
+     HOSTENV=vostro1000-x86-64-v1-clang22-ccache-distcc COMPILER_CHAIN=direct \
+     PYTHON=/usr/bin/python3
+```
+
 ## Adding a profile
 
 1. Create `configs/<new-profile>.meson` with `[built-in options]` + `[project options]`.
