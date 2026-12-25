@@ -7,7 +7,7 @@
  *
  * A capture stage at the end of the primitive pipeline records what the driver
  * would emit.  The injected value is the complement of gl_FrontFacing, so 0.0
- * is front-facing.  The cases pin five facts:
+ * is front-facing.  The cases pin six facts:
  *
  * 1. Points and lines request the pipeline and arrive front-facing.
  * 2. Triangles keep the face their winding gives.
@@ -15,6 +15,8 @@
  *    injection leaves the next vertex alone.
  * 4. Sprite coordinates of an expanded point take a slot of their own.
  * 5. A vertex shader with more outputs moves the face past its last output.
+ * 6. A change of primitive type flushes the pipeline and drops the extra
+ *    outputs, and the next draw still sizes its vertices for the face.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -65,6 +67,7 @@ struct capture_stage {
    uintptr_t last_point;
    float face[MAX_CAPTURED_VERTS];
    float generic[MAX_CAPTURED_VERTS];
+   bool headers_intact;
    float sprite_sum;
 };
 
@@ -97,6 +100,10 @@ capture(struct draw_stage *stage, struct prim_header *header, unsigned nr)
       cap->have_face = face >= 0;
       cap->face[cap->num_verts] = face >= 0 ? v->data[face][0] : -1.0f;
       cap->generic[cap->num_verts] = v->data[generic][0];
+      /* The edge flag opens the vertex header, where a face written past the
+       * stride of the vertex before it would land. */
+      if (!v->edgeflag)
+         cap->headers_intact = false;
       if (sprite >= 0)
          cap->sprite_sum += v->data[sprite][0] + v->data[sprite][1];
       cap->num_verts++;
@@ -204,8 +211,8 @@ create_fs(struct draw_context *draw, bool face, bool sprite)
 }
 
 static void
-run_draw(struct draw_context *draw, struct capture_stage *cap,
-         enum mesa_prim mode, unsigned start, unsigned count)
+run_draw_without_flush(struct draw_context *draw, struct capture_stage *cap,
+                       enum mesa_prim mode, unsigned start, unsigned count)
 {
    const struct pipe_draw_info info = {
       .mode = mode,
@@ -222,7 +229,15 @@ run_draw(struct draw_context *draw, struct capture_stage *cap,
    cap->stride_holds_outputs = true;
    cap->last_point = 0;
    cap->sprite_sum = 0.0f;
+   cap->headers_intact = true;
    draw_vbo(draw, &info, 0, NULL, &range, 1, 0);
+}
+
+static void
+run_draw(struct draw_context *draw, struct capture_stage *cap,
+         enum mesa_prim mode, unsigned start, unsigned count)
+{
+   run_draw_without_flush(draw, cap, mode, start, count);
    draw_flush(draw);
 }
 
@@ -357,6 +372,14 @@ run_cases(struct draw_context *draw)
       CHECK(!cap.sprite_aliases_face && cap.sprite_sum == 12.0f,
             "expanded points keep their sprite coordinates");
    }
+
+   draw_bind_vertex_shader(draw, wide_vs);
+   draw_bind_fragment_shader(draw, face_fs);
+   run_draw_without_flush(draw, &cap, MESA_PRIM_LINES, 0, 2);
+   run_draw(draw, &cap, MESA_PRIM_POINTS, 0, 4);
+   CHECK(all_verts(&cap, 24, 0.0f) && cap.headers_intact,
+         "points that follow a line without a state change keep their vertices");
+   draw_bind_vertex_shader(draw, vs);
 
    draw_bind_fragment_shader(draw, NULL);
    draw_bind_vertex_shader(draw, NULL);
