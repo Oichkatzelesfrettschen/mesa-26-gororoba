@@ -1166,10 +1166,11 @@ BlockScheduler::finalize_schedule_alu_group(Shader::ShaderBlocks& out_blocks,
    group.update_readport_reserver();
 
    /* A partial group can commit one slot and then reject a later vector
-    * candidate for a local group constraint. A CF_ALU boundary after the
-    * committed group resets per-clause readport accounting before the
-    * remaining candidates are retried. */
-   if (m_current_block->local_group_constraint_failed() &&
+    * candidate because the read ports are used up. A CF_ALU boundary after the
+    * committed group resets the accounting before the remaining candidates are
+    * retried. After a slot or co-issue conflict the next group of the same
+    * clause takes the candidate, so the clause goes on. */
+   if (m_current_block->group_readport_exhausted() &&
        !m_current_block->lds_group_active() &&
        expected_ar_uses == 0) {
       start_new_block(out_blocks, Block::alu);
@@ -1455,6 +1456,8 @@ BlockScheduler::try_schedule_vec_candidate(AluGroup& group,
       if (!m_current_block->lds_group_active() &&
           m_current_block->expected_ar_uses() == 0) {
          m_current_block->mark_local_group_constraint_failed();
+         if (group.rejected_for_readport())
+            m_current_block->mark_group_readport_exhausted();
       }
       sfn_log << SfnLog::schedule << " failed (local group constraint)\n";
       ++it;

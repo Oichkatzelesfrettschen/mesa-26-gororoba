@@ -63,3 +63,60 @@ BLOCK_END)";
    split_address_loads(*sh);
    schedule(sh);
 }
+
+static int
+count_alu_clauses(Shader& sh)
+{
+   int clauses = 0;
+   for (const auto& block : sh.func())
+      clauses += block->type() == Block::alu;
+   return clauses;
+}
+
+/* Used-up read ports end the clause after a partly filled group. */
+TEST_F(TestShaderFromNir, ReadportExhaustionEndsClause)
+{
+   const char *shader_input =
+      R"(FS
+CHIPCLASS EVERGREEN
+PROP MAX_COLOR_EXPORTS:1
+PROP COLOR_EXPORTS:1
+PROP COLOR_EXPORT_MASK:15
+PROP WRITE_ALL_COLORS:0
+OUTPUT LOC:0 FRAG_RESULT:2 MASK:15
+SHADER
+BLOCK_START
+ALU ADD S1.x@group{s} : KC0[0].x KC0[1].x {W}
+ALU ADD S1.y@group{s} : KC0[2].x KC0[3].x {W}
+ALU ADD S1.z@group{s} : KC0[4].x KC0[5].x {W}
+ALU ADD S1.w@group{s} : KC0[6].x KC0[7].x {WL}
+EXPORT_DONE PIXEL 0 S1.xyzw
+BLOCK_END)";
+
+   auto sh = schedule(from_string(shader_input));
+   EXPECT_GT(count_alu_clauses(*sh), 1);
+}
+
+/* A slot conflict leaves the clause open for the next group. */
+TEST_F(TestShaderFromNir, SlotConflictKeepsClause)
+{
+   const char *shader_input =
+      R"(FS
+CHIPCLASS CAYMAN
+PROP MAX_COLOR_EXPORTS:1
+PROP COLOR_EXPORTS:1
+PROP COLOR_EXPORT_MASK:15
+PROP WRITE_ALL_COLORS:0
+OUTPUT LOC:0 FRAG_RESULT:2 MASK:15
+SHADER
+BLOCK_START
+ALU MOV S1.x@chan{s} : KC0[0].x {W}
+ALU MOV S2.x@chan{s} : KC0[0].y {W}
+ALU ADD S3.x@group{s} : S1.x@chan{s} S2.x@chan{s} {W}
+ALU MUL S3.y@group{s} : S1.x@chan{s} S2.x@chan{s} {WL}
+EXPORT_DONE PIXEL 0 S3.xyxy
+BLOCK_END)";
+
+   auto sh = schedule(from_string(shader_input));
+   EXPECT_EQ(count_alu_clauses(*sh), 1);
+}

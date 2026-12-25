@@ -243,7 +243,15 @@ public:
     * group fill. */
    bool local_group_constraint_failed() const { return m_local_group_constraint_failed; }
    void mark_local_group_constraint_failed() { m_local_group_constraint_failed = true; }
-   void clear_local_group_constraint_failed() { m_local_group_constraint_failed = false; }
+   void clear_local_group_constraint_failed()
+   {
+      m_local_group_constraint_failed = false;
+      m_group_readport_exhausted = false;
+   }
+
+   /* The subset of local group failures that used-up read ports cause. */
+   bool group_readport_exhausted() const { return m_group_readport_exhausted; }
+   void mark_group_readport_exhausted() { m_group_readport_exhausted = true; }
 
    KCacheState kcache_snapshot() const { return m_kcache; }
    void kcache_rollback(const KCacheState& s) {
@@ -286,6 +294,7 @@ private:
    bool m_kcache_alloc_failed{false};
    bool m_kcache_preflight_failed{false};
    bool m_local_group_constraint_failed{false};
+   bool m_group_readport_exhausted{false};
 
    Instr *m_last_lds_instr{nullptr};
 
