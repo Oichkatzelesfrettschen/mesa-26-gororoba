@@ -188,7 +188,9 @@ AluGroup::require_push() const
 
 bool
 AluGroup::add_vec_instructions(AluInstr *instr)
-{   
+{
+   m_rejected_for_readport = false;
+
    int param_src = -1;
    for (auto& s : instr->sources()) {
       auto is = s->as_inline_const();
@@ -383,6 +385,8 @@ AluGroup::try_readport(AluInstr *instr, AluBankSwizzle cycle)
    bool indirect_ok = false;
    if (readport_ok)
       indirect_ok = update_indirect_access(instr);
+   else
+      m_rejected_for_readport = true;
 
    if (readport_ok && indirect_ok) {
       m_readports_reserver = readports_evaluator;
