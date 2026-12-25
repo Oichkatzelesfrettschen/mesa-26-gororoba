@@ -1813,6 +1813,28 @@ terakan_nir_lower_bindings_instr_image_deref_size(
    b->cursor = nir_before_instr(&intrin->instr);
 
    mesa_shader_stage const stage = b->shader->info.stage;
+
+   /* Dispatch binds a storage texel buffer with a one-byte stride, so a buffer
+    * size query would count bytes.  The metadata bank holds the element count
+    * of the view.  Only fragment and compute shaders have that bank. */
+   if (image_dim == GLSL_SAMPLER_DIM_BUF &&
+       (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE)) {
+      bool apply_metadata_array_index;
+      unsigned const metadata_index = terakan_nir_get_binding_robustness_metadata(
+         &binding, state, stage, &apply_metadata_array_index);
+      if (unlikely(metadata_index == UINT_MAX)) {
+         terakan_nir_lower_bindings_instr_to_null(&intrin->instr);
+         return;
+      }
+      *state->kcache_needed |= (uint16_t)1 << TERAKAN_KCACHE_BUFFER_ROBUSTNESS_METADATA;
+      nir_def * const element_count = terakan_nir_load_robustness_slot_u32(
+         b, 16u + metadata_index,
+         apply_metadata_array_index ? binding.array_index : nir_imm_zero(b, 1, 32));
+      nir_def_rewrite_uses(&intrin->def, element_count);
+      nir_instr_remove(&intrin->instr);
+      return;
+   }
+
    uint8_t const resource_index_base = binding.set->first_shader_resources[stage] +
                                        binding.set_binding->first_shader_resources[stage] +
                                        TERAKAN_SAMPLER_HW_COUNT_PER_STAGE;
@@ -1834,8 +1856,8 @@ terakan_nir_lower_bindings_instr_image_deref_size(
       texture_index += nir_def_as_load_const(texture_offset)->value[0].u32;
       texture_offset = NULL;
    }
-   bool const has_lod =
-      image_dim != GLSL_SAMPLER_DIM_BUF && image_dim != GLSL_SAMPLER_DIM_MS;
+   /* SFN reads the level of every size query that is not a buffer query. */
+   bool const has_lod = image_dim != GLSL_SAMPLER_DIM_BUF;
 
    nir_def * const sized = nir_txs(
       b,

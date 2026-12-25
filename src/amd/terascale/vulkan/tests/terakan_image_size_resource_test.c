@@ -143,6 +143,66 @@ run_case(struct image_size_case const * const test_case)
    return passed;
 }
 
+/* A texel buffer reports the element count that descriptor set binding stores in
+ * the metadata bank, and a multisampled image query carries the level that SFN
+ * reads. */
+static bool
+run_dimension_case(char const * const name, enum glsl_sampler_dim const dim,
+                   VkDescriptorType const descriptor_type)
+{
+   struct terakan_descriptor_set_layout_binding binding = {
+      .descriptor_type = descriptor_type,
+      .descriptor_count = 1,
+   };
+   struct terakan_descriptor_set_layout set_layout = {.binding_count = 1, .bindings = &binding};
+   struct terakan_pipeline_layout_set set = {0};
+   set.first_shader_resources[MESA_SHADER_COMPUTE] = TERAKAN_RESOURCE_RANGE_MUTABLE_BASE;
+   struct terakan_pipeline_layout layout = {.sets = &set};
+   layout.vk.set_count = 1;
+   layout.vk.set_layouts[0] = &set_layout.vk;
+
+   static nir_shader_compiler_options const options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "%s", name);
+   nir_variable * const variable = nir_variable_create(
+      b.shader, nir_var_image, glsl_image_type(dim, false, GLSL_TYPE_UINT), "image");
+   nir_def * const size = nir_image_deref_size(
+      &b, dim == GLSL_SAMPLER_DIM_BUF ? 1 : 2, 32, &nir_build_deref_var(&b, variable)->def,
+      nir_imm_int(&b, 0), .image_dim = dim);
+   nir_store_global(&b, size, nir_imm_int64(&b, 0));
+
+   BITSET_DECLARE(resources, TERAKAN_RESOURCE_HW_COUNT_PIXEL_COMPUTE) = {0};
+   BITSET_DECLARE(uavs, TERAKAN_RESOURCE_HW_COUNT_PIXEL_COMPUTE) = {0};
+   BITSET_DECLARE(metadata, TERAKAN_RESOURCE_HW_COUNT_PIXEL_COMPUTE) = {0};
+   uint32_t samplers = 0, push_constants = 0;
+   uint16_t kcache = 0;
+   terakan_nir_lower_bindings(b.shader, &layout, resources, &samplers, 0, uavs, metadata,
+                              &push_constants, &kcache, false);
+
+   unsigned matches = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (dim == GLSL_SAMPLER_DIM_BUF) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr * const load = nir_instr_as_intrinsic(instr);
+            /* Element counts start at dword 16, which is vector 4. */
+            matches += load->intrinsic == nir_intrinsic_load_kcache_r600 &&
+                       nir_intrinsic_id_base(load) == TERAKAN_KCACHE_BUFFER_ROBUSTNESS_METADATA &&
+                       nir_intrinsic_base(load) == 4 && nir_intrinsic_component(load) == 0 &&
+                       (kcache & (1u << TERAKAN_KCACHE_BUFFER_ROBUSTNESS_METADATA)) != 0;
+         } else if (instr->type == nir_instr_type_tex) {
+            nir_tex_instr const * const tex = nir_instr_as_tex(instr);
+            matches += tex->op == nir_texop_txs &&
+                       nir_tex_instr_src_index(tex, nir_tex_src_lod) >= 0;
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   if (matches != 1)
+      fprintf(stderr, "FAIL: %s: %u matching size reads\n", name, matches);
+   return matches == 1;
+}
+
 int
 main(void)
 {
@@ -158,6 +218,10 @@ main(void)
    bool passed = true;
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i)
       passed &= run_case(&cases[i]);
+   passed &= run_dimension_case("texel buffer", GLSL_SAMPLER_DIM_BUF,
+                                VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+   passed &= run_dimension_case("multisampled image", GLSL_SAMPLER_DIM_MS,
+                                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
    glsl_type_singleton_decref();
    return passed ? 0 : 1;
 }
