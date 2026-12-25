@@ -130,6 +130,7 @@ libterakan_files = files(
   'terakan_sampler.h',
   'terakan_shader.c',
   'terakan_shader.h',
+  'terakan_spi_ps_input.h',
   'terakan_shader_sfn.cpp',
   'terakan_state.c',
   'terakan_state.h',
@@ -392,6 +393,25 @@ if with_tests
   test(
     'terakan-draw-indirect-offset',
     terakan_draw_indirect_offset_test,
+    suite : ['terakan'],
+  )
+  terakan_spi_ps_input_test = executable(
+    'terakan_spi_ps_input_test',
+    files('tests/terakan_spi_ps_input_test.c'),
+    include_directories : [
+      inc_include,
+      inc_src,
+      inc_gallium,
+      inc_gallium_aux,
+      inc_amd_common,
+      include_directories('.'),
+    ],
+    dependencies : [idep_nir_headers, idep_mesautil],
+    gnu_symbol_visibility : 'hidden',
+  )
+  test(
+    'terakan-spi-ps-input',
+    terakan_spi_ps_input_test,
     suite : ['terakan'],
   )
   terakan_robustness_metadata_test = executable(
