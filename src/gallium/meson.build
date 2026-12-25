@@ -322,7 +322,7 @@ if with_tests and with_gallium_softpipe
             join_paths(meson.current_source_dir(), 'auxiliary/vl/tests',
                        'h264_cb_pps.bin'),
             join_paths(meson.current_source_dir(), 'auxiliary/vl/tests',
-                       'h264_cb_idr_ref.yuv')],
+                       'h264_cb_idr_deblocked_ref.yuv')],
     suite: 'gallium',
   )
 
