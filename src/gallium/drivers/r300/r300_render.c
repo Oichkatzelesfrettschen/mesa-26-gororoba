@@ -2027,21 +2027,19 @@ static void r300_swtcl_draw_vbo(struct pipe_context* pipe,
 
     /* gl_FrontFacing on an R300-class SWTCL part. The rasterizer cannot route a
      * face bit to the FS (the RS WRITE_BACKFACE encoding is an R500 addition),
-     * so ask the draw module to compute the face per filled triangle; the RS
-     * block then routes it as a vertex texcoord into the FS face input.
-     * Restricted to triangle draws (the only primitives with a meaningful
-     * winding) and to non-r500 parts (r500 uses the native HW WRITE_FACE path in
+     * so ask the draw module to supply the face: the winding of each triangle,
+     * and the front-facing constant for points and lines. The RS block then
+     * routes it as a vertex texcoord into the FS face input. Restricted to
+     * non-r500 parts (r500 uses the native HW WRITE_FACE path in
      * r300_update_rs_block). On by default; R300_FRONTFACE_VIA_DRAW=0 selects
      * the COLOR0/BCOLOR0 vertex shader variant. The fragment shader is not
      * picked until r300_update_derived_state below, so the actual
      * gl_FrontFacing use is gated downstream: the draw module checks its own FS
      * copy (uses_frontface) before forcing the stage, and r300_update_rs_block
      * checks the validated FS face input before routing. */
-    const bool frontface_via_draw =
-        r300_fs_face_via_draw(r300->screen) &&
-        u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES;
+    const bool frontface_via_draw = r300_fs_face_via_draw(r300->screen);
     /* draw_enable_frontface_injection flushes the draw module, so only call it on
-     * a transition -- otherwise every triangle draw pays an unconditional flush in
+     * a transition -- otherwise every draw pays an unconditional flush in
      * the SWTCL hot path. */
     if (frontface_via_draw != r300->frontface_via_draw) {
         draw_enable_frontface_injection(r300->draw, frontface_via_draw);

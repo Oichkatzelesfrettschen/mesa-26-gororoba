@@ -40,6 +40,7 @@
 #include "util/format/u_format.h"
 #include "tgsi/tgsi_from_mesa.h"
 #include "draw_context.h"
+#include "draw_fs.h"
 #include "draw_pipe.h"
 #include "draw_prim_assembler.h"
 #include "draw_vs.h"
@@ -554,18 +555,48 @@ draw_enable_point_sprites(struct draw_context *draw, bool enable)
 
 
 /**
- * Tells the draw module to inject gl_FrontFacing as a per-vertex attribute for
- * filled triangles. A hardware rasterizer that cannot route a face bit into a
- * fragment-shader input (R300-class: the RS WRITE_BACKFACE encoding is an R500
- * addition) sets this so the unfilled stage computes the face on the CPU and
- * hands it to the backend as an ordinary interpolated varying. Default off,
- * so backends that get facing from their rasterizer are untouched.
+ * Tells the draw module to inject gl_FrontFacing as a per-vertex attribute: the
+ * winding for triangles and the front-facing constant for points and lines. A
+ * hardware rasterizer that cannot route a face bit into a fragment-shader input
+ * (R300-class: the RS WRITE_BACKFACE encoding is an R500 addition) sets this so
+ * the unfilled stage computes the face on the CPU and hands it to the backend as
+ * an ordinary interpolated varying. Default off, so backends that get facing
+ * from their rasterizer are untouched.
  */
 void
 draw_enable_frontface_injection(struct draw_context *draw, bool enable)
 {
    draw_do_flush(draw, DRAW_FLUSH_STATE_CHANGE);
    draw->pipeline.frontface_inject = enable;
+}
+
+
+/**
+ * Whether the bound fragment shader reads a face that the driver asked the draw
+ * module to inject.
+ */
+bool
+draw_injects_frontface(const struct draw_context *draw)
+{
+   return draw->pipeline.frontface_inject &&
+          draw->fs.fragment_shader &&
+          draw->fs.fragment_shader->info.uses_frontface;
+}
+
+
+/**
+ * Allocate the injected FACE output and return its slot, or -1 when this draw
+ * injects no face. draw_pt_arrays calls this before the middle end sizes the
+ * vertices from draw_total_vs_outputs(); a slot the pipeline allocates later
+ * lands past the vertex stride and overwrites the next vertex.
+ */
+int
+draw_alloc_injected_frontface(struct draw_context *draw)
+{
+   if (!draw_injects_frontface(draw))
+      return -1;
+
+   return draw_alloc_extra_vertex_attrib(draw, TGSI_SEMANTIC_FACE, 0);
 }
 
 

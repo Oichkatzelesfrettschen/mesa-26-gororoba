@@ -116,6 +116,10 @@ draw_pt_arrays(struct draw_context *draw,
       }
    }
 
+   /* The flush above drops the extra outputs, and prepare() below sizes the
+    * vertices from them. */
+   draw_alloc_injected_frontface(draw);
+
    if (!frontend) {
       frontend = draw->pt.front.vsplit;
 

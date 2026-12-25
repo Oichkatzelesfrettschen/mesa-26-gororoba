@@ -401,6 +401,22 @@ if with_tests and with_gallium_softpipe
     suite: 'gallium',
   )
 
+  # Capture-stage oracle for the gl_FrontFacing output the draw module injects
+  # for r300 software-TCL parts: points, lines, and expanded point sprites arrive
+  # front-facing, and triangles keep the face of their winding.
+  test('draw-frontface-injection',
+    executable(
+      'draw_frontface_injection_test',
+      'auxiliary/draw/tests/draw_frontface_injection_test.c',
+      include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux,
+                             include_directories('winsys'),
+                             include_directories('drivers')],
+      link_with : [libgallium, libws_null],
+      dependencies : [driver_softpipe, idep_nir, idep_mesautil, dep_thread],
+    ),
+    suite: 'gallium',
+  )
+
 endif
 
 # Exact-index oracle for the neutral Draw output-location overlay

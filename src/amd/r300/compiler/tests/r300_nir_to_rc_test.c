@@ -19,7 +19,13 @@
  *    (rg --fixed-strings "ntr_emit_loop" src/amd/r300/compiler/nir_to_rc.c),
  *    and (rg --fixed-strings "r300_translate_vertex_shader"
  *    src/gallium/drivers/r300/r300_vs.c).
+ *
+ * The cube case runs the backend texture lowering on constant operands, folds
+ * the result, and compares the level a 3x3 cube face selects from its 4x4
+ * allocation with the level of an unpadded 3x3 face.
  */
+
+#include <math.h>
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -495,6 +501,159 @@ case_continue_construct_is_lowered_before_emit(void)
    nir_to_rc_vs_test_destroy(&tc);
 }
 
+static nir_def *
+load_cube_scale_state(void *ctx, nir_builder *b, unsigned rc_state,
+                      unsigned sampler, unsigned num_components)
+{
+   const float *factor = ctx;
+
+   /* The upper bound is the last logical texel center of a 4x4 allocation. */
+   const float value = rc_state == RC_STATE_R300_TEXSCALE_UPPER
+                          ? *factor - 0.5f / 4.0f
+                          : *factor;
+   return nir_replicate(b, nir_imm_float(b, value), num_components);
+}
+
+/* Level of detail an explicit-gradient cube fetch selects on a face of
+ * face_size texels: the direction and its gradients project onto the major
+ * axis by the quotient rule, and the longer footprint axis sets the level. */
+static double
+cube_gradient_level(const double dir[3], double grads[2][3], double face_size)
+{
+   unsigned major = 0;
+   for (unsigned i = 1; i < 3; i++) {
+      if (fabs(dir[i]) > fabs(dir[major]))
+         major = i;
+   }
+
+   const double sign = dir[major] < 0.0 ? -1.0 : 1.0;
+   const double m = fabs(dir[major]);
+   double longest = 0.0;
+   for (unsigned g = 0; g < 2; g++) {
+      const double dm = sign * grads[g][major];
+      double sum = 0.0;
+      for (unsigned i = 0; i < 3; i++) {
+         if (i == major)
+            continue;
+         const double d =
+            0.5 * face_size * (grads[g][i] * m - dir[i] * dm) / (m * m);
+         sum += d * d;
+      }
+      longest = MAX2(longest, sqrt(sum));
+   }
+   return log2(longest);
+}
+
+static nir_def *
+imm_vec3(nir_builder *b, const double v[3])
+{
+   return nir_imm_vec3(b, v[0], v[1], v[2]);
+}
+
+static bool
+read_const_vec3(nir_tex_instr *tex, nir_tex_src_type type, double out[3])
+{
+   const int index = nir_tex_instr_src_index(tex, type);
+   if (index < 0 || !nir_src_is_const(tex->src[index].src))
+      return false;
+   for (unsigned i = 0; i < 3; i++)
+      out[i] = nir_src_comp_as_float(tex->src[index].src, i);
+   return true;
+}
+
+static void
+check_npot_cube_gradient_level(const double dir[3], double grads[2][3],
+                               bool clamp, const char *name)
+{
+   static const nir_shader_compiler_options options = {
+      .has_fused_comp_and_csel = true,
+   };
+   float factor = 3.0f / 4.0f;
+   struct r300_fragment_program_external_state fs_state = {0};
+   fs_state.unit[0].scale_cube_coords_before_fetch = true;
+   fs_state.unit[0].clamp_cube_coords_before_fetch = clamp;
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &options, "npot_cube_txd");
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+   tex->op = nir_texop_txd;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+   tex->coord_components = 3;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, imm_vec3(&b, dir));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ddx, imm_vec3(&b, grads[0]));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddy, imm_vec3(&b, grads[1]));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_to_rc_lower_backend_tex(b.shader, &fs_state, true,
+                               load_cube_scale_state, &factor);
+   nir_opt_constant_folding(b.shader);
+
+   double lowered_dir[3], lowered_grads[2][3];
+   const bool folded =
+      read_const_vec3(tex, nir_tex_src_coord, lowered_dir) &&
+      read_const_vec3(tex, nir_tex_src_ddx, lowered_grads[0]) &&
+      read_const_vec3(tex, nir_tex_src_ddy, lowered_grads[1]);
+   CHECK(folded, "NPOT cube gradient operands fold to constants");
+   if (folded) {
+      const double want = cube_gradient_level(dir, grads, 3.0);
+      const double got = cube_gradient_level(lowered_dir, lowered_grads, 4.0);
+      if (fabs(want - got) > 1e-4)
+         printf("         level %f, unpadded reference %f\n", got, want);
+      CHECK(fabs(want - got) <= 1e-4, name);
+   }
+   ralloc_free(b.shader);
+}
+
+static void
+case_npot_cube_gradients_select_the_unpadded_level(void)
+{
+   for (unsigned major = 0; major < 3; major++) {
+      for (unsigned negative = 0; negative < 2; negative++) {
+         const unsigned s = (major + 1) % 3;
+         const unsigned t = (major + 2) % 3;
+         double dir[3], tangential[2][3] = {{0}}, oblique[2][3] = {{0}};
+         char name[96];
+
+         dir[major] = negative ? -2.0 : 2.0;
+         dir[s] = 0.5;
+         dir[t] = -0.25;
+         tangential[0][s] = 0.75;
+         tangential[1][t] = 1.5;
+         memcpy(oblique, tangential, sizeof(oblique));
+         oblique[0][major] = 0.5;
+         oblique[1][major] = -1.0;
+
+         snprintf(name, sizeof(name),
+                  "cube face %c%c: tangential gradients select the 3x3 level",
+                  negative ? '-' : '+', "XYZ"[major]);
+         check_npot_cube_gradient_level(dir, tangential, false, name);
+         snprintf(name, sizeof(name),
+                  "cube face %c%c: gradients along the major axis select the "
+                  "3x3 level",
+                  negative ? '-' : '+', "XYZ"[major]);
+         check_npot_cube_gradient_level(dir, oblique, false, name);
+         snprintf(name, sizeof(name),
+                  "cube face %c%c: the interior edge clamp keeps the 3x3 level",
+                  negative ? '-' : '+', "XYZ"[major]);
+         check_npot_cube_gradient_level(dir, oblique, true, name);
+
+         /* Every corner of the face, where the clamp moves zero, one or two
+          * minor coordinates. */
+         for (unsigned corner = 0; corner < 4; corner++) {
+            dir[s] = corner & 1 ? -1.9 : 1.9;
+            dir[t] = corner & 2 ? -1.8 : 1.8;
+            snprintf(name, sizeof(name),
+                     "cube face %c%c: the edge clamp at corner %u keeps the "
+                     "3x3 level",
+                     negative ? '-' : '+', "XYZ"[major], corner);
+            check_npot_cube_gradient_level(dir, oblique, true, name);
+         }
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -512,6 +671,7 @@ main(void)
    case_fsub_emits_add_with_negated_rhs();
    case_fcsel_gt_emits_cmp_with_negated_condition();
    case_continue_construct_is_lowered_before_emit();
+   case_npot_cube_gradients_select_the_unpadded_level();
 
    if (g_failures) {
       printf("FAILED: %u check(s)\n", g_failures);

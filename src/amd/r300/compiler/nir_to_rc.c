@@ -1929,10 +1929,18 @@ ntr_lower_backend_tex_wrap(nir_builder *b, nir_def *coord, rc_wrap_mode wrapmode
  *
  * The face basis vectors are +X=(+,+,+), -X=(-,+,-), +Y=(-,+,-),
  * -Y=(-,-,+), +Z=(-,+,+), and -Z=(+,+,-).
+ *
+ * Explicit gradients describe the direction before the map, so each non-NULL
+ * entry of grads goes through the derivative of the map on the selected face:
+ * a * d + (1 - a) * dM * basis, where dM is the derivative of M. Tangential
+ * components scale by a, the major component keeps its value, and the
+ * face-local gradient scales by a. The physical face is 1 / a times larger,
+ * so the product, and with it the selected level, matches the logical face.
  */
 static nir_def *
 ntr_lower_backend_tex_cube(nir_builder *b, nir_def *coord, nir_def *factor,
-                           nir_def *upper_factor, nir_def **edge_delta)
+                           nir_def *upper_factor, nir_def **edge_delta,
+                           nir_def *grads[2])
 {
    assert(coord->num_components >= 3);
    assert(!edge_delta || upper_factor);
@@ -1967,6 +1975,24 @@ ntr_lower_backend_tex_cube(nir_builder *b, nir_def *coord, nir_def *factor,
    nir_def *lowered = nir_fadd(b, nir_fmul(b, xyz, scale),
                               nir_fmul(b, basis, offset));
 
+   nir_def *major_grads[2] = {NULL, NULL};
+   for (unsigned i = 0; i < 2; i++) {
+      if (!grads[i])
+         continue;
+
+      nir_def *grad = nir_trim_vector(b, grads[i], 3);
+      nir_def *signed_grad = nir_fmul(b, grad, sign);
+      nir_def *major_grad =
+         nir_fcsel_ge(b, face_x, nir_channel(b, signed_grad, 0),
+                      nir_fcsel_ge(b, face_y, nir_channel(b, signed_grad, 1),
+                                   nir_channel(b, signed_grad, 2)));
+      major_grads[i] = major_grad;
+      nir_def *grad_offset =
+         nir_fmul(b, major_grad, nir_fsub(b, one, scale));
+      grads[i] = nir_fadd(b, nir_fmul(b, grad, scale),
+                          nir_fmul(b, basis, grad_offset));
+   }
+
    if (upper_factor) {
       nir_def *upper = nir_channel(b, upper_factor, 0);
 
@@ -1984,8 +2010,21 @@ ntr_lower_backend_tex_cube(nir_builder *b, nir_def *coord, nir_def *factor,
                               nir_channel(b, oriented, 2)));
          *edge_delta = nir_fsub(b, min_oriented, edge);
       }
-      oriented = nir_fmax(b, oriented, edge);
-      lowered = nir_fmul(b, basis, oriented);
+      nir_def *clamped = nir_fmax(b, oriented, edge);
+
+      /* The face-local gradient is (dc * M - c * dM) / M^2.  The clamp moves
+       * the minor coordinate c, so dc grows by the shift times dM / M, and the
+       * level stays that of the logical footprint. */
+      for (unsigned i = 0; i < 2; i++) {
+         if (!grads[i])
+            continue;
+
+         nir_def *shift = nir_fsub(b, clamped, oriented);
+         nir_def *ratio = nir_fmul(b, major_grads[i], nir_frcp(b, major));
+         grads[i] = nir_fadd(b, grads[i],
+                             nir_fmul(b, basis, nir_fmul(b, shift, ratio)));
+      }
+      lowered = nir_fmul(b, basis, clamped);
    }
 
    return ntr_tex_coord_replace_xyz(b, coord, lowered);
@@ -2139,8 +2178,24 @@ ntr_lower_backend_tex_instr(nir_builder *b, nir_tex_instr *tex, void *data)
                                               RC_STATE_R300_TEXSCALE_UPPER,
                                               sampler, 1)
                     : NULL;
+      const int grad_index[2] = {
+         nir_tex_instr_src_index(tex, nir_tex_src_ddx),
+         nir_tex_instr_src_index(tex, nir_tex_src_ddy),
+      };
+      nir_def *grads[2] = {NULL, NULL};
+      for (unsigned i = 0; i < ARRAY_SIZE(grads); i++) {
+         if (grad_index[i] >= 0)
+            grads[i] = tex->src[grad_index[i]].src.ssa;
+      }
+
       coord = ntr_lower_backend_tex_cube(
-         b, coord, factor, upper, correct_cube_lod ? &edge_delta : NULL);
+         b, coord, factor, upper, correct_cube_lod ? &edge_delta : NULL,
+         grads);
+
+      for (unsigned i = 0; i < ARRAY_SIZE(grads); i++) {
+         if (grads[i])
+            nir_src_rewrite(&tex->src[grad_index[i]].src, grads[i]);
+      }
 
       if (correct_cube_lod) {
          /* r300 applies a global +1/32 LOD correction. The piecewise cube
