@@ -32,6 +32,7 @@
 #include "terakan_instance.h"
 #include "terakan_physical_device.h"
 #include "terakan_push_constants.h"
+#include "terakan_cube_layer_count.h"
 #include "terakan_robustness_metadata.h"
 #include "terakan_tg4_metadata.h"
 
@@ -434,6 +435,7 @@ struct terakan_gfx_command_writer {
        * these indices, so later sets and mixed descriptor classes do not
        * consume the KCACHE metadata budget. */
       uint32_t view_swizzles[MESA_SHADER_STAGES][TERAKAN_TG4_METADATA_DWORD_COUNT];
+      uint32_t cube_layer_counts[MESA_SHADER_STAGES][TERAKAN_CUBE_LAYER_COUNT_DWORD_COUNT];
       bool dirty;
       /* Cached allocation from the last upload — reused if not dirty. */
       struct terakan_bo const *bo;
@@ -459,7 +461,7 @@ struct terakan_gfx_command_writer {
    /* Modifies hw_state_draw, hw_state_sqc, and push_constants_state. */
    struct terakan_state_draw state_draw;
 
-   /* ---- Compute pipeline state (isolated from graphics) ---- */
+   /* Compute pipeline state, isolated from graphics. */
 
    /* The currently bound compute pipeline, or NULL if none.
     * Set by vkCmdBindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE).
@@ -625,7 +627,7 @@ terakan_gfx_command_writer_emit_done(struct terakan_gfx_command_writer * const c
  * Implemented:
  *   - UAV write guard (store_ssbo, ssbo_atomic): terakan_nir_emit_write_guard()
  *     in lower_abi.c emits bounds checks reading per-UAV byte sizes from
- *     KCACHE bank 14.  Phase 5 Probe 7 confirmed MEM_RAT writes are NOT
+ *     KCACHE bank 14.  A probe on Palm shows that MEM_RAT writes are NOT
  *     bounds-checked by hardware.  Two tiers:
  *       Tier 1 (IF/ENDIF): graphics UAV path — costs 1 CF stack entry.
  *       Tier 2 (math predication): compute store_global path — costs 0

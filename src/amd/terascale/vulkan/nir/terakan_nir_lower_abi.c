@@ -421,6 +421,50 @@ terakan_nir_load_robustness_slot_u32(nir_builder * const b,
    return nir_bcsel(b, nir_ine_imm(b, sel1, 0), hi, lo);
 }
 
+/* Loads the cube count of a cube array view. The r600 backend would take it from
+ * constant bank 15, where Terakan keeps push constants.
+ *
+ * `resource_index` is the descriptor at array index 0 of the binding.
+ */
+static nir_def *
+terakan_nir_load_cube_layer_count(nir_builder * const b, unsigned const resource_index,
+                                  nir_def * const array_index,
+                                  struct terakan_nir_lower_bindings_state * const state)
+{
+   unsigned first_slot;
+   if (unlikely(!terakan_cube_layer_count_slot(
+          &state->layout->shader_cube_layer_count_maps[b->shader->info.stage], resource_index,
+          &first_slot))) {
+      assert(!"The pipeline layout gives every sampled and storage image a slot");
+      return nir_imm_int(b, 0);
+   }
+
+   *state->kcache_needed |= (uint16_t)1 << TERAKAN_KCACHE_BUFFER_ROBUSTNESS_METADATA;
+
+   nir_def *dword;
+   nir_def *shift;
+   if (array_index == NULL || nir_def_is_const(array_index)) {
+      unsigned const slot =
+         first_slot + (array_index != NULL ? nir_def_as_load_const(array_index)->value[0].u32 : 0u);
+      dword = nir_imm_int(b, (int)(slot / TERAKAN_CUBE_LAYER_COUNT_SLOTS_PER_DWORD));
+      shift = nir_imm_int(b, (int)(slot % TERAKAN_CUBE_LAYER_COUNT_SLOTS_PER_DWORD *
+                                   TERAKAN_CUBE_LAYER_COUNT_BITS));
+   } else {
+      /* 171 / 512 rounds down to a third for every slot below 256. */
+      static_assert(TERAKAN_CUBE_LAYER_COUNT_SLOTS_PER_DWORD == 3 &&
+                       TERAKAN_CUBE_LAYER_COUNT_SLOT_COUNT <= 256,
+                    "the division by the slots per dword");
+      nir_def * const slot = nir_iadd_imm(b, array_index, first_slot);
+      dword = nir_ushr_imm(b, nir_imul_imm(b, slot, 171), 9);
+      shift = nir_imul_imm(b, nir_isub(b, slot, nir_imul_imm(b, dword, 3)),
+                           TERAKAN_CUBE_LAYER_COUNT_BITS);
+   }
+
+   nir_def * const counts =
+      terakan_nir_load_robustness_slot_u32(b, TERAKAN_CUBE_LAYER_COUNT_FIRST_DWORD, dword);
+   return nir_iand_imm(b, nir_ushr(b, counts, shift), TERAKAN_CUBE_LAYER_COUNT_MASK);
+}
+
 /*
  * terakan_nir_emit_write_guard
  *
@@ -636,6 +680,20 @@ terakan_nir_lower_bindings_instr_tex(nir_builder * const b, nir_tex_instr * cons
                        resource_index_base + binding.array_index_range_first,
                        resource_index_base + binding.array_index_range_last);
       shader_nir_progress = true;
+
+      if (tex->op == nir_texop_txs && tex->is_array &&
+          tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) {
+         b->cursor = nir_after_instr(&tex->instr);
+         nir_def * const layers =
+            terakan_nir_load_cube_layer_count(b, resource_index_base, binding.array_index, state);
+         tex->is_array = false;
+         tex->def.num_components = 2;
+         nir_def * const size =
+            nir_vec3(b, nir_channel(b, &tex->def, 0), nir_channel(b, &tex->def, 1),
+                     nir_u2uN(b, layers, tex->def.bit_size));
+         nir_def_rewrite_uses_after(&tex->def, size);
+      }
+
       tex->texture_index = resource_index_base;
       if (binding.array_index != NULL) {
          if (nir_def_instr(binding.array_index)->type == nir_instr_type_load_const) {
@@ -1858,15 +1916,22 @@ terakan_nir_lower_bindings_instr_image_deref_size(
    }
    /* SFN reads the level of every size query that is not a buffer query. */
    bool const has_lod = image_dim != GLSL_SAMPLER_DIM_BUF;
+   bool const is_cube_array = image_is_array && image_dim == GLSL_SAMPLER_DIM_CUBE;
 
-   nir_def * const sized = nir_txs(
+   nir_def *sized = nir_txs(
       b,
       .texture_index = texture_index,
       .texture_offset = texture_offset,
       .lod = has_lod ? nir_imm_zero(b, 1, 32) : NULL,
       .dim = image_dim,
-      .is_array = image_is_array,
+      .is_array = image_is_array && !is_cube_array,
       .dest_type = nir_type_int32);
+   if (is_cube_array) {
+      sized = nir_vec3(b, nir_channel(b, sized, 0), nir_channel(b, sized, 1),
+                       terakan_nir_load_cube_layer_count(
+                          b, resource_index_base - TERAKAN_SAMPLER_HW_COUNT_PER_STAGE,
+                          binding.array_index, state));
+   }
 
    nir_def_rewrite_uses(&intrin->def, nir_trim_vector(b, sized, intrin->def.num_components));
    nir_instr_remove(&intrin->instr);
