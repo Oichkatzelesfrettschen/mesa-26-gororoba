@@ -28,8 +28,6 @@ REQUIRED_OPTIONS = {
     "gbm-backends-path": "/usr/lib/gbm",
     "build-tests": True,
     "werror": True,
-    "llvm": "disabled",
-    "draw-use-llvm": False,
     "glx": "dri",
     "egl": "enabled",
     "gbm": "enabled",
@@ -113,6 +111,16 @@ def check_configuration(builddir: Path) -> tuple[dict[str, object], dict[str, ob
             raise ValueError(
                 f"package {option} disagrees with its profile dependency closure"
             )
+    # r300_parse_chipset() gives PCI 1002:5974 no vertex unit, so the CPU runs its
+    # vertex shaders. The release package compiles them with LLVM, and the debug
+    # packages keep the C interpreter.
+    release = expected_buildtype == "release"
+    for option, expected in (
+        ("llvm", "enabled" if release else "disabled"),
+        ("draw-use-llvm", release),
+    ):
+        if options.get(option) != expected:
+            raise ValueError(f"package {option} disagrees with its profile")
     optimization = "0" if expected_buildtype == "debug" else "2"
     if options.get("optimization") != optimization:
         raise ValueError("package optimization disagrees with its profile")

@@ -85,9 +85,13 @@ def package_fixture(tmp_path: Path) -> tuple[Path, dict[str, str]]:
         )
     binaries = root / "bin"
     binaries.mkdir()
-    for compiler in ("clang-22", "clang++-22"):
-        executable = binaries / compiler
-        executable.write_text("#!/bin/sh\nprintf '%s\\n' 'clang version 22.0.0'\n")
+    for tool, version in (
+        ("clang-22", "clang version 22.0.0"),
+        ("clang++-22", "clang version 22.0.0"),
+        ("llvm-config-22", "22.0.0"),
+    ):
+        executable = binaries / tool
+        executable.write_text(f"#!/bin/sh\nprintf '%s\\n' '{version}'\n")
         executable.chmod(0o755)
     meson = binaries / "meson"
     meson.write_text(
