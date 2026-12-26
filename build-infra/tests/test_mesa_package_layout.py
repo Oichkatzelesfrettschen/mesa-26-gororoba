@@ -98,7 +98,9 @@ def configured_build(tmp_path: Path) -> Path:
     return builddir
 
 
-@pytest.mark.parametrize(("option", "value"), [("llvm", "disabled"), ("draw-use-llvm", False)])
+@pytest.mark.parametrize(
+    ("option", "value"), [("llvm", "disabled"), ("draw-use-llvm", False)]
+)
 def test_release_package_needs_llvm_vertex_shaders(
     configured_build: Path, option: str, value: object
 ) -> None:
