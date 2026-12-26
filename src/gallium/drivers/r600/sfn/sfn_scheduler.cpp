@@ -140,6 +140,15 @@ struct ArrayChanHash
 
 using ArrayCheckSet = std::unordered_set<std::pair<int, int>, ArrayChanHash>;
 
+static bool
+instr_precedes(const Instr *lhs, const Instr *rhs)
+{
+   if (lhs->block_id() != rhs->block_id())
+      return lhs->block_id() < rhs->block_id();
+
+   return lhs->index() < rhs->index();
+}
+
 static int
 vec_channel_fit_score(const AluInstr *instr, unsigned free_vec_mask)
 {
@@ -256,7 +265,7 @@ prioritize_vec_ready_for_group(std::list<AluInstr *>& ready, unsigned free_vec_m
       if (lhs_kc != rhs_kc)
          return lhs_kc < rhs_kc;
 
-      return lhs < rhs;
+      return instr_precedes(lhs, rhs);
    });
 }
 
@@ -790,15 +799,6 @@ BlockScheduler::report_pv_chain_stats()
            << pv_ratio << "%), "
            << m_pv_total_substitutions << " substitutions, "
            << "max chain=" << m_pv_max_chain << "\n";
-}
-
-static bool
-instr_precedes(const Instr *lhs, const Instr *rhs)
-{
-   if (lhs->block_id() != rhs->block_id())
-      return lhs->block_id() < rhs->block_id();
-
-   return lhs->index() < rhs->index();
 }
 
 static Instr *

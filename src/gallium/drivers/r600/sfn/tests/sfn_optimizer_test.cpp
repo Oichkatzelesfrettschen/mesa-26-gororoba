@@ -347,6 +347,8 @@ ALU_GROUP_BEGIN
   ALU MOV S3.y@chgr : A0[1].x {W}
   ALU MOV S3.z@chgr : A0[2].x {WL}
 ALU_GROUP_END
+BLOCK_END
+BLOCK_START ALU
 ALU_GROUP_BEGIN
   ALU MOV S3.w@chgr : A0[3].x {WL}
 ALU_GROUP_END
@@ -1262,15 +1264,17 @@ ALU_GROUP_BEGIN
 ALU_GROUP_END
 ALU_GROUP_BEGIN
    ALU ADD __.z : KC0[0].z KC0[2].z {}
-   ALU ADD S1.w@chan : KC0[0].w KC0[2].w {WL}
+   ALU ADD __.w : KC0[0].w KC0[2].w {L}
 ALU_GROUP_END
 ALU_GROUP_BEGIN
-   ALU ADD S2.x@chgr : A1[1].x KC0[0].y {W}
-   ALU ADD S2.y@chgr : KC0[1].y I[PV].z {WL}
+   ALU ADD S2.y@chgr : KC0[1].y I[PV].z {W}
+   ALU ADD S2.z@chgr : KC0[1].z I[PV].w {W}
+   ALU ADD S2.w@chgr : KC0[1].w I[PV].w {WL}
 ALU_GROUP_END
+BLOCK_END
+BLOCK_START ALU
 ALU_GROUP_BEGIN
-   ALU ADD S2.z@chgr : KC0[1].z S1.w@chan{s} {W}
-   ALU ADD S2.w@chgr : KC0[1].w S1.w@chan{s} {WL}
+   ALU ADD S2.x@chgr : A1[1].x KC0[0].y {WL}
 ALU_GROUP_END
 BLOCK_END
 BLOCK_START

@@ -102,12 +102,6 @@ AluGroup::add_trans_instructions(AluInstr *instr)
    if (instr->has_alu_flag(alu_is_lds))
       return false;
 
-   /* A VLIW5 group with an inline literal in a vector slot uses the literal
-    * path for the T slot, so a trans instruction cannot execute in the same
-    * group. */
-   if (m_readports_reserver.m_nliterals > 0)
-      return false;
-
    auto opinfo = alu_ops.find(instr->opcode());
    assert(opinfo != alu_ops.end());
 
@@ -217,8 +211,8 @@ AluGroup::add_vec_instructions(AluInstr *instr)
       if (!trace_reject)
          return;
 
-      sfn_log << SfnLog::err
-              << "DEBUG_TOPO_REJECT: reason=" << reason
+      sfn_log << SfnLog::schedule
+              << "slot reject: reason=" << reason
               << " vec=" << *instr
               << " pref_chan=" << preferred_chan
               << " occupied_mask=" << vec_occupied_mask(m_slots)
@@ -370,15 +364,6 @@ AluGroup::update_readport_reserver_trans(AluReadportReservation& readports_evalu
 bool
 AluGroup::try_readport(AluInstr *instr, AluBankSwizzle cycle)
 {
-   /* A vector instruction with an inline literal would make the T slot carry
-    * the literal instead of the already scheduled trans instruction. */
-   if (m_slots[4]) {
-      for (unsigned i = 0; i < instr->n_sources(); ++i) {
-         if (instr->psrc(i) && instr->psrc(i)->as_literal())
-            return false;
-      }
-   }
-
    int preferred_chan = instr->dest_chan();
    AluReadportReservation readports_evaluator = m_readports_reserver;
    bool readport_ok = readports_evaluator.schedule_vec_instruction(*instr, cycle);
@@ -433,11 +418,11 @@ AluGroup::try_readport(AluInstr *instr, AluBankSwizzle cycle)
    if ((m_slots[4] && m_slots[4]->has_alu_flag(alu_is_trans)) ||
        (!instr->has_alu_flag(alu_is_lds) &&
         instr->opcode() == op3_muladd_ieee)) {
-      sfn_log << SfnLog::err;
+      sfn_log << SfnLog::schedule;
       if (m_slots[4] && m_slots[4]->has_alu_flag(alu_is_trans))
-         sfn_log << "DEBUG_REJECT: trans anchor " << *m_slots[4];
+         sfn_log << "read port reject: trans anchor " << *m_slots[4];
       else
-         sfn_log << "DEBUG_REJECT_PRETRANS: no-trans-anchor";
+         sfn_log << "read port reject: no trans anchor";
       sfn_log << " blocked vec " << *instr
               << " at chan " << preferred_chan
               << " swz " << cycle
