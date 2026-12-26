@@ -3,7 +3,7 @@
 pkgname=mesa-gororoba-debug-optimized
 epoch=2
 pkgver=26.2.0
-pkgrel=35
+pkgrel=36
 pkgdesc='Mesa r300/R3V stock system replacement (debugoptimized, x86-64 baseline)'
 _variant=debugoptimized
 _profile=3_r300_full_debug_optimized_x86_64v1-clang22-distcc-cache
@@ -14,7 +14,7 @@ source=("mesa-source::git+https://github.com/Oichkatzelesfrettschen/mesa-26-goro
         '90-mesa-gororoba-r300.conf'
         '20-rs482-modesetting-glamor.conf')
 sha256sums=('SKIP'
-            '7296f26576d746426a6bdef84850c8ce232e2e956447c522b33f11fc59a8fc2f'
+            '6d1e0fcbffaa7a367a048b54391bab01aa0a1e187a2accb549859347941c5459'
             '141ea65ad167acf97152f8353935580d20fdb474f2c4a594c38f1864ba0fe0dd'
             '36d6b0bd829ad2af900e8f0144e1056cbd417f7fef834de6a30db29775b7f513'
             '098ae9caee036317b88342a4d3bc0140a8be86af615c148b866f502ea186c254'
