@@ -417,6 +417,17 @@ static void r300_init_states(struct pipe_context *pipe)
     }
 }
 
+/* The winsys reports a completed reset once per context, which is how an
+ * application learns that it can create a new one, and a parked GPU on every
+ * call. */
+static enum pipe_reset_status
+r300_get_device_reset_status(struct pipe_context *context)
+{
+    struct r300_context *r300 = r300_context(context);
+
+    return r300->rws->ctx_query_reset_status(r300->ctx, false, NULL, NULL);
+}
+
 struct pipe_context* r300_create_context(struct pipe_screen* screen,
                                          void *priv, unsigned flags)
 {
@@ -501,6 +512,8 @@ struct pipe_context* r300_create_context(struct pipe_screen* screen,
         guard->horz_clip = 1.0f;
         guard->horz_disc = 1.0f;
     }
+
+    r300->context.get_device_reset_status = r300_get_device_reset_status;
 
     r300_init_blit_functions(r300);
     r300_init_flush_functions(r300);

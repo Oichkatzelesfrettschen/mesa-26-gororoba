@@ -821,6 +821,14 @@ radeon_drm_ctx_query_reset_status(struct radeon_winsys_ctx *rctx, bool full_rese
 {
    struct radeon_ctx *ctx = (struct radeon_ctx*)rctx;
 
+   if (p_atomic_read(&ctx->ws->gpu_parked)) {
+      if (needs_reset)
+         *needs_reset = true;
+      if (reset_completed)
+         *reset_completed = false;
+      return PIPE_UNKNOWN_CONTEXT_RESET;
+   }
+
    unsigned latest = radeon_drm_get_gpu_reset_counter(ctx->ws);
 
    if (ctx->gpu_reset_counter == latest) {
@@ -1244,6 +1252,10 @@ void radeon_drm_cs_emit_ioctl_oneshot(void *job, void *gdata, int thread_index)
 
    r = drmCommandWriteRead(csc->fd, DRM_RADEON_CS,
                            &csc->cs, sizeof(struct drm_radeon_cs));
+
+   /* Another error says nothing about the GPU, so it keeps the state. */
+   if (r == 0 || r == -EIO)
+      p_atomic_set(&cs->ws->gpu_parked, r == -EIO);
 
    r300_trace_finish_trace(cs, csc, &trace, r);
 
@@ -1697,8 +1709,8 @@ radeon_drm_cs_add_fence_dependency(struct radeon_cmdbuf *rcs,
     *                                         cs_flush()
     *  cs_flush()
     *
-    * We currently assume that this does not happen because we don't support
-    * asynchronous flushes on Radeon.
+    * The winsys assumes that this order does not occur, because it does not
+    * support asynchronous flushes.
     */
 }
 

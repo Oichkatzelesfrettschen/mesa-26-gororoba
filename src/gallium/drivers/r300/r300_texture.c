@@ -13,6 +13,7 @@
 #include "r300_transfer.h"
 #include "r300_screen.h"
 
+#include "drm-uapi/drm_fourcc.h"
 #include "util/format/u_format.h"
 #include "util/format/u_format_s3tc.h"
 #include "util/u_math.h"
@@ -1124,6 +1125,13 @@ bool r300_resource_get_handle(struct pipe_screen* screen,
 
     whandle->stride = tex->tex.stride_in_bytes[0];
     whandle->offset = 0;
+    whandle->size = tex->buf->size;
+    /* No format modifier describes the tiling of these chips. The kernel keeps
+     * the layout with the buffer (DRM_RADEON_GEM_SET_TILING), and
+     * r300_texture_from_handle reads it back. */
+    whandle->modifier = tex->tex.microtile == RADEON_LAYOUT_LINEAR &&
+                        tex->tex.macrotile[0] == RADEON_LAYOUT_LINEAR ?
+                        DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_INVALID;
 
     return rws->buffer_get_handle(rws, tex->buf, whandle);
 }

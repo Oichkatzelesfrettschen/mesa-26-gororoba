@@ -72,6 +72,18 @@ PUBLIC uint64_t drm_shim_test_radeon_hyperz_acquire_ioctls(void);
 PUBLIC uint64_t drm_shim_test_radeon_hyperz_release_ioctls(void);
 PUBLIC bool drm_shim_test_radeon_hyperz_owned(void);
 
+/* Gets every submitted command buffer.  The call runs on the thread that
+ * submits. */
+typedef void (*radeon_shim_cs_observer)(const uint32_t *ib, uint32_t dwords);
+static _Atomic(radeon_shim_cs_observer) radeon_cs_observer;
+PUBLIC void drm_shim_test_radeon_observe_cs(radeon_shim_cs_observer observer);
+
+PUBLIC void
+drm_shim_test_radeon_observe_cs(radeon_shim_cs_observer observer)
+{
+   atomic_store(&radeon_cs_observer, observer);
+}
+
 PUBLIC uint64_t
 drm_shim_test_radeon_cs_ioctls(void)
 {
@@ -103,6 +115,23 @@ radeon_ioctl_cs(int fd, unsigned long request, void *arg)
    const char *failure = getenv("R3V_NATIVE_SHIM_CS_REFUSE");
    if (failure != NULL && strcmp(failure, "1") == 0)
       return -EINVAL;
+   /* The kernel refuses every submission of a GPU that its reset could not
+    * bring back. */
+   const char *parked = getenv("RADEON_SHIM_GPU_PARKED");
+   if (parked != NULL && strcmp(parked, "1") == 0)
+      return -EIO;
+
+   radeon_shim_cs_observer observer = atomic_load(&radeon_cs_observer);
+   if (observer != NULL) {
+      const struct drm_radeon_cs *cs = arg;
+      const uint64_t *chunks = (const uint64_t *)(uintptr_t)cs->chunks;
+      for (uint32_t i = 0; i < cs->num_chunks; i++) {
+         const struct drm_radeon_cs_chunk *chunk =
+            (const struct drm_radeon_cs_chunk *)(uintptr_t)chunks[i];
+         if (chunk->chunk_id == RADEON_CHUNK_ID_IB)
+            observer((const uint32_t *)(uintptr_t)chunk->chunk_data, chunk->length_dw);
+      }
+   }
    return 0;
 }
 
@@ -133,9 +162,11 @@ radeon_ioctl_info(int fd, unsigned long request, void *arg)
       *value = true;
       return 0;
 
-   case RADEON_INFO_GPU_RESET_COUNTER:
-      *value = 0;
+   case RADEON_INFO_GPU_RESET_COUNTER: {
+      const char *resets = getenv("RADEON_SHIM_GPU_RESETS");
+      *value = resets != NULL ? (uint32_t)strtoul(resets, NULL, 10) : 0;
       return 0;
+   }
 
    case RADEON_INFO_WANT_HYPERZ: {
       struct shim_fd *applier = drm_shim_fd_lookup(fd);

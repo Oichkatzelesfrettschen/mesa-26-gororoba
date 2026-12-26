@@ -197,6 +197,18 @@ driver_r600 = declare_dependency(
 
 if with_tests
   subdir('sfn/tests')
+
+  test(
+    'r600-export-handle',
+    executable(
+      'r600_export_handle_test',
+      files('tests/r600_export_handle_test.c'),
+      c_args : r600_c_args,
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [r600_test_dep, idep_mesautil],
+    ),
+    suite : ['r600'],
+  )
 endif
 
 

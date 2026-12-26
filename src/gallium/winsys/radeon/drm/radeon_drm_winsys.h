@@ -72,6 +72,10 @@ struct radeon_drm_winsys {
    bool check_vm;
    bool noop_cs;
 
+   /* The kernel refused the last submission with -EIO: a reset failed and the
+    * GPU is parked. Written by the submission thread, accessed atomically. */
+   bool gpu_parked;
+
    struct radeon_surface_manager *surf_man;
 
    uint32_t num_cpus;      /* Number of CPUs. */
