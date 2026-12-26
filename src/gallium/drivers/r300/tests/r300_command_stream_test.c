@@ -54,8 +54,11 @@ observe(const uint32_t *ib, uint32_t dwords)
       if (type == 0) {
          const uint32_t reg = header & 0x1fff;
          const bool one_reg = header & (1u << 15);
-         for (uint32_t j = 0; j < count && i + j < dwords; j++)
-            regs[reg + (one_reg ? 0 : j)] = ib[i + j];
+         for (uint32_t j = 0; j < count && i + j < dwords; j++) {
+            const uint32_t index = reg + (one_reg ? 0 : j);
+            if (index < REG_COUNT)
+               regs[index] = ib[i + j];
+         }
       } else if (type == 3) {
          const uint32_t op = header & 0xff00;
          if ((op == R300_PACKET3_3D_DRAW_VBUF_2 || op == R300_PACKET3_3D_DRAW_IMMD_2 ||
@@ -235,6 +238,8 @@ begin(const char *vs, const char *fs, unsigned vertices)
       exit(1);
    }
    glFinish_p();
+   /* A new context emits all its state with its first draw. */
+   memset(regs, 0, sizeof(regs));
    draw_count = 0;
    submissions = 0;
 }
@@ -344,7 +349,9 @@ case_masked_write(void)
 }
 
 /* Every upload submits its copy.  The state tracker adds a flush for each fifth
- * of the budget: 8 for 24 MiB at 16 MiB, and 2 at the default of 64 MiB. */
+ * of the budget: 8 for 24 MiB at 16 MiB, and 2 at the default of 64 MiB.  The
+ * last flush makes the count safe to read, because the winsys submits on its
+ * own thread. */
 static void
 case_upload_budget(void)
 {
@@ -358,9 +365,9 @@ case_upload_budget(void)
    submissions = 0;
    for (unsigned i = 0; i < uploads; i++)
       glTexSubImage2D_p(GL_TEXTURE_2D, 0, 0, 0, size, size, GL_RGBA, GL_UNSIGNED_BYTE, texels);
-   printf("submissions during the upload: %u\n", submissions);
-   expect("a large upload stays inside the budget", submissions >= uploads + 4);
    glFinish_p();
+   printf("submissions for the upload: %u\n", submissions);
+   expect("a large upload stays inside the budget", submissions >= uploads + 6);
    free(texels);
 }
 

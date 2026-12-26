@@ -155,6 +155,7 @@ main(void)
 
    setenv("RADEON_SHIM_GPU_RESETS", "1", 1);
    expect("a completed reset is reported", get_reset_status() != GL_NO_ERROR);
+   /* The state tracker repeats its first report once. */
    (void)count_resets(8);
    expect("a completed reset later reads as no error", count_resets(8) == 0);
 
