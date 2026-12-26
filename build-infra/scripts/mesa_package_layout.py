@@ -111,8 +111,9 @@ def check_configuration(builddir: Path) -> tuple[dict[str, object], dict[str, ob
             raise ValueError(
                 f"package {option} disagrees with its profile dependency closure"
             )
-    # The CPU runs the vertex shaders of this chip. The release package compiles
-    # them with LLVM, and the debug packages keep the C interpreter.
+    # r300_parse_chipset() gives PCI 1002:5974 no vertex unit, so the CPU runs its
+    # vertex shaders. The release package compiles them with LLVM, and the debug
+    # packages keep the C interpreter.
     release = expected_buildtype == "release"
     for option, expected in (
         ("llvm", "enabled" if release else "disabled"),

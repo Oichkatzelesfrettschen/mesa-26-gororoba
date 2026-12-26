@@ -114,6 +114,12 @@ def test_release_package_needs_llvm_vertex_shaders(
         layout.check_configuration(configured_build)
 
 
+def test_session_files_leave_the_vertex_backend_to_the_build() -> None:
+    for name in ("90-mesa-gororoba-r300.conf", "mesa-gororoba-env.sh"):
+        text = (ROOT / "packaging/mesa-gororoba" / name).read_text()
+        assert "DRAW_USE_LLVM" not in text
+
+
 @pytest.fixture
 def r3v_shared_object(tmp_path_factory: pytest.TempPathFactory) -> Path:
     output = tmp_path_factory.mktemp("r3v-elf") / "libvulkan_r3v.so"

@@ -57,14 +57,19 @@ annotations, libunwind, Perfetto CPU-side timeline hooks, standalone compiler
 tools, and the mesa overlay/device-select Vulkan layers.  The release profile
 keeps those debug-only surfaces out of the artifact.
 
-RS485M has no vertex unit, so the CPU runs every vertex shader.  The release
-profile compiles them with LLVM.  A run on RS485M on 2026-06-08 gave these
-glmark2 frame rates with LLVM and with `DRAW_USE_LLVM=0` on the same build:
-build 126 and 21, bump 38 and 4, shadow 60 and 15, refract 9 and 2.  Scenes
-bound by fragments stay equal (effect2d 30 and 30, desktop 31 and 32).
+RS485M (PCI `1002:5974`, subsystem `1028:022a`) has no vertex unit:
+`r300_parse_chipset()` in `src/amd/r300/common/r300_chipset.c` leaves `has_tcl`
+false for it, so the Gallium draw module runs every vertex shader on the CPU.
+The release profile compiles them with LLVM.  One glmark2 run per setting on
+that part gave these frame rates with LLVM and with `DRAW_USE_LLVM=0` on the
+same build: build 126 and 21, bump 38 and 4, shadow 60 and 15, refract 9 and 2.
+Scenes bound by fragments stay equal (effect2d 30 and 30, desktop 31 and 32).
+The raw output is in `steinmarder-r300`, bundle
+`src/re/r300/results/cachyos_vostro1000_rs482_glmark2_live_20260608T175236Z/`.
 
-Set `DRAW_USE_LLVM=0` for a measurement of the C interpreter, and name the
-setting beside each vertex result.  The debug profiles keep LLVM out, so gdb and
+The package sets no `DRAW_USE_LLVM` in its session files, so the build option
+decides.  Set `DRAW_USE_LLVM=0` for a measurement of the C interpreter, and
+name the setting beside each vertex result.  The debug profiles keep LLVM out, so gdb and
 valgrind see the interpreter.
 
 `egl-native-platform = 'surfaceless'` makes `EGL_DEFAULT_DISPLAY` use the
