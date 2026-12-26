@@ -444,6 +444,9 @@ npot_texture(int width, int height)
    free(texels);
    glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, NPOT_LEVELS - 1);
    glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+   /* The state tracker copies the texture into its final storage at the first
+    * draw. The default repeat mode keeps the option out of that draw. */
+   glDrawArrays_p(GL_TRIANGLES, 0, 3);
    glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
    glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
    return texture;
@@ -459,9 +462,6 @@ sampled_draw(const char *what, unsigned *count)
    glDrawArrays_p(GL_TRIANGLES, 0, 3);
    const struct draw *draw = submitted(what);
    *count = draw_count;
-   for (unsigned i = 0; i < draw_count; i++)
-      printf("%s: draw %u of %u, point 0x%08x, format 0x%08x\n", what, i + 1, draw_count,
-             reg(&draws[i], R300_GA_POINT_SIZE), reg(&draws[i], R300_TX_FORMAT0_0));
    return draw;
 }
 
@@ -477,6 +477,19 @@ samples(const struct draw *draw, unsigned width, unsigned height, unsigned level
       printf("samples %ux%u, %u more levels, mip filter %d\n", (format0 & 0x7ff) + 1,
              ((format0 >> 11) & 0x7ff) + 1, format0 >> 26 & 0xf, mipmap);
    return match;
+}
+
+/* The fragment constants hold the scale 640/1024 and 480/512 in the 24-bit
+ * float format of the chip. */
+static bool
+scales_coordinates(const struct draw *draw)
+{
+   for (unsigned i = 0; i < 32; i++) {
+      if (reg(draw, R300_PFS_PARAM_0_X + 16 * i) == 0x3e4000 &&
+          reg(draw, R300_PFS_PARAM_0_X + 16 * i + 4) == 0x3ee000)
+         return true;
+   }
+   return false;
 }
 
 /* RADEON_DEBUG=npotmip draws the levels of a clamped NPOT texture into a
@@ -500,6 +513,8 @@ case_npot_mipmaps(bool option, bool tcl)
    draw = sampled_draw("NPOT texture", &count);
    expect("a 640x480 texture samples the expected store", samples(draw, width, height, levels));
    expect("the first draw fills the copy once per level", count == copies + 1);
+   expect("the shader scales its coordinates only for the copy",
+          scales_coordinates(draw) == option);
    if (option && tcl) {
       /* The rectangle of the blitter carries its texture coordinates here. */
       bool full = true;
