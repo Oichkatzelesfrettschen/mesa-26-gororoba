@@ -459,6 +459,9 @@ sampled_draw(const char *what, unsigned *count)
    glDrawArrays_p(GL_TRIANGLES, 0, 3);
    const struct draw *draw = submitted(what);
    *count = draw_count;
+   for (unsigned i = 0; i < draw_count; i++)
+      printf("%s: draw %u of %u, point 0x%08x, format 0x%08x\n", what, i + 1, draw_count,
+             reg(&draws[i], R300_GA_POINT_SIZE), reg(&draws[i], R300_TX_FORMAT0_0));
    return draw;
 }
 
@@ -469,10 +472,10 @@ samples(const struct draw *draw, unsigned width, unsigned height, unsigned level
    const bool mipmap = reg(draw, R300_TX_FILTER0_0) & R300_TX_MIN_FILTER_MIP_MASK;
    const bool match = (format0 & 0x7ff) == width - 1 &&
                       ((format0 >> 11) & 0x7ff) == height - 1 &&
-                      format0 >> 26 == levels && mipmap == (levels != 0);
+                      (format0 >> 26 & 0xf) == levels && mipmap == (levels != 0);
    if (!match)
       printf("samples %ux%u, %u more levels, mip filter %d\n", (format0 & 0x7ff) + 1,
-             ((format0 >> 11) & 0x7ff) + 1, format0 >> 26, mipmap);
+             ((format0 >> 11) & 0x7ff) + 1, format0 >> 26 & 0xf, mipmap);
    return match;
 }
 
