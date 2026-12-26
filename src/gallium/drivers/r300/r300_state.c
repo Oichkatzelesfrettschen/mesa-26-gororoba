@@ -1263,6 +1263,13 @@ r300_set_framebuffer_state(struct pipe_context* pipe,
         r300_mark_atom_dirty(r300, &r300->dsa_state);
     }
 
+    /* Draws can write a texture for as long as it is bound, so count when it
+     * is bound and again when it is released. */
+    for (i = 0; i < current_state->nr_cbufs; i++)
+        r300_count_texture_write(current_state->cbufs[i].texture);
+    for (i = 0; i < state->nr_cbufs; i++)
+        r300_count_texture_write(state->cbufs[i].texture);
+
     r300_framebuffer_init(pipe, state, r300->fb_cbufs, &r300->fb_zsbuf);
     util_copy_framebuffer_state(r300->fb_state.state, state);
 
@@ -2161,6 +2168,7 @@ static void r300_bind_sampler_states(struct pipe_context* pipe,
 
     memcpy(state->sampler_states, states, sizeof(void*) * count);
     state->sampler_state_count = count;
+    memset(state->padded_views, 0, sizeof(state->padded_views));
 
     r300_mark_atom_dirty(r300, &r300->textures_state);
 }
@@ -2214,6 +2222,8 @@ static void r300_set_sampler_views(struct pipe_context* pipe,
     if (shader != MESA_SHADER_FRAGMENT || count > tex_units) {
        return;
     }
+
+    memset(state->padded_views, 0, sizeof(state->padded_views));
 
     /* Calculate the real number of views. */
     for (i = 0; i < count; i++) {
@@ -2331,6 +2341,8 @@ static void
 r300_sampler_view_destroy(struct pipe_context *pipe,
                           struct pipe_sampler_view *view)
 {
+   pipe_sampler_view_reference(
+      &((struct r300_sampler_view *)view)->padded_view, NULL);
    pipe_resource_reference(&view->texture, NULL);
    FREE(view);
 }

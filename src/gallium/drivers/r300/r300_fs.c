@@ -105,7 +105,7 @@ void r300_fragment_program_get_external_state(
 
     for (i = 0; i < texstate->sampler_state_count; i++) {
         struct r300_sampler_state *s = texstate->sampler_states[i];
-        struct r300_sampler_view *v = texstate->sampler_views[i];
+        struct r300_sampler_view *v = r300_unit_view(texstate, i);
         struct r300_resource *t;
 
         if (!s || !v) {
@@ -131,6 +131,8 @@ void r300_fragment_program_get_external_state(
                 RC_MAKE_SWIZZLE(v->swizzle[0], v->swizzle[1],
                                 v->swizzle[2], v->swizzle[3]);
         }
+
+        state->unit[i].scale_coords_before_fetch = v->scale_coords;
 
         if (t->tex.is_npot) {
             if (t->b.target == PIPE_TEXTURE_CUBE) {

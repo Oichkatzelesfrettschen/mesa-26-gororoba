@@ -65,6 +65,16 @@ static void r300_flush_and_cleanup(struct r300_context *r300, unsigned flags,
         OUT_CS(0x6666666);
     }
 
+    /* Another context can sample a texture that stays bound here, once this
+     * command stream is submitted. */
+    if (SCREEN_DBG_ON(r300->screen, DBG_NPOT_MIPMAP)) {
+        const struct pipe_framebuffer_state *fb = r300->fb_state.state;
+        for (unsigned i = 0; i < fb->nr_cbufs; i++) {
+            if (fb->cbufs[i].texture)
+                r300_count_texture_write(fb->cbufs[i].texture);
+        }
+    }
+
     r300->flush_counter++;
     r300->rws->cs_flush(&r300->cs, flags, fence);
     r300->draw_emitted_this_cs = false;

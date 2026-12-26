@@ -606,6 +606,50 @@ check_npot_cube_gradient_level(const double dir[3], double grads[2][3],
    ralloc_free(b.shader);
 }
 
+/* A texture that fills the start of a larger 2D copy: the coordinate and the
+ * gradients take one scale, and coordinates outside [0, 1] reach the padding
+ * without a clamp. */
+static void
+case_padded_copy_scales_coordinates_and_gradients(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   static const float inputs[3][2] = {{1.5f, -0.25f}, {0.5f, 0.0f}, {0.0f, 0.125f}};
+   static const nir_tex_src_type types[3] = {
+      nir_tex_src_coord, nir_tex_src_ddx, nir_tex_src_ddy,
+   };
+   float factor = 0.75f;
+   struct r300_fragment_program_external_state fs_state = {0};
+   fs_state.unit[0].scale_coords_before_fetch = true;
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &options, "padded_copy_txd");
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+   tex->op = nir_texop_txd;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   for (unsigned i = 0; i < 3; i++)
+      tex->src[i] = nir_tex_src_for_ssa(
+         types[i], nir_imm_vec2(&b, inputs[i][0], inputs[i][1]));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_to_rc_lower_backend_tex(b.shader, &fs_state, true,
+                               load_cube_scale_state, &factor);
+   nir_opt_constant_folding(b.shader);
+
+   bool scaled = true;
+   for (unsigned i = 0; i < 3; i++) {
+      const int index = nir_tex_instr_src_index(tex, types[i]);
+      scaled &= index >= 0 && nir_src_is_const(tex->src[index].src);
+      for (unsigned c = 0; scaled && c < 2; c++)
+         scaled &= nir_src_comp_as_float(tex->src[index].src, c) ==
+                   inputs[i][c] * factor;
+   }
+   CHECK(scaled, "a padded copy scales the coordinate and both gradients");
+   ralloc_free(b.shader);
+}
+
 static void
 case_npot_cube_gradients_select_the_unpadded_level(void)
 {
@@ -712,6 +756,7 @@ main(void)
    case_fsub_emits_add_with_negated_rhs();
    case_fcsel_gt_emits_cmp_with_negated_condition();
    case_continue_construct_is_lowered_before_emit();
+   case_padded_copy_scales_coordinates_and_gradients();
    case_npot_cube_gradients_select_the_unpadded_level();
    case_npot_wrap_modes_act_per_coordinate();
 

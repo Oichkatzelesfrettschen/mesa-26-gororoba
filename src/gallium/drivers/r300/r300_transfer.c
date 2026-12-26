@@ -320,6 +320,9 @@ void r300_texture_transfer_unmap(struct pipe_context *ctx,
         r300_copy_b5g6r5_map(transfer, trans->map, trans->cpu_map);
 #endif
 
+    if (transfer->usage & PIPE_MAP_WRITE)
+        r300_count_texture_write(transfer->resource);
+
     if (trans->linear_texture) {
         if (transfer->usage & PIPE_MAP_WRITE) {
             r300_copy_into_tiled_texture(ctx, trans);

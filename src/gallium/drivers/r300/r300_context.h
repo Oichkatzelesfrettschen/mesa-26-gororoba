@@ -216,6 +216,15 @@ struct r300_sampler_view {
 
     /* The texture cache region for this texture. */
     uint32_t texcache_region;
+
+    /* A power-of-two copy that supplies the mipmaps of an NPOT texture, and
+     * the write count of the texture when the copy was drawn. */
+    struct pipe_sampler_view *padded_view;
+    unsigned padded_write_count;
+
+    /* Set on the view of such a copy: the texture fills only this part of it. */
+    bool scale_coords;
+    float coord_scale[2];
 };
 
 struct r300_texture_sampler_state {
@@ -236,6 +245,9 @@ struct r300_textures_state {
     /* Textures. */
     struct r300_sampler_view *sampler_views[16];
     int sampler_view_count;
+    /* The padded copy that replaces a view in the next draw, or NULL. Each
+     * entry belongs to the view in the same slot. */
+    struct r300_sampler_view *padded_views[16];
     /* Sampler states. */
     struct r300_sampler_state *sampler_states[16];
     int sampler_state_count;
@@ -245,6 +257,14 @@ struct r300_textures_state {
     uint32_t tx_enable;         /* R300_TX_ENABLE: 0x4101 */
     struct r300_texture_sampler_state regs[16];
 };
+
+/* The view that the hardware samples on a texture unit. */
+static inline struct r300_sampler_view *
+r300_unit_view(const struct r300_textures_state *state, unsigned unit)
+{
+    return state->padded_views[unit] ? state->padded_views[unit]
+                                     : state->sampler_views[unit];
+}
 
 struct r300_vertex_stream_state {
     /* R300_VAP_PROG_STREAK_CNTL_[0-7] */
@@ -420,7 +440,18 @@ struct r300_resource
     /* This is the level tiling flags were last time set for.
      * It's used to prevent redundant tiling-flags changes from happening.*/
     unsigned surface_level;
+
+    /* Counts the writes that can change a texel, so that a padded copy knows
+     * when it is out of date. Contexts share a texture, so access is atomic. */
+    unsigned write_count;
 };
+
+static inline void
+r300_count_texture_write(struct pipe_resource *texture)
+{
+    if (texture)
+        p_atomic_inc(&((struct r300_resource *)texture)->write_count);
+}
 
 struct r300_vertex_element_state {
     unsigned count;
@@ -989,6 +1020,7 @@ void r300_set_clip_discard_distance(struct r300_context *r300, float distance);
 
 /* r300_blit.c */
 void r300_decompress_zmask(struct r300_context *r300);
+void r300_update_padded_views(struct r300_context *r300);
 void r300_decompress_zmask_locked_unsafe(struct r300_context *r300);
 void r300_decompress_zmask_locked(struct r300_context *r300);
 bool r300_is_blit_supported(enum pipe_format format);

@@ -80,7 +80,7 @@ r300_command_stream_test = executable(
   'r300_command_stream_test',
   'r300_command_stream_test.c',
   include_directories : [inc_include, include_directories('../../../../amd/r300/common')],
-  dependencies : [dep_dl],
+  dependencies : [dep_dl, dep_m, idep_mesautil],
   gnu_symbol_visibility : 'hidden',
 )
 
@@ -96,4 +96,21 @@ foreach chip : [
     depends : [libegl, libgallium_dri, libradeon_noop_drm_shim],
     suite : ['r300'],
   )
+
+  # r300 does not advertise full NPOT textures, so the override admits their
+  # mipmaps. The second run shows what the same calls do without the option.
+  foreach option : [['on', 'npotmip'], ['off', '']]
+    test(
+      'r300-npot-mipmap-@0@-@1@'.format(option[0], chip[0]),
+      r300_command_stream_test,
+      args : [chip[2], 'npot'],
+      env : r300_shim_env + {
+        'RADEON_GPU_ID' : chip[1],
+        'RADEON_DEBUG' : option[1],
+        'MESA_EXTENSION_OVERRIDE' : '+GL_ARB_texture_non_power_of_two',
+      },
+      depends : [libegl, libgallium_dri, libradeon_noop_drm_shim],
+      suite : ['r300'],
+    )
+  endforeach
 endforeach

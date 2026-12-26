@@ -124,6 +124,7 @@ r300_hyperz_pipe_count(const struct r300_screen *screen)
 #define DBG_IEEEMATH    (1 << 26)
 #define DBG_FFMATH      (1 << 27)
 #define DBG_DUMMYSH     (1 << 28)
+#define DBG_NPOT_MIPMAP (1 << 29)
 /*@}*/
 static inline bool SCREEN_DBG_ON(struct r300_screen * screen, unsigned flags)
 {
