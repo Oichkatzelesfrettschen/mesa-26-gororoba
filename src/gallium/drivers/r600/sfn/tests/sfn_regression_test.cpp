@@ -73,8 +73,9 @@ count_alu_clauses(Shader& sh)
    return clauses;
 }
 
-/* A group holds five instructions and up to four literals, so a literal in a
- * vector slot leaves the T slot usable.
+/* AMD Evergreen Family Instruction Set Architecture, section 4.3 and table 4.1:
+ * a group holds up to five instructions and two literal slots, so a literal in
+ * a vector slot leaves the T slot usable.
  */
 TEST_F(TestShaderFromNir, LiteralInVectorSlotKeepsTransSlot)
 {
@@ -100,12 +101,26 @@ BLOCK_END)";
 
    auto sh = schedule(from_string(shader_input));
 
-   int groups = 0;
+   std::vector<AluGroup *> groups;
    for (const auto& block : sh->func()) {
-      for (const auto& instr : *block)
-         groups += instr->as_alu_group() != nullptr;
+      for (const auto& instr : *block) {
+         if (auto group = instr->as_alu_group())
+            groups.push_back(group);
+      }
    }
-   EXPECT_EQ(groups, 1);
+   ASSERT_EQ(groups.size(), 1u);
+
+   for (int slot = 0; slot < 4; ++slot) {
+      auto alu = (*groups[0])[slot];
+      ASSERT_TRUE(alu);
+      EXPECT_TRUE(alu->has_alu_flag(alu_write));
+      EXPECT_EQ(alu->opcode(), op2_mul_ieee);
+      EXPECT_EQ(alu->dest()->chan(), slot);
+      EXPECT_TRUE(alu->src(1).as_literal());
+   }
+   auto trans = (*groups[0])[4];
+   ASSERT_TRUE(trans);
+   EXPECT_EQ(trans->opcode(), op2_add);
 }
 
 /* Used-up read ports end the clause after a partly filled group. */
