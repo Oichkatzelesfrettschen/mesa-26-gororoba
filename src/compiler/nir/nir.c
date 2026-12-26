@@ -3080,7 +3080,8 @@ nir_chase_binding(nir_src rsrc)
    nir_binding res = { 0 };
    if (nir_src_is_deref(rsrc)) {
       const struct glsl_type *type = glsl_without_array(nir_src_as_deref(rsrc)->type);
-      bool is_image = glsl_type_is_image(type) || glsl_type_is_sampler(type);
+      bool is_image = glsl_type_is_image(type) || glsl_type_is_sampler(type) ||
+                      glsl_type_is_texture(type);
       while (nir_src_is_deref(rsrc)) {
          nir_deref_instr *deref = nir_src_as_deref(rsrc);
 
