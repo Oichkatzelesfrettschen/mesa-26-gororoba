@@ -627,8 +627,9 @@ terakan_gfx_command_writer_emit_done(struct terakan_gfx_command_writer * const c
  * Implemented:
  *   - UAV write guard (store_ssbo, ssbo_atomic): terakan_nir_emit_write_guard()
  *     in lower_abi.c emits bounds checks reading per-UAV byte sizes from
- *     KCACHE bank 14.  A probe on Palm shows that MEM_RAT writes are NOT
- *     bounds-checked by hardware.  Two tiers:
+ *     KCACHE bank 14.  A probe on Palm (Wrestler GPU, CHIP_PALM, Evergreen /
+ *     TeraScale-2 VLIW5) shows that MEM_RAT writes are NOT bounds-checked by
+ *     hardware.  Two tiers:
  *       Tier 1 (IF/ENDIF): graphics UAV path — costs 1 CF stack entry.
  *       Tier 2 (math predication): compute store_global path — costs 0
  *         CF stack entries.  OOB writes redirected to driver trash page

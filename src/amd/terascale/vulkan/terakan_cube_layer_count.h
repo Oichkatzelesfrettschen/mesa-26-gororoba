@@ -2,11 +2,14 @@
 
 /* Layer counts of cube array views, in cubes, for size queries.
  *
- * GET_TEXTURE_RESINFO does not return the cube count, so the shader reads it
- * from KCACHE bank 14. Each shader stage owns 36 slots of 10 bits, three in a
- * dword: the sampled images take the slots of their gather metadata, and the
- * storage images follow. TERAKAN_IMAGE_MAX_TARGET_SLICES / 6 is 341, which
- * needs nine bits.
+ * The shared r600 backend masks the third channel of GET_TEXTURE_RESINFO for a
+ * cube array and takes the count from a constant buffer (emit_tex_txs in
+ * sfn_instr_tex.cpp), which r600g fills in r600_state_common.c. Terakan keeps
+ * push constants in that buffer, so its shaders read the count from KCACHE
+ * bank 14. Each shader stage owns 36 slots of 10 bits, three in a dword: the
+ * sampled images take the slots of their gather metadata, and the storage
+ * images follow. TERAKAN_IMAGE_MAX_TARGET_SLICES / 6 is 341, which needs nine
+ * bits.
  */
 
 #ifndef TERAKAN_CUBE_LAYER_COUNT_H
