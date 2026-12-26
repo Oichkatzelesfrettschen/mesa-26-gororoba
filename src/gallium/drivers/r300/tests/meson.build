@@ -80,7 +80,7 @@ r300_command_stream_test = executable(
   'r300_command_stream_test',
   'r300_command_stream_test.c',
   include_directories : [inc_include, include_directories('../../../../amd/r300/common')],
-  dependencies : [dep_dl],
+  dependencies : [dep_dl, dep_m, idep_mesautil],
   gnu_symbol_visibility : 'hidden',
 )
 
