@@ -1253,7 +1253,9 @@ void radeon_drm_cs_emit_ioctl_oneshot(void *job, void *gdata, int thread_index)
    r = drmCommandWriteRead(csc->fd, DRM_RADEON_CS,
                            &csc->cs, sizeof(struct drm_radeon_cs));
 
-   p_atomic_set(&cs->ws->gpu_parked, r == -EIO);
+   /* Another error says nothing about the GPU, so it keeps the state. */
+   if (r == 0 || r == -EIO)
+      p_atomic_set(&cs->ws->gpu_parked, r == -EIO);
 
    r300_trace_finish_trace(cs, csc, &trace, r);
 

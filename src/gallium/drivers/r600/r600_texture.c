@@ -572,8 +572,8 @@ static bool r600_texture_get_handle(struct pipe_screen* screen,
 		}
 
 		/* No format modifier describes this tiling. The kernel keeps
-		 * the layout with the buffer, so an importer on the same driver
-		 * finds it.
+		 * the layout with the buffer (DRM_RADEON_GEM_SET_TILING), and
+		 * r600_texture_from_handle reads it back.
 		 */
 		whandle->modifier = rtex->surface.u.legacy.level[0].mode ==
 				    RADEON_SURF_MODE_LINEAR_ALIGNED ?

@@ -30,12 +30,14 @@ struct draw {
    uint32_t op;
    uint32_t dwords;
    uint32_t payload[MAX_PAYLOAD];
+   uint32_t vertex_arrays[4];
    uint32_t regs[REG_COUNT];
 };
 
 /* The winsys submits on its own thread; glFinish returns after the ioctl, so
  * the test reads these only between submissions. */
 static uint32_t regs[REG_COUNT];
+static uint32_t vertex_arrays[4];
 static struct draw draws[MAX_DRAWS];
 static unsigned draw_count;
 static unsigned submissions;
@@ -61,6 +63,10 @@ observe(const uint32_t *ib, uint32_t dwords)
          }
       } else if (type == 3) {
          const uint32_t op = header & 0xff00;
+         if (op == R300_PACKET3_3D_LOAD_VBPNTR) {
+            for (uint32_t j = 0; j < count && j < 4 && i + j < dwords; j++)
+               vertex_arrays[j] = ib[i + j];
+         }
          if ((op == R300_PACKET3_3D_DRAW_VBUF_2 || op == R300_PACKET3_3D_DRAW_IMMD_2 ||
               op == R300_PACKET3_3D_DRAW_INDX_2) &&
              draw_count < MAX_DRAWS) {
@@ -70,6 +76,7 @@ observe(const uint32_t *ib, uint32_t dwords)
             memset(draw->payload, 0, sizeof(draw->payload));
             for (uint32_t j = 0; j < count && j < MAX_PAYLOAD && i + j < dwords; j++)
                draw->payload[j] = ib[i + j];
+            memcpy(draw->vertex_arrays, vertex_arrays, sizeof(vertex_arrays));
             memcpy(draw->regs, regs, sizeof(regs));
          }
       }
@@ -240,6 +247,7 @@ begin(const char *vs, const char *fs, unsigned vertices)
    glFinish_p();
    /* A new context emits all its state with its first draw. */
    memset(regs, 0, sizeof(regs));
+   memset(vertex_arrays, 0, sizeof(vertex_arrays));
    draw_count = 0;
    submissions = 0;
 }
@@ -393,8 +401,9 @@ case_immediate_index_bias(void)
           draw->payload[1] == 66533 && draw->payload[2] == 66534 && draw->payload[3] == 66535);
 }
 
-/* The bias moves into the buffer offsets, which a constant attribute does not
- * have. */
+/* The array starts 50 vertices into its buffer, so a bias of -50 moves it to
+ * the start and leaves the indices alone.  The constant attribute has a stride
+ * of 0 and does not limit that. */
 static void
 case_negative_bias_with_constant_attribute(void)
 {
@@ -406,10 +415,16 @@ case_negative_bias_with_constant_attribute(void)
    glGenBuffers_p(1, &buffer);
    glBindBuffer_p(GL_ELEMENT_ARRAY_BUFFER, buffer);
    glBufferData_p(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   glVertexAttribPointer_p(0, 2, GL_FLOAT, GL_FALSE, 0, (void *)(50 * 2 * sizeof(float)));
    glDrawElementsBaseVertex_p(GL_TRIANGLES, 12, GL_UNSIGNED_SHORT, NULL, -50);
    const struct draw *draw = submitted("negative index bias");
    expect("a negative index bias draws with a constant attribute",
           draw->op == R300_PACKET3_3D_DRAW_INDX_2);
+   expect("the bias moves the position array to the start of its buffer",
+          (draw->vertex_arrays[0] & 0x1f) == 2 &&
+             (draw->vertex_arrays[1] & 0xffff) == 0x0202 && draw->vertex_arrays[2] == 0);
+   expect("the constant attribute keeps a stride of 0",
+          (draw->vertex_arrays[1] >> 24) == 0 && (draw->vertex_arrays[1] >> 16) == 4);
 }
 
 int
