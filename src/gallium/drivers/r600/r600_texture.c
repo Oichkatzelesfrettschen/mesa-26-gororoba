@@ -9,6 +9,7 @@
 #include "r600_pipe_common.h"
 #include "r600_cs.h"
 #include "r600_query.h"
+#include "drm-uapi/drm_fourcc.h"
 #include "util/format/u_format.h"
 #include "util/u_log.h"
 #include "util/u_memory.h"
@@ -570,6 +571,13 @@ static bool r600_texture_get_handle(struct pipe_screen* screen,
 			rscreen->ws->buffer_set_metadata(rscreen->ws, res->buf, &metadata, NULL);
 		}
 
+		/* No format modifier describes this tiling. The kernel keeps
+		 * the layout with the buffer, so an importer on the same driver
+		 * finds it.
+		 */
+		whandle->modifier = rtex->surface.u.legacy.level[0].mode ==
+				    RADEON_SURF_MODE_LINEAR_ALIGNED ?
+				    DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_INVALID;
 		slice_size = (uint64_t)rtex->surface.u.legacy.level[0].slice_size_dw * 4;
 	} else {
 		/* Move a suballocated buffer into a non-suballocated allocation. */
@@ -618,6 +626,7 @@ static bool r600_texture_get_handle(struct pipe_screen* screen,
 
 	whandle->stride = stride;
 	whandle->offset = offset + slice_size * whandle->layer;
+	whandle->size = res->buf->size;
 
 	return rscreen->ws->buffer_get_handle(rscreen->ws, res->buf, whandle);
 }
