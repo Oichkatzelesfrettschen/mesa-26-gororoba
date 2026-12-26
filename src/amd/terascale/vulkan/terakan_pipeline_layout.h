@@ -25,6 +25,7 @@
 #define TERAKAN_PIPELINE_LAYOUT_H
 
 #include "compiler/shader_enums.h"
+#include "terakan_cube_layer_count.h"
 #include "terakan_tg4_metadata.h"
 #include "vk_pipeline_layout.h"
 
@@ -47,6 +48,7 @@ struct terakan_pipeline_layout {
    struct terakan_pipeline_layout_set * sets;
 
    struct terakan_tg4_metadata_map shader_tg4_metadata_maps[MESA_SHADER_STAGES];
+   struct terakan_cube_layer_count_map shader_cube_layer_count_maps[MESA_SHADER_STAGES];
 
    uint32_t shader_non_immutable_samplers[MESA_SHADER_STAGES];
    uint32_t shader_immutable_samplers_unnormalized_coordinates[MESA_SHADER_STAGES];
