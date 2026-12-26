@@ -761,7 +761,8 @@ static void r300_resource_copy_region(struct pipe_context *pipe,
  * size. On other levels the texels drift apart by up to one texel, so the copy
  * serves only textures whose first three reductions divide evenly.
  *
- * Levels below those are resampled as well, with a larger error.
+ * Levels below those are resampled as well. A host model gives up to 17 steps of
+ * 255 from the software reference there, against 2 steps on the first levels.
  *
  * The padding repeats the edge texels, which is what the OpenGL specification
  * asks of CLAMP_TO_EDGE and of no other wrap mode. */
