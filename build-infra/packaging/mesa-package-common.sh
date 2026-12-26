@@ -8,7 +8,10 @@ url='https://github.com/Oichkatzelesfrettschen/mesa-26-gororoba'
 license=('MIT')
 depends=(expat glibc libdrm libelf libgcc libglvnd libstdc++ libx11 libxcb libxext
          libxdamage libxshmfence libxxf86vm libva lm_sensors spirv-tools
-         wayland zlib zstd vulkan-icd-loader)
+         wayland zlib zstd vulkan-icd-loader
+         # libvulkan_r3v links this library. makepkg adds the version of the
+         # shared object, so pacman refuses an update that would break it.
+         libdisplay-info.so)
 makedepends=(clang llvm meson ninja glslang python-mako python-ply wayland-protocols
              libxrandr xorgproto libxml2 lld git make ccache sccache python-pytest)
 if [[ $_variant != release ]]; then

@@ -3,7 +3,7 @@
 pkgname=mesa-gororoba
 epoch=2
 pkgver=26.2.0
-pkgrel=27
+pkgrel=28
 pkgdesc='Mesa r300/R3V stock system replacement (release, x86-64 baseline)'
 _variant=release
 _profile=4_r300_full_release_x86_64v1-clang22-distcc-cache
@@ -14,7 +14,7 @@ source=("mesa-source::git+https://github.com/Oichkatzelesfrettschen/mesa-26-goro
         '90-mesa-gororoba-r300.conf'
         '20-rs482-modesetting-glamor.conf')
 sha256sums=('SKIP'
-            '7296f26576d746426a6bdef84850c8ce232e2e956447c522b33f11fc59a8fc2f'
+            'acca38f104c32e0e91a5bacc9b0cdf7cd8e6e7b82c8a1986e762944962094411'
             '141ea65ad167acf97152f8353935580d20fdb474f2c4a594c38f1864ba0fe0dd'
             '36d6b0bd829ad2af900e8f0144e1056cbd417f7fef834de6a30db29775b7f513'
             '098ae9caee036317b88342a4d3bc0140a8be86af615c148b866f502ea186c254'
