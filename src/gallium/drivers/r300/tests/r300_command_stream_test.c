@@ -436,13 +436,15 @@ case_modulate_length(void)
 {
    begin(plain_vs, modulate_fs, 3);
    new_texture();
-   glTexImage2D_p(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glTexImage2D_p(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA,
+                  GL_UNSIGNED_BYTE, NULL);
    glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   regs[R300_US_CODE_ADDR_3 / 4] = ~0u;
    glDrawArrays_p(GL_TRIANGLES, 0, 3);
-   const struct draw *draw = submitted("modulated texture");
-   const uint32_t code = reg(draw, R300_US_CODE_ADDR_3);
-   printf("modulated texture: %u ALU instructions\n", ((code & R300_ALU_SIZE_MASK) >> R300_ALU_SIZE_SHIFT) + 1);
-   expect("a modulated texture takes one ALU instruction", !(code & R300_ALU_SIZE_MASK));
+   const uint32_t code = reg(submitted("modulated texture"), R300_US_CODE_ADDR_3);
+   const uint32_t size = (code & R300_ALU_SIZE_MASK) >> R300_ALU_SIZE_SHIFT;
+   printf("modulated texture: %u ALU instructions\n", size + 1);
+   expect("a modulated texture takes one ALU instruction", size == 0);
 }
 
 int

@@ -1544,8 +1544,8 @@ retry:
 
     /* Classic front end, off by default; R300_USE_CLASSIC_FS=1 opts in.
      * It writes each color through a temporary and a MOV, and it lacks the
-     * late algebraic passes. shader-db counts 8837 ALU instructions with it
-     * and 8048 with nir_to_rc over 412 fragment shaders on RS485M.
+     * late algebraic passes, so most shaders take more ALU instructions than
+     * with nir_to_rc.
      * Qualified on RS485M against the full deqp-gles2 functional suite with
      * zero attributable gate-on deltas: every rejection falls back to
      * nir_to_rc by name, non-plain external state never enters selection,
