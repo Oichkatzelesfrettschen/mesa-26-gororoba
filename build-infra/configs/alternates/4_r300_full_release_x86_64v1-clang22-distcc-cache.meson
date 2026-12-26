@@ -16,7 +16,7 @@
 # Why maximal-r300 but no software rasterizer: the r300 surface (desktop GL,
 # GLES1, GLES2, GLVND, GLX-DRI, EGL, GBM, shader cache, HUD/lm-sensors, r300
 # tools, ati_r300 ICD) is enabled in full so nothing r300 can do is left out of
-# the build.  llvm and draw-use-llvm stay off so there is no llvmpipe/swrast: a
+# the build.  LLVM serves vertex shaders only, and llvmpipe/swrast stay out: a
 # probe gets hardware r300 or fails loudly, never a silent software trace
 # masquerading as a conformance pass.  This is the isolated /opt/local
 # measurement and bring-up build; the separate full-mesa system package keeps
@@ -86,9 +86,11 @@ shader-cache = 'enabled'
 gallium-extra-hud = true
 lmsensors = 'enabled'
 
+# The Gallium draw module compiles vertex shaders with LLVM, because this chip
+# has no vertex unit. DRAW_USE_LLVM=0 selects the C interpreter at run time.
 # No software rasterizer: hardware r300 or a loud failure.
-llvm = 'disabled'
-draw-use-llvm = false
+llvm = 'enabled'
+draw-use-llvm = true
 gallium-rusticl = false
 # Release artifacts keep debug-only runtime dependencies outside their ABI closure.
 valgrind = 'disabled'
