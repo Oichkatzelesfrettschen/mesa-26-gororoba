@@ -1,5 +1,6 @@
 #include "sfn_test_shaders.h"
 
+#include "../sfn_instr_alugroup.h"
 #include "../sfn_optimizer.h"
 #include "../sfn_ra.h"
 #include "../sfn_scheduler.h"
@@ -110,17 +111,23 @@ BLOCK_END)";
    }
    ASSERT_EQ(groups.size(), 1u);
 
-   for (int slot = 0; slot < 4; ++slot) {
+   /* The scheduler may give the T slot to a multiplication or to the ADD. */
+   int multiplications = 0;
+   int additions = 0;
+   int vector_literals = 0;
+   for (int slot = 0; slot < 5; ++slot) {
       auto alu = (*groups[0])[slot];
       ASSERT_TRUE(alu);
       EXPECT_TRUE(alu->has_alu_flag(alu_write));
-      EXPECT_EQ(alu->opcode(), op2_mul_ieee);
-      EXPECT_EQ(alu->dest()->chan(), slot);
-      EXPECT_TRUE(alu->src(1).as_literal());
+      if (slot < 4)
+         EXPECT_EQ(alu->dest()->chan(), slot);
+      multiplications += alu->opcode() == op2_mul_ieee;
+      additions += alu->opcode() == op2_add;
+      vector_literals += slot < 4 && alu->src(1).as_literal();
    }
-   auto trans = (*groups[0])[4];
-   ASSERT_TRUE(trans);
-   EXPECT_EQ(trans->opcode(), op2_add);
+   EXPECT_EQ(multiplications, 4);
+   EXPECT_EQ(additions, 1);
+   EXPECT_GE(vector_literals, 3);
 }
 
 /* Used-up read ports end the clause after a partly filled group. */
