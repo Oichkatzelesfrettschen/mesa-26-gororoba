@@ -73,6 +73,56 @@ count_alu_clauses(Shader& sh)
    return clauses;
 }
 
+/* AMD Evergreen Family Instruction Set Architecture, section 4.3 and table 4.1:
+ * a group holds up to five instructions and two literal slots, so a literal in
+ * a vector slot leaves the T slot usable.
+ */
+TEST_F(TestShaderFromNir, LiteralInVectorSlotKeepsTransSlot)
+{
+   const char *shader_input =
+      R"(FS
+CHIPCLASS EVERGREEN
+PROP MAX_COLOR_EXPORTS:2
+PROP COLOR_EXPORTS:2
+PROP COLOR_EXPORT_MASK:255
+PROP WRITE_ALL_COLORS:0
+OUTPUT LOC:0 FRAG_RESULT:4 MASK:15
+OUTPUT LOC:1 FRAG_RESULT:5 MASK:15
+SHADER
+BLOCK_START
+ALU MUL_IEEE S1.x@group{s} : KC0[0].x L[0x40400000] {W}
+ALU MUL_IEEE S1.y@group{s} : KC0[0].y L[0x40400000] {W}
+ALU MUL_IEEE S1.z@group{s} : KC0[0].x L[0x40a00000] {W}
+ALU MUL_IEEE S1.w@group{s} : KC0[0].y L[0x40a00000] {W}
+ALU ADD S2.x@group{s} : KC0[0].x KC0[0].y {WL}
+EXPORT PIXEL 1 S2.xxxx
+EXPORT_DONE PIXEL 0 S1.xyzw
+BLOCK_END)";
+
+   auto sh = schedule(from_string(shader_input));
+
+   std::vector<AluGroup *> groups;
+   for (const auto& block : sh->func()) {
+      for (const auto& instr : *block) {
+         if (auto group = instr->as_alu_group())
+            groups.push_back(group);
+      }
+   }
+   ASSERT_EQ(groups.size(), 1u);
+
+   for (int slot = 0; slot < 4; ++slot) {
+      auto alu = (*groups[0])[slot];
+      ASSERT_TRUE(alu);
+      EXPECT_TRUE(alu->has_alu_flag(alu_write));
+      EXPECT_EQ(alu->opcode(), op2_mul_ieee);
+      EXPECT_EQ(alu->dest()->chan(), slot);
+      EXPECT_TRUE(alu->src(1).as_literal());
+   }
+   auto trans = (*groups[0])[4];
+   ASSERT_TRUE(trans);
+   EXPECT_EQ(trans->opcode(), op2_add);
+}
+
 /* Used-up read ports end the clause after a partly filled group. */
 TEST_F(TestShaderFromNir, ReadportExhaustionEndsClause)
 {
