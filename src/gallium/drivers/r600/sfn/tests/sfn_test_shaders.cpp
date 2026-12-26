@@ -1531,6 +1531,8 @@ ALU_GROUP_BEGIN
   ALU SETNE S12.x@chan : KC0[4].x KC0[0].x {W}
   ALU SETNE S13.y@chan : KC0[4].y KC0[0].y {WL}
 ALU_GROUP_END
+BLOCK_END
+BLOCK_START ALU
 ALU_GROUP_BEGIN
   ALU SETNE __.x@chan : KC0[4].w KC0[0].w {}
   ALU SETNE __.y@chan : KC0[4].z KC0[0].z {L}
@@ -1606,12 +1608,12 @@ ALU_GROUP_BEGIN
   ALU SETNE_DX10 __.y : KC0[2].x KC0[0].x {L}
 ALU_GROUP_END
 ALU_GROUP_BEGIN
-  ALU SETNE_DX10 __.x : KC0[3].y KC0[1].y {}
+  ALU OR_INT S6.x@chan : I[PV].x I[PV].y {W}
   ALU SETNE_DX10 __.y : KC0[3].x KC0[1].x {}
-  ALU OR_INT S6.x@chan : I[PV].x I[PV].y {WL}
+  ALU SETNE_DX10 __.x : KC0[3].y KC0[1].y {L}
 ALU_GROUP_END
 ALU_GROUP_BEGIN
-  ALU OR_INT __.x : I[PV].x I[PV].y {L}
+  ALU OR_INT __.x : I[PS] I[PV].y {L}
 ALU_GROUP_END
 ALU_GROUP_BEGIN
   ALU OR_INT __.x : I[PV].x S6.x@chan {L}
@@ -1860,59 +1862,61 @@ OUTPUT LOC:4 VARYING_SLOT:35 MASK:15
 SYSVALUES R1.xyzw
 ARRAYS A2[4].xy A2[4].zw
 SHADER
-BLOCK_START ALU_PUSH_BEFORE
+BLOCK_START ALU
 ALU_GROUP_BEGIN
   ALU MOV A2[0].x : I[1.0] {W}
   ALU MOV A2[0].y : L[0x3f8ccccd] {W}
   ALU MOV A2[0].z : L[0x40a00000] {W}
   ALU MOV A2[0].w : L[0x40a33333] {W}
-  ALU MOV A2[1].x : L[0x40000000] {WL}
+  ALU MOV A2[1].w : L[0x40c33333] {WL}
 ALU_GROUP_END
 ALU_GROUP_BEGIN
-  ALU MOV A2[2].x : L[0x40400000] {W}
+  ALU MOV A2[1].x : L[0x40000000] {W}
   ALU MOV A2[1].y : L[0x40066666] {W}
   ALU MOV A2[1].z : L[0x40c00000] {W}
-  ALU MOV A2[1].w : L[0x40c33333] {W}
-  ALU MUL_IEEE __.x : KC0[2].x R1.y@fully {L}
-ALU_GROUP_END
-ALU_GROUP_BEGIN
-  ALU MOV A2[3].x : L[0x40800000] {W}
-  ALU MOV A2[2].y : L[0x40466666] {W}
-  ALU MOV A2[2].z : L[0x40e00000] {W}
   ALU MOV A2[2].w : L[0x40e33333] {W}
-  ALU MULADD_IEEE __.x : KC0[1].x R1.x@fully I[PS] {L}
-ALU_GROUP_END
-ALU_GROUP_BEGIN
-  ALU MULADD_IEEE __.x : KC0[3].x R1.z@fully I[PS] {}
-  ALU MOV A2[3].y : L[0x40833333] {W}
-  ALU MOV A2[3].z : L[0x41000000] {W}
-  ALU MOV A2[3].w : L[0x4101999a] {W}
-  ALU MUL_IEEE __.y : KC0[2].y R1.y@fully {L}
-ALU_GROUP_END
-ALU_GROUP_BEGIN
-  ALU MULADD_IEEE S19.x@group : KC0[4].x R1.w@fully I[PV].x {W}
-  ALU MULADD_IEEE __.y : KC0[1].y R1.x@fully I[PS] {L}
-ALU_GROUP_END
-ALU_GROUP_BEGIN
-  ALU MULADD_IEEE __.y : KC0[3].y R1.z@fully I[PV].y {}
-  ALU MUL_IEEE __.z : KC0[2].z R1.y@fully {}
   ALU MUL_IEEE __.w : KC0[2].w R1.y@fully {L}
 ALU_GROUP_END
 ALU_GROUP_BEGIN
-  ALU MULADD_IEEE S19.y@group : KC0[4].y R1.w@fully I[PV].y {W}
-  ALU MULADD_IEEE __.z : KC0[1].z R1.x@fully I[PV].z {}
-  ALU MULADD_IEEE __.w : KC0[1].w R1.x@fully I[PV].w {L}
+  ALU MOV A2[2].x : L[0x40400000] {W}
+  ALU MOV A2[2].y : L[0x40466666] {W}
+  ALU MOV A2[2].z : L[0x40e00000] {W}
+  ALU MULADD_IEEE __.w@chan : KC0[1].w R1.x@fully I[PS] {}
+  ALU MOV A2[3].z : L[0x41000000] {WL}
 ALU_GROUP_END
 ALU_GROUP_BEGIN
-  ALU MULADD_IEEE __.z : KC0[3].z R1.z@fully I[PV].z {}
-  ALU MULADD_IEEE __.w : KC0[3].w R1.z@fully I[PV].w {L}
+  ALU MOV A2[3].x : L[0x40800000] {W}
+  ALU MOV A2[3].y : L[0x40833333] {W}
+  ALU MUL_IEEE __.z : KC0[2].z R1.y@fully {}
+  ALU MULADD_IEEE __.w@chan : KC0[3].w R1.z@fully I[PV].w {}
+  ALU MOV A2[3].w : L[0x4101999a] {WL}
 ALU_GROUP_END
 ALU_GROUP_BEGIN
-  ALU PRED_SETGE_INT __.x@chan : KC0[0].x L[0x4] {EP} PUSH_BEFORE
-  ALU MULADD_IEEE S19.z@group : KC0[4].z R1.w@fully I[PV].z {W}
-  ALU MULADD_IEEE S19.w@group : KC0[4].w R1.w@fully I[PV].w {WL}
+  ALU MULADD_IEEE S15.z@chan : KC0[1].z R1.x@fully I[PV].z {W}
+  ALU MULADD_IEEE S19.w@chgr : KC0[4].w R1.w@fully I[PV].w {WL}
 ALU_GROUP_END
-IF (( ALU PRED_SETGE_INT __.x@chan : KC0[0].x L[0x4] {EP} PUSH_BEFORE ))
+BLOCK_END
+BLOCK_START ALU_PUSH_BEFORE
+ALU_GROUP_BEGIN
+  ALU MUL_IEEE __.x : KC0[2].x R1.y@fully {}
+  ALU MUL_IEEE __.y : KC0[2].y R1.y@fully {}
+  ALU MULADD_IEEE __.z@chan : KC0[3].z R1.z@fully S15.z@chan {L}
+ALU_GROUP_END
+ALU_GROUP_BEGIN
+  ALU MULADD_IEEE __.x@chan : KC0[1].x R1.x@fully I[PV].x {}
+  ALU MULADD_IEEE __.y@chan : KC0[1].y R1.x@fully I[PV].y {}
+  ALU MULADD_IEEE S19.z@chgr : KC0[4].z R1.w@fully I[PV].z {WL}
+ALU_GROUP_END
+ALU_GROUP_BEGIN
+  ALU MULADD_IEEE __.x@chan : KC0[3].x R1.z@fully I[PV].x {}
+  ALU MULADD_IEEE __.y@chan : KC0[3].y R1.z@fully I[PV].y {L}
+ALU_GROUP_END
+ALU_GROUP_BEGIN
+  ALU MULADD_IEEE S19.x@chgr : KC0[4].x R1.w@fully I[PV].x {W}
+  ALU MULADD_IEEE S19.y@chgr : KC0[4].y R1.w@fully I[PV].y {W}
+  ALU PRED_SETGE_INT __.x : KC0[0].x L[0x4] {LEP} PUSH_BEFORE
+ALU_GROUP_END
+IF (( ALU PRED_SETGE_INT __.x : KC0[0].x L[0x4] {LEP} PUSH_BEFORE ))
 BLOCK_END
 BLOCK_START ALU
   ALU_GROUP_BEGIN
@@ -1946,24 +1950,24 @@ BLOCK_START ALU
     ALU MOV S48.y@chgr : A2[0].w {W}
     ALU MOV S48.z@chgr : A2[1].z {W}
     ALU MOV S48.w@chgr : A2[1].w {W}
-    ALU MOV S49.x@chgr : A2[2].z {WL}
+    ALU MOV S49.w@chgr : A2[3].w {WL}
  ALU_GROUP_END
  ALU_GROUP_BEGIN
     ALU MOV S46.x@chgr : A2[0].x {W}
     ALU MOV S46.y@chgr : A2[0].y {W}
     ALU MOV S46.z@chgr : A2[1].x {W}
     ALU MOV S46.w@chgr : A2[1].y {W}
-    ALU MOV S47.x@group : A2[2].x {WL}
+    ALU MOV S47.w@chgr : A2[3].y {WL}
  ALU_GROUP_END
  ALU_GROUP_BEGIN
+   ALU MOV S47.x@chgr : A2[2].x {W}
    ALU MOV S47.y@chgr : A2[2].y {W}
    ALU MOV S47.z@chgr : A2[3].x {W}
-   ALU MOV S47.w@chgr : A2[3].y {W}
-   ALU MOV S49.y@chgr : A2[2].w {WL}
+   ALU MOV S49.x@chgr : A2[2].z {WL}
  ALU_GROUP_END
  ALU_GROUP_BEGIN
-   ALU MOV S49.z@chgr : A2[3].z {W}
-   ALU MOV S49.w@chgr : A2[3].w {WL}
+   ALU MOV S49.y@chgr : A2[2].w {W}
+   ALU MOV S49.z@chgr : A2[3].z {WL}
 ALU_GROUP_END
 BLOCK_END
 BLOCK_START
