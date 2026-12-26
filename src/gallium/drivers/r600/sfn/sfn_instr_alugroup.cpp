@@ -211,8 +211,8 @@ AluGroup::add_vec_instructions(AluInstr *instr)
       if (!trace_reject)
          return;
 
-      sfn_log << SfnLog::err
-              << "DEBUG_TOPO_REJECT: reason=" << reason
+      sfn_log << SfnLog::schedule
+              << "slot reject: reason=" << reason
               << " vec=" << *instr
               << " pref_chan=" << preferred_chan
               << " occupied_mask=" << vec_occupied_mask(m_slots)
@@ -418,11 +418,11 @@ AluGroup::try_readport(AluInstr *instr, AluBankSwizzle cycle)
    if ((m_slots[4] && m_slots[4]->has_alu_flag(alu_is_trans)) ||
        (!instr->has_alu_flag(alu_is_lds) &&
         instr->opcode() == op3_muladd_ieee)) {
-      sfn_log << SfnLog::err;
+      sfn_log << SfnLog::schedule;
       if (m_slots[4] && m_slots[4]->has_alu_flag(alu_is_trans))
-         sfn_log << "DEBUG_REJECT: trans anchor " << *m_slots[4];
+         sfn_log << "read port reject: trans anchor " << *m_slots[4];
       else
-         sfn_log << "DEBUG_REJECT_PRETRANS: no-trans-anchor";
+         sfn_log << "read port reject: no trans anchor";
       sfn_log << " blocked vec " << *instr
               << " at chan " << preferred_chan
               << " swz " << cycle
