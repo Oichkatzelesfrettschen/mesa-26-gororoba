@@ -153,4 +153,39 @@ TEST(nir_constant_expressions_test, float_to_int_range)
    }
 }
 
+/* A Vulkan shader can declare a texture and a sampler on their own, so a
+ * binding array has one of four opaque types.
+ */
+TEST_F(nir_core_test, chase_binding_keeps_array_index)
+{
+   const struct {
+      const char *name;
+      const glsl_type *type;
+      nir_variable_mode mode;
+   } cases[] = {
+      {"texture", glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), nir_var_uniform},
+      {"sampler", glsl_bare_sampler_type(), nir_var_uniform},
+      {"combined", glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+       nir_var_uniform},
+      {"image", glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), nir_var_image},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.name);
+      nir_variable *var =
+         nir_variable_create(b->shader, c.mode, glsl_array_type(c.type, 4, 0), c.name);
+      var->data.descriptor_set = 1;
+      var->data.binding = 3;
+      nir_deref_instr *deref =
+         nir_build_deref_array_imm(b, nir_build_deref_var(b, var), 2);
+
+      nir_binding binding = nir_chase_binding(nir_src_for_ssa(&deref->def));
+      ASSERT_TRUE(binding.success);
+      EXPECT_EQ(binding.desc_set, 1u);
+      EXPECT_EQ(binding.binding, 3u);
+      ASSERT_EQ(binding.num_indices, 1u);
+      EXPECT_EQ(nir_src_as_uint(binding.indices[0]), 2u);
+   }
+}
+
 }

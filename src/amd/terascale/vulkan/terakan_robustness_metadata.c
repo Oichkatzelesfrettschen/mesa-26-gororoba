@@ -54,7 +54,9 @@
  *                   descriptor-side bake is wrong; the NIR pass uses
  *                   this metadata to pre-map the gather component
  *                   argument before emitting the FETCH4.
- *   dword 52..63 : reserved (zero)
+ *   dword 52..63 : uint32_t cube_layer_counts[12]  (3 slots of 10 bits per dword)
+ *                   Cubes of each cube array view for size queries; the slot
+ *                   assignment is in `terakan_cube_layer_count.h`.
  */
 
 #include "terakan_command_buffer.h"
@@ -165,6 +167,9 @@ terakan_robustness_metadata_apply(
          memcpy(stage_mapping + 40,
                 command_writer->robustness_metadata.view_swizzles[stage],
                 sizeof(command_writer->robustness_metadata.view_swizzles[stage]));
+         memcpy(stage_mapping + TERAKAN_CUBE_LAYER_COUNT_FIRST_DWORD,
+                command_writer->robustness_metadata.cube_layer_counts[stage],
+                sizeof(command_writer->robustness_metadata.cube_layer_counts[stage]));
          /* Dword 12: driver-owned trash page GPU VA >> 2. */
          stage_mapping[12] = device->robustness_trash_page_va_shr2;
 

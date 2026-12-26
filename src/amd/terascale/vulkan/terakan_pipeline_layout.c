@@ -197,6 +197,15 @@ terakan_CmdBindDescriptorSets(VkCommandBuffer const commandBuffer,
                                         S_030008_BASE_ADDRESS_HI(a >> 32);
                   }
                   uint8_t resource_index = base + di;
+                  unsigned cube_layer_count_slot;
+                  if (terakan_cube_layer_count_slot(&layout->shader_cube_layer_count_maps[stage],
+                                                    resource_index, &cube_layer_count_slot) &&
+                      terakan_cube_layer_count_set(
+                         command_writer->robustness_metadata.cube_layer_counts, stage,
+                         cube_layer_count_slot,
+                         desc.bo != NULL ? terakan_cube_layer_count_from_resource(desc.resource)
+                                         : 0u))
+                     command_writer->robustness_metadata.dirty = true;
                   VkDescriptorType const desc_type =
                      terakan_set_resource_descriptor_type(sl, r->first_set_descriptor + di);
                   /* Sampled-image binding TYPEs are the only ones that can
@@ -580,8 +589,12 @@ terakan_pipeline_layout_create(struct terakan_device * const device,
    uint8_t next_ubo[MESA_SHADER_STAGES] = {};
    uint8_t next_samp[MESA_SHADER_STAGES] = {};
 
-   for (unsigned stage_index = 0; stage_index < MESA_SHADER_STAGES; ++stage_index)
+   uint8_t next_storage_image[MESA_SHADER_STAGES] = {};
+
+   for (unsigned stage_index = 0; stage_index < MESA_SHADER_STAGES; ++stage_index) {
       terakan_tg4_metadata_map_init(&layout->shader_tg4_metadata_maps[stage_index]);
+      terakan_cube_layer_count_map_init(&layout->shader_cube_layer_count_maps[stage_index]);
+   }
 
    for (uint32_t set_idx = 0; set_idx < layout->vk.set_count; ++set_idx) {
       struct vk_descriptor_set_layout const * const slb = layout->vk.set_layouts[set_idx];
@@ -606,8 +619,26 @@ terakan_pipeline_layout_create(struct terakan_device * const device,
          if (!terakan_tg4_metadata_map_add_range(
                 &layout->shader_tg4_metadata_maps[st],
                 s->first_shader_resources[st], next_tg4_metadata[st],
+                sls->sampled_image_count) ||
+             !terakan_cube_layer_count_map_add_range(
+                &layout->shader_cube_layer_count_maps[st],
+                s->first_shader_resources[st], next_tg4_metadata[st],
                 sls->sampled_image_count))
             goto too_many_descriptors;
+         for (uint32_t bi = 0; bi < sl->binding_count; ++bi) {
+            struct terakan_descriptor_set_layout_binding const * const b = &sl->bindings[bi];
+            if (b->descriptor_count == 0 ||
+                b->descriptor_type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                !(b->stage_flags & (1u << st)))
+               continue;
+            if (!terakan_cube_layer_count_map_add_range(
+                   &layout->shader_cube_layer_count_maps[st],
+                   s->first_shader_resources[st] + b->first_shader_resources[st],
+                   TERAKAN_CUBE_LAYER_COUNT_FIRST_STORAGE + next_storage_image[st],
+                   b->descriptor_count))
+               goto too_many_descriptors;
+            next_storage_image[st] += b->descriptor_count;
+         }
          next_res[st] += sls->resource_count;
          next_tg4_metadata[st] += sls->sampled_image_count;
 

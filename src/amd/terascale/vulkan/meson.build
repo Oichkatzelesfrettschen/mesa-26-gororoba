@@ -78,6 +78,7 @@ libterakan_files = files(
   'terakan_descriptor_set_layout.c',
   'terakan_descriptor_set_layout.h',
   'terakan_descriptor_set_layout_mask.h',
+  'terakan_cube_layer_count.h',
   'terakan_tg4_metadata.h',
   'terakan_device.c',
   'terakan_device.h',
