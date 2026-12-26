@@ -469,12 +469,12 @@ static bool
 samples(const struct draw *draw, unsigned width, unsigned height, unsigned levels)
 {
    const uint32_t format0 = reg(draw, R300_TX_FORMAT0_0);
-   const bool mipmap = reg(draw, R300_TX_FILTER0_0) & R300_TX_MIN_FILTER_MIP_MASK;
+   const uint32_t mipmap = reg(draw, R300_TX_FILTER0_0) & R300_TX_MIN_FILTER_MIP_MASK;
    const bool match = (format0 & 0x7ff) == width - 1 &&
                       ((format0 >> 11) & 0x7ff) == height - 1 &&
-                      (format0 >> 26 & 0xf) == levels && mipmap == (levels != 0);
+                      (format0 >> 26 & 0xf) == levels && mipmap == (levels ? R300_TX_MIN_FILTER_MIP_LINEAR : R300_TX_MIN_FILTER_MIP_NONE);
    if (!match)
-      printf("samples %ux%u, %u more levels, mip filter %d\n", (format0 & 0x7ff) + 1,
+      printf("samples %ux%u, %u more levels, mip filter 0x%x\n", (format0 & 0x7ff) + 1,
              ((format0 >> 11) & 0x7ff) + 1, format0 >> 26 & 0xf, mipmap);
    return match;
 }

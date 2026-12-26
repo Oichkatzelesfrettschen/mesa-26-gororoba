@@ -754,14 +754,17 @@ static void r300_resource_copy_region(struct pipe_context *pipe,
 
 /* Whether the mipmaps of this unit come from a padded copy.
  *
- * The chip has no mipmaps for NPOT sizes. A power-of-two copy has them, but it
+ * caps->npot_textures is false, so an NPOT size has no mipmaps in hardware and
+ * the driver samples level zero. A power-of-two copy has mipmaps, but it
  * takes one coordinate scale for all levels, while level i of the texture has
  * floor(size / 2^i) texels. The two agree on the levels where 2^i divides the
  * size. On other levels the texels drift apart by up to one texel, so the copy
  * serves only textures whose first three reductions divide evenly.
  *
- * The padding repeats the edge texels, which is CLAMP_TO_EDGE and no other
- * wrap mode. */
+ * Levels below those are resampled as well, with a larger error.
+ *
+ * The padding repeats the edge texels, which is what the OpenGL specification
+ * asks of CLAMP_TO_EDGE and of no other wrap mode. */
 static bool r300_wants_padded_view(struct r300_context *r300,
                                    const struct r300_sampler_view *view,
                                    const struct r300_sampler_state *sampler)
@@ -857,18 +860,19 @@ r300_create_padded_view(struct r300_context *r300,
 /* Draw each level into the level of the copy with the same number. The source
  * coordinate runs from 0 to copy size / texture size on every level, and the
  * sampler of the blitter repeats the edge beyond 1. */
-static void r300_draw_padded_view(struct r300_context *r300,
+static bool r300_draw_padded_view(struct r300_context *r300,
                                   const struct r300_sampler_view *view)
 {
     struct pipe_context *pipe = &r300->context;
     struct pipe_resource *src = view->base.texture;
     struct pipe_resource *dst = view->padded_view->texture;
     struct pipe_box srcbox;
+    bool complete = true;
 
     u_box_2d(0, 0, dst->width0, dst->height0, &srcbox);
 
     for (unsigned level = view->base.u.tex.first_level;
-         level <= view->base.u.tex.last_level; level++) {
+         complete && level <= view->base.u.tex.last_level; level++) {
         struct pipe_sampler_view src_templ, *src_view;
         struct pipe_surface dst_templ, *dst_view;
         struct pipe_box dstbox;
@@ -884,17 +888,21 @@ static void r300_draw_padded_view(struct r300_context *r300,
 
         /* The blitter divides the source box by the size of the level, so the
          * shift makes that the size of level zero. */
-        r300_blitter_begin(r300, R300_COPY);
-        util_blitter_blit_generic(r300->blitter, dst_view, &dstbox, src_view,
-                                  &srcbox, src->width0 << level,
-                                  src->height0 << level, PIPE_MASK_RGBA,
-                                  PIPE_TEX_FILTER_LINEAR, NULL, false, false,
-                                  0, NULL);
-        r300_blitter_end(r300);
+        complete = dst_view && src_view;
+        if (complete) {
+            r300_blitter_begin(r300, R300_COPY);
+            util_blitter_blit_generic(r300->blitter, dst_view, &dstbox, src_view,
+                                      &srcbox, src->width0 << level,
+                                      src->height0 << level, PIPE_MASK_RGBA,
+                                      PIPE_TEX_FILTER_LINEAR, NULL, false, false,
+                                      0, NULL);
+            r300_blitter_end(r300);
+        }
 
         pipe_surface_reference(&dst_view, NULL, pipe, r300_surface_destroy);
         pipe_sampler_view_reference(&src_view, NULL);
     }
+    return complete;
 }
 
 /* Choose the padded copies for the next draw, and draw those that are out of
@@ -916,6 +924,12 @@ void r300_update_padded_views(struct r300_context *r300)
         const struct r300_sampler_state *sampler = state->sampler_states[i];
         unsigned writes;
 
+        /* The stipple texture leaves its unit while the draw derives its state,
+         * and the view of the application returns there. */
+        if ((int)i == r300->pstipple_bound_unit && !r300->pstipple_draw &&
+            &view->base == r300->pstipple_sampler_view)
+            view = (struct r300_sampler_view *)r300->pstipple_displaced_view;
+
         if (!view || !sampler || !r300_wants_padded_view(r300, view, sampler))
             continue;
 
@@ -928,7 +942,8 @@ void r300_update_padded_views(struct r300_context *r300)
             view->padded_write_count = writes - 1;
         }
         if (view->padded_write_count != writes) {
-            r300_draw_padded_view(r300, view);
+            if (!r300_draw_padded_view(r300, view))
+                continue;
             view->padded_write_count = writes;
             r300_mark_atom_dirty(r300, &r300->texture_cache_inval);
         }
