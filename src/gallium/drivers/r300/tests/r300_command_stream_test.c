@@ -7,6 +7,7 @@
  * "swtcl" for a part without vertex hardware, "tcl" for a pre-R500 part with it.
  */
 #include <dlfcn.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,6 +18,8 @@
 #include <EGL/eglext.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
+
+#include "util/u_math.h"
 
 #include "r300_reg.h"
 
@@ -114,6 +117,7 @@ observe(const uint32_t *ib, uint32_t dwords)
    X(void (GLAPIENTRY *)(void), Finish)                                        \
    X(void (GLAPIENTRY *)(GLsizei, GLuint *), GenTextures)                      \
    X(GLenum (GLAPIENTRY *)(void), GetError)                                    \
+   X(void (GLAPIENTRY *)(GLenum, GLint *), GetIntegerv)                        \
    X(void (GLAPIENTRY *)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, \
                          const void *), TexImage2D)                            \
    X(void (GLAPIENTRY *)(GLenum, GLenum, GLfloat), TexParameterf)              \
@@ -427,13 +431,129 @@ case_negative_bias_with_constant_attribute(void)
           (draw->vertex_arrays[1] >> 24) == 0 && (draw->vertex_arrays[1] >> 16) == 4);
 }
 
+#define NPOT_LEVELS 4
+
+static GLuint
+npot_texture(int width, int height)
+{
+   uint8_t *texels = calloc(width * height, 4);
+   const GLuint texture = new_texture();
+   for (int level = 0; level < NPOT_LEVELS; level++)
+      glTexImage2D_p(GL_TEXTURE_2D, level, GL_RGBA8, width >> level, height >> level, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, texels);
+   free(texels);
+   glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, NPOT_LEVELS - 1);
+   glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+   glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   return texture;
+}
+
+/* Draws once and returns that draw. The count holds it and the draws that the
+ * driver puts before it. */
+static const struct draw *
+sampled_draw(const char *what, unsigned *count)
+{
+   glFinish_p();
+   draw_count = 0;
+   glDrawArrays_p(GL_TRIANGLES, 0, 3);
+   const struct draw *draw = submitted(what);
+   *count = draw_count;
+   return draw;
+}
+
+static bool
+samples(const struct draw *draw, unsigned width, unsigned height, unsigned levels)
+{
+   const uint32_t format0 = reg(draw, R300_TX_FORMAT0_0);
+   const bool mipmap = reg(draw, R300_TX_FILTER0_0) & R300_TX_MIN_FILTER_MIP_MASK;
+   const bool match = (format0 & 0x7ff) == width - 1 &&
+                      ((format0 >> 11) & 0x7ff) == height - 1 &&
+                      format0 >> 26 == levels && mipmap == (levels != 0);
+   if (!match)
+      printf("samples %ux%u, %u more levels, mip filter %d\n", (format0 & 0x7ff) + 1,
+             ((format0 >> 11) & 0x7ff) + 1, format0 >> 26, mipmap);
+   return match;
+}
+
+/* RADEON_DEBUG=npotmip draws the levels of a clamped NPOT texture into a
+ * power-of-two copy and samples that. Without it, every case takes level zero
+ * of the texture itself. */
+static void
+case_npot_mipmaps(bool option, bool tcl)
+{
+   static const uint8_t texel[4];
+   const unsigned copies = option ? NPOT_LEVELS : 0;
+   const unsigned width = option ? 1024 : 640, height = option ? 512 : 480;
+   const unsigned levels = option ? NPOT_LEVELS - 1 : 0;
+   const struct draw *draw;
+   unsigned count;
+   GLint bound;
+
+   begin(plain_vs, texture_fs, 3);
+   glGetIntegerv_p(GL_FRAMEBUFFER_BINDING, &bound);
+   const GLuint texture = npot_texture(640, 480);
+
+   draw = sampled_draw("NPOT texture", &count);
+   expect("a 640x480 texture samples the expected store", samples(draw, width, height, levels));
+   expect("the first draw fills the copy once per level", count == copies + 1);
+   if (option && tcl) {
+      /* The rectangle of the blitter carries its texture coordinates here. */
+      bool full = true;
+      for (unsigned level = 0; level < NPOT_LEVELS && level < draw_count; level++) {
+         const struct draw *copy = &draws[level];
+         const float s = uif(reg(copy, R300_GA_POINT_S1)), t = uif(reg(copy, R300_GA_POINT_T0));
+         const float s0 = uif(reg(copy, R300_GA_POINT_S0)), t1 = uif(reg(copy, R300_GA_POINT_T1));
+         const uint32_t size = reg(copy, R300_GA_POINT_SIZE);
+         printf("level %u: s %g to %g, t %g to %g, point 0x%08x\n", level, s0, s, t, t1, size);
+         full &= fmaxf(s0, s) == 1024.0f / 640 && fminf(s0, s) == 0 &&
+                 fmaxf(t, t1) == 512.0f / 480 && fminf(t, t1) == 0 &&
+                 size == ((512 >> level) * 6 | (1024 >> level) * 6 << 16);
+      }
+      expect("each level fills its level of the copy with one scale", full);
+   }
+
+   draw = sampled_draw("NPOT texture again", &count);
+   expect("a draw without a write keeps the copy",
+          count == 1 && samples(draw, width, height, levels));
+
+   glTexSubImage2D_p(GL_TEXTURE_2D, 1, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+   draw = sampled_draw("NPOT texture after an upload", &count);
+   expect("an upload to one level renews the copy",
+          count == copies + 1 && samples(draw, width, height, levels));
+
+   GLuint target;
+   glGenFramebuffers_p(1, &target);
+   glBindFramebuffer_p(GL_FRAMEBUFFER, target);
+   glFramebufferTexture2D_p(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+   new_texture();
+   glTexImage2D_p(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   sampled_draw("draw into the NPOT texture", &count);
+   glBindFramebuffer_p(GL_FRAMEBUFFER, bound);
+   glBindTexture_p(GL_TEXTURE_2D, texture);
+   draw = sampled_draw("NPOT texture after rendering", &count);
+   expect("rendering to the texture renews the copy",
+          count == copies + 1 && samples(draw, width, height, levels));
+
+   glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+   draw = sampled_draw("NPOT texture with repeat", &count);
+   expect("repeat addressing samples the texture itself",
+          count == 1 && samples(draw, 640, 480, 0));
+
+   npot_texture(644, 480);
+   draw = sampled_draw("NPOT texture with an odd reduction", &count);
+   expect("a width that is no multiple of 8 samples the texture itself",
+          count == 1 && samples(draw, 644, 480, 0));
+}
+
 int
 main(int argc, char **argv)
 {
    setvbuf(stdout, NULL, _IOLBF, 0);
-   const bool tcl = argc == 2 && !strcmp(argv[1], "tcl");
-   if (argc != 2 || (!tcl && strcmp(argv[1], "swtcl"))) {
-      fprintf(stderr, "usage: %s swtcl|tcl\n", argv[0]);
+   const bool tcl = argc >= 2 && !strcmp(argv[1], "tcl");
+   const bool npot = argc == 3 && !strcmp(argv[2], "npot");
+   if (argc < 2 || argc > 3 || (!tcl && strcmp(argv[1], "swtcl")) || (argc == 3 && !npot)) {
+      fprintf(stderr, "usage: %s swtcl|tcl [npot]\n", argv[0]);
       return 2;
    }
 
@@ -452,6 +572,13 @@ main(int argc, char **argv)
       return 1;
    }
    set_observer(observe);
+
+   if (npot) {
+      const char *debug = getenv("RADEON_DEBUG");
+      case_npot_mipmaps(debug && strstr(debug, "npotmip"), tcl);
+      printf("%d failed\n", failures);
+      return failures != 0;
+   }
 
    if (tcl) {
       case_immediate_index_bias();

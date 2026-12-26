@@ -2054,6 +2054,8 @@ ntr_lower_backend_tex_instr(nir_builder *b, nir_tex_instr *tex, void *data)
       state->fs_state->unit[sampler].clamp_to_edge_t,
       state->fs_state->unit[sampler].clamp_to_edge_r,
    };
+   const bool scale_coords =
+      state->fs_state->unit[sampler].scale_coords_before_fetch;
    const bool scale_cube =
       state->fs_state->unit[sampler].scale_cube_coords_before_fetch;
    const bool clamp_cube =
@@ -2068,6 +2070,7 @@ ntr_lower_backend_tex_instr(nir_builder *b, nir_tex_instr *tex, void *data)
    const bool correct_cube_lod =
       bias_cube_lod && (tex->op == nir_texop_tex || tex->op == nir_texop_txb);
 
+   assert(!scale_coords || tex->sampler_dim == GLSL_SAMPLER_DIM_2D);
    assert(!scale_cube || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE);
    assert(!clamp_cube || scale_cube);
    assert(!bias_cube_lod || clamp_cube);
@@ -2165,6 +2168,24 @@ ntr_lower_backend_tex_instr(nir_builder *b, nir_tex_instr *tex, void *data)
       }
 
       coord = ntr_tex_coord_replace_xyz(b, coord, xyz);
+      progress = true;
+   }
+
+   if (scale_coords) {
+      /* A projector divides the scaled coordinate to the same result, so it
+       * stays in the fetch. Explicit gradients follow the coordinate. */
+      nir_def *factor =
+         state->load_state(state->load_state_ctx, b, RC_STATE_R300_TEXSCALE_FACTOR,
+                           sampler, coord->num_components);
+      coord = nir_fmul(b, coord, factor);
+
+      const nir_tex_src_type grad_type[] = {nir_tex_src_ddx, nir_tex_src_ddy};
+      for (unsigned i = 0; i < ARRAY_SIZE(grad_type); i++) {
+         const int index = nir_tex_instr_src_index(tex, grad_type[i]);
+         if (index >= 0)
+            nir_src_rewrite(&tex->src[index].src,
+                            nir_fmul(b, tex->src[index].src.ssa, factor));
+      }
       progress = true;
    }
 

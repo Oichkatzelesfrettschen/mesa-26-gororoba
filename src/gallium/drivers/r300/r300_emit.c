@@ -175,6 +175,7 @@ static void get_rc_constant_state(
     struct rc_constant * constant)
 {
     struct r300_textures_state* texstate = r300->textures_state.state;
+    struct r300_sampler_view *view;
     struct r300_resource *tex;
 
     assert(constant->Type == RC_CONSTANT_STATE);
@@ -195,7 +196,15 @@ static void get_rc_constant_state(
             break;
 
         case RC_STATE_R300_TEXSCALE_FACTOR:
-            tex = r300_resource(texstate->sampler_views[constant->u.State[1]]->base.texture);
+            view = r300_unit_view(texstate, constant->u.State[1]);
+            if (view->scale_coords) {
+                vec[0] = view->coord_scale[0];
+                vec[1] = view->coord_scale[1];
+                vec[2] = 1;
+                vec[3] = 1;
+                break;
+            }
+            tex = r300_resource(view->base.texture);
             /* Add a small number to the texture size to work around rounding errors in hw. */
             vec[0] = tex->b.width0  / (tex->tex.width0  + 0.001f);
             vec[1] = tex->b.height0 / (tex->tex.height0 + 0.001f);
@@ -1094,7 +1103,7 @@ void r300_emit_textures_state(struct r300_context *r300,
     for (i = 0; i < allstate->count; i++) {
         if ((1 << i) & allstate->tx_enable) {
             texstate = &allstate->regs[i];
-            tex = r300_resource(allstate->sampler_views[i]->base.texture);
+            tex = r300_resource(r300_unit_view(allstate, i)->base.texture);
 
             OUT_CS_REG(R300_TX_FILTER0_0 + (i * 4), texstate->filter0);
             OUT_CS_REG(R300_TX_FILTER1_0 + (i * 4), texstate->filter1);
@@ -1729,7 +1738,7 @@ void r300_add_state_buffers(struct r300_context *r300,
                 continue;
             }
 
-            tex = r300_resource(texstate->sampler_views[i]->base.texture);
+            tex = r300_resource(r300_unit_view(texstate, i)->base.texture);
             r300->rws->cs_add_buffer(&r300->cs, tex->buf,
                                      RADEON_USAGE_READ | RADEON_USAGE_SYNCHRONIZED |
                                      RADEON_PRIO_SAMPLER_TEXTURE,

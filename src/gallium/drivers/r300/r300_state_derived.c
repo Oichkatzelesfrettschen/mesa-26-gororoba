@@ -1259,6 +1259,7 @@ static void r300_merge_textures_and_samplers(struct r300_context* r300)
                 r300->pstipple_sampler_view);
             r300->pstipple_bound_unit = pstip_unit;
         }
+        state->padded_views[pstip_unit] = NULL;
         pstip_saved_state = state->sampler_states[pstip_unit];
         state->sampler_states[pstip_unit] =
             (struct r300_sampler_state*)r300->pstipple_sampler;
@@ -1274,7 +1275,7 @@ static void r300_merge_textures_and_samplers(struct r300_context* r300)
         if (state->sampler_views[i] && state->sampler_states[i]) {
             state->tx_enable |= 1U << i;
 
-            view = state->sampler_views[i];
+            view = r300_unit_view(state, i);
             tex = r300_resource(view->base.texture);
             sampler = state->sampler_states[i];
 

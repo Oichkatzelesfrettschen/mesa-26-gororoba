@@ -185,6 +185,12 @@ struct r300_fragment_program_external_state {
       unsigned clamp_and_scale_before_fetch : 1;
 
       /**
+       * The texture fills the beginning of a larger 2D copy that repeats the
+       * edge texels, so the coordinates take the scale without a clamp. The
+       * scaling factor is given by RC_STATE_R300_TEXSCALE_FACTOR. */
+      unsigned scale_coords_before_fetch : 1;
+
+      /**
        * Transform cube coordinates so that a logical NPOT face addresses
        * the corresponding subregion of its physical POT face. */
       unsigned scale_cube_coords_before_fetch : 1;

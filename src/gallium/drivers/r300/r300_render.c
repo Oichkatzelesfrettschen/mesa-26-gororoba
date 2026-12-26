@@ -1212,6 +1212,8 @@ static void r300_draw_vbo(struct pipe_context* pipe,
         return;
     }
 
+    r300_update_padded_views(r300);
+
     if (r300_poly_stipple_masks_draw(r300, u_reduced_prim(info.mode))) {
         return;
     }
@@ -1981,6 +1983,7 @@ static void r300_swtcl_draw_vbo(struct pipe_context* pipe,
     struct r300_context* r300 = r300_context(pipe);
     struct pipe_draw_start_count_bias draw = draws[0];
 
+    r300_update_padded_views(r300);
     r300_render_begin_draw(r300);
 
     if (r300->skip_rendering) {
