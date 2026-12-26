@@ -103,6 +103,11 @@ radeon_ioctl_cs(int fd, unsigned long request, void *arg)
    const char *failure = getenv("R3V_NATIVE_SHIM_CS_REFUSE");
    if (failure != NULL && strcmp(failure, "1") == 0)
       return -EINVAL;
+   /* The kernel refuses every submission of a GPU that its reset could not
+    * bring back. */
+   const char *parked = getenv("RADEON_SHIM_GPU_PARKED");
+   if (parked != NULL && strcmp(parked, "1") == 0)
+      return -EIO;
    return 0;
 }
 
@@ -133,9 +138,11 @@ radeon_ioctl_info(int fd, unsigned long request, void *arg)
       *value = true;
       return 0;
 
-   case RADEON_INFO_GPU_RESET_COUNTER:
-      *value = 0;
+   case RADEON_INFO_GPU_RESET_COUNTER: {
+      const char *resets = getenv("RADEON_SHIM_GPU_RESETS");
+      *value = resets != NULL ? (uint32_t)strtoul(resets, NULL, 10) : 0;
       return 0;
+   }
 
    case RADEON_INFO_WANT_HYPERZ: {
       struct shim_fd *applier = drm_shim_fd_lookup(fd);

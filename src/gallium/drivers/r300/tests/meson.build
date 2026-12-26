@@ -42,3 +42,36 @@ foreach chip : [
     suite : ['r300'],
   )
 endforeach
+
+# The shim lets the test advance the reset counter and refuse submissions.
+r300_reset_status_test = executable(
+  'r300_reset_status_test',
+  'r300_reset_status_test.c',
+  include_directories : [inc_include],
+  dependencies : [dep_dl],
+  gnu_symbol_visibility : 'hidden',
+)
+
+r300_reset_status_env = {
+  'LD_PRELOAD' : libradeon_noop_drm_shim.full_path(),
+  'LD_LIBRARY_PATH' : ':'.join([
+    meson.project_build_root() / 'src' / 'egl',
+    meson.project_build_root() / 'src' / 'gallium' / 'targets' / 'dri',
+  ]),
+  'MESA_LOADER_DRIVER_OVERRIDE' : 'r300',
+  'MESA_SHADER_CACHE_DISABLE' : 'true',
+  'RADEON_GPU_ID' : '0x5974',
+}
+if with_glvnd
+  r300_reset_status_env += {
+    '__EGL_VENDOR_LIBRARY_FILENAMES' : devenv_glvnd_egl_json_file.full_path(),
+  }
+endif
+
+test(
+  'r300-reset-status',
+  r300_reset_status_test,
+  env : r300_reset_status_env,
+  depends : [libegl, libgallium_dri, libradeon_noop_drm_shim],
+  suite : ['r300'],
+)

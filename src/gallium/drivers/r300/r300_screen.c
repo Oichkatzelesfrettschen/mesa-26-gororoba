@@ -551,6 +551,7 @@ static void r300_init_screen_caps(struct r300_screen* r300screen)
     * pushes their values through set_inlinable_constants. */
    caps->call_finalize_nir_in_linker = true;
    caps->npot_textures = false;
+   caps->device_reset_status_query = true;
    caps->mixed_framebuffer_sizes = true;
    caps->mixed_color_depth_bits = true;
    /* set_polygon_stipple keeps the pattern in the driver, which lowers it in
