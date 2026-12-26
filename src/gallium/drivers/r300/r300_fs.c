@@ -1542,7 +1542,10 @@ retry:
         NIR_PASS(_, clone, r300_nir_stub_deriv);
     }
 
-    /* Classic front end, default open; R300_USE_CLASSIC_FS=0 opts out.
+    /* Classic front end, off by default; R300_USE_CLASSIC_FS=1 opts in.
+     * It writes each color through a temporary and a MOV, and it lacks the
+     * late algebraic passes. shader-db counts 8837 ALU instructions with it
+     * and 8048 with nir_to_rc over 412 fragment shaders on RS485M.
      * Qualified on RS485M against the full deqp-gles2 functional suite with
      * zero attributable gate-on deltas: every rejection falls back to
      * nir_to_rc by name, non-plain external state never enters selection,
@@ -1561,7 +1564,7 @@ retry:
     static int classic_gate = -1;
     if (classic_gate < 0) {
         const char *e = getenv("R300_USE_CLASSIC_FS");
-        classic_gate = (e && strcmp(e, "0") == 0) ? 0 : 1;
+        classic_gate = e && strcmp(e, "0") != 0;
     }
     if (classic_gate && allow_classic) {
         /* Selection carries the sampler-state lowerings itself (shadow

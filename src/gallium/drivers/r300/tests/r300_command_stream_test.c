@@ -182,6 +182,9 @@ static const char plain_fs[] = "varying vec4 v; void main() { gl_FragColor = v; 
 static const char texture_fs[] = "uniform sampler2D s; varying vec4 v;\n"
                                  "void main() { gl_FragColor = texture2D(s, v.xy); }\n";
 
+static const char modulate_fs[] = "uniform sampler2D s; varying vec4 v;\n"
+                                  "void main() { gl_FragColor = texture2D(s, v.xy) * v.z; }\n";
+
 static bool
 use_program(const char *vs, const char *fs)
 {
@@ -427,6 +430,21 @@ case_negative_bias_with_constant_attribute(void)
           (draw->vertex_arrays[1] >> 24) == 0 && (draw->vertex_arrays[1] >> 16) == 4);
 }
 
+/* The multiply writes the color itself, so one ALU instruction is enough. */
+static void
+case_modulate_length(void)
+{
+   begin(plain_vs, modulate_fs, 3);
+   new_texture();
+   glTexImage2D_p(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glTexParameteri_p(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   glDrawArrays_p(GL_TRIANGLES, 0, 3);
+   const struct draw *draw = submitted("modulated texture");
+   const uint32_t code = reg(draw, R300_US_CODE_ADDR_3);
+   printf("modulated texture: %u ALU instructions\n", ((code & R300_ALU_SIZE_MASK) >> R300_ALU_SIZE_SHIFT) + 1);
+   expect("a modulated texture takes one ALU instruction", !(code & R300_ALU_SIZE_MASK));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -464,6 +482,7 @@ main(int argc, char **argv)
    case_dxt1_border();
    case_masked_write();
    case_upload_budget();
+   case_modulate_length();
 
    printf("%d failed\n", failures);
    return failures != 0;
