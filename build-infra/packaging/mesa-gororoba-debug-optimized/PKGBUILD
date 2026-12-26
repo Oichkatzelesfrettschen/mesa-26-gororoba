@@ -14,7 +14,7 @@ source=("mesa-source::git+https://github.com/Oichkatzelesfrettschen/mesa-26-goro
         '90-mesa-gororoba-r300.conf'
         '20-rs482-modesetting-glamor.conf')
 sha256sums=('SKIP'
-            'acca38f104c32e0e91a5bacc9b0cdf7cd8e6e7b82c8a1986e762944962094411'
+            '6d1e0fcbffaa7a367a048b54391bab01aa0a1e187a2accb549859347941c5459'
             '141ea65ad167acf97152f8353935580d20fdb474f2c4a594c38f1864ba0fe0dd'
             '36d6b0bd829ad2af900e8f0144e1056cbd417f7fef834de6a30db29775b7f513'
             '098ae9caee036317b88342a4d3bc0140a8be86af615c148b866f502ea186c254'

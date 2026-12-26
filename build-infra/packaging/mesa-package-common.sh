@@ -8,7 +8,7 @@ url='https://github.com/Oichkatzelesfrettschen/mesa-26-gororoba'
 license=('MIT')
 depends=(expat glibc libdrm libelf libgcc libglvnd libstdc++ libx11 libxcb libxext
          libxdamage libxshmfence libxxf86vm libva lm_sensors spirv-tools
-         wayland zlib zstd vulkan-icd-loader
+         wayland xcb-util-keysyms zlib zstd vulkan-icd-loader
          # libvulkan_r3v links this library. makepkg adds the version of the
          # shared object, so pacman refuses an update that would break it.
          libdisplay-info.so)
