@@ -654,6 +654,47 @@ case_npot_cube_gradients_select_the_unpadded_level(void)
    }
 }
 
+/* A non-power-of-two texture emulates repeat in the shader.  Each coordinate
+ * has its own wrap mode. */
+static void
+case_npot_wrap_modes_act_per_coordinate(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   static const double coord[3] = {1.25, 2.25, 3.25};
+
+   for (unsigned axis = 0; axis < 3; axis++) {
+      struct r300_fragment_program_external_state fs_state = {0};
+      fs_state.unit[0].wrap_mode_s = axis == 0 ? RC_WRAP_REPEAT : RC_WRAP_NONE;
+      fs_state.unit[0].wrap_mode_t = axis == 1 ? RC_WRAP_REPEAT : RC_WRAP_NONE;
+      fs_state.unit[0].wrap_mode_r = axis == 2 ? RC_WRAP_REPEAT : RC_WRAP_NONE;
+
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &options, "npot_wrap");
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      tex->coord_components = 3;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, imm_vec3(&b, coord));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      nir_to_rc_lower_backend_tex(b.shader, &fs_state, false,
+                                  load_cube_scale_state, NULL);
+      nir_opt_constant_folding(b.shader);
+
+      double lowered[3];
+      char name[64];
+      bool ok = read_const_vec3(tex, nir_tex_src_coord, lowered);
+      for (unsigned i = 0; ok && i < 3; i++)
+         ok = lowered[i] == (i == axis ? 0.25 : coord[i]);
+      snprintf(name, sizeof(name), "repeat on %c leaves the other coordinates",
+               "STR"[axis]);
+      CHECK(ok, name);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -672,6 +713,7 @@ main(void)
    case_fcsel_gt_emits_cmp_with_negated_condition();
    case_continue_construct_is_lowered_before_emit();
    case_npot_cube_gradients_select_the_unpadded_level();
+   case_npot_wrap_modes_act_per_coordinate();
 
    if (g_failures) {
       printf("FAILED: %u check(s)\n", g_failures);

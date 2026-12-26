@@ -52,7 +52,7 @@ r300_reset_status_test = executable(
   gnu_symbol_visibility : 'hidden',
 )
 
-r300_reset_status_env = {
+r300_shim_env = {
   'LD_PRELOAD' : libradeon_noop_drm_shim.full_path(),
   'LD_LIBRARY_PATH' : ':'.join([
     meson.project_build_root() / 'src' / 'egl',
@@ -60,10 +60,9 @@ r300_reset_status_env = {
   ]),
   'MESA_LOADER_DRIVER_OVERRIDE' : 'r300',
   'MESA_SHADER_CACHE_DISABLE' : 'true',
-  'RADEON_GPU_ID' : '0x5974',
 }
 if with_glvnd
-  r300_reset_status_env += {
+  r300_shim_env += {
     '__EGL_VENDOR_LIBRARY_FILENAMES' : devenv_glvnd_egl_json_file.full_path(),
   }
 endif
@@ -71,7 +70,30 @@ endif
 test(
   'r300-reset-status',
   r300_reset_status_test,
-  env : r300_reset_status_env,
+  env : r300_shim_env + {'RADEON_GPU_ID' : '0x5974'},
   depends : [libegl, libgallium_dri, libradeon_noop_drm_shim],
   suite : ['r300'],
 )
+
+# The shim hands each submitted command buffer to the test.
+r300_command_stream_test = executable(
+  'r300_command_stream_test',
+  'r300_command_stream_test.c',
+  include_directories : [inc_include, include_directories('../../../../amd/r300/common')],
+  dependencies : [dep_dl],
+  gnu_symbol_visibility : 'hidden',
+)
+
+foreach chip : [
+  ['rs485m', '0x5974', 'swtcl'],
+  ['rv350', '0x4150', 'tcl'],
+]
+  test(
+    'r300-command-stream-@0@'.format(chip[0]),
+    r300_command_stream_test,
+    args : [chip[2]],
+    env : r300_shim_env + {'RADEON_GPU_ID' : chip[1]},
+    depends : [libegl, libgallium_dri, libradeon_noop_drm_shim],
+    suite : ['r300'],
+  )
+endforeach

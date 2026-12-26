@@ -72,6 +72,18 @@ PUBLIC uint64_t drm_shim_test_radeon_hyperz_acquire_ioctls(void);
 PUBLIC uint64_t drm_shim_test_radeon_hyperz_release_ioctls(void);
 PUBLIC bool drm_shim_test_radeon_hyperz_owned(void);
 
+/* Gets every submitted command buffer.  The call runs on the thread that
+ * submits. */
+typedef void (*radeon_shim_cs_observer)(const uint32_t *ib, uint32_t dwords);
+static _Atomic(radeon_shim_cs_observer) radeon_cs_observer;
+PUBLIC void drm_shim_test_radeon_observe_cs(radeon_shim_cs_observer observer);
+
+PUBLIC void
+drm_shim_test_radeon_observe_cs(radeon_shim_cs_observer observer)
+{
+   atomic_store(&radeon_cs_observer, observer);
+}
+
 PUBLIC uint64_t
 drm_shim_test_radeon_cs_ioctls(void)
 {
@@ -108,6 +120,18 @@ radeon_ioctl_cs(int fd, unsigned long request, void *arg)
    const char *parked = getenv("RADEON_SHIM_GPU_PARKED");
    if (parked != NULL && strcmp(parked, "1") == 0)
       return -EIO;
+
+   radeon_shim_cs_observer observer = atomic_load(&radeon_cs_observer);
+   if (observer != NULL) {
+      const struct drm_radeon_cs *cs = arg;
+      const uint64_t *chunks = (const uint64_t *)(uintptr_t)cs->chunks;
+      for (uint32_t i = 0; i < cs->num_chunks; i++) {
+         const struct drm_radeon_cs_chunk *chunk =
+            (const struct drm_radeon_cs_chunk *)(uintptr_t)chunks[i];
+         if (chunk->chunk_id == RADEON_CHUNK_ID_IB)
+            observer((const uint32_t *)(uintptr_t)chunk->chunk_data, chunk->length_dw);
+      }
+   }
    return 0;
 }
 

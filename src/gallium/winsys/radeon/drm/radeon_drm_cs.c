@@ -1707,8 +1707,8 @@ radeon_drm_cs_add_fence_dependency(struct radeon_cmdbuf *rcs,
     *                                         cs_flush()
     *  cs_flush()
     *
-    * This order cannot occur, because the winsys has no asynchronous flushes
-    * between contexts.
+    * The winsys assumes that this order does not occur, because it does not
+    * support asynchronous flushes.
     */
 }
 
