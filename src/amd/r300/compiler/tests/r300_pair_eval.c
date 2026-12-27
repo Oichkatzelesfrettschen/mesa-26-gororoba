@@ -365,6 +365,16 @@ eval_rgb_op(struct r300_pair_eval *e, struct rc_pair_instruction *pair,
       for (unsigned ch = 0; ch < 3; ch++)
          result[ch] = s0[ch] - floorf(s0[ch]);
       return true;
+   case RC_OPCODE_CND:
+      /* Paired instruction convention (r300_reg.h L1884):
+       * If ARG2 > 0.5, return ARG0, else return ARG1. */
+      if (!eval_rgb_arg(e, pair, sub, 0, false, s0) ||
+          !eval_rgb_arg(e, pair, sub, 1, false, s1) ||
+          !eval_rgb_arg(e, pair, sub, 2, false, s2))
+         return false;
+      for (unsigned ch = 0; ch < 3; ch++)
+         result[ch] = (s2[ch] > 0.5f) ? s0[ch] : s1[ch];
+      return true;
    default:
       e->error = "unhandled RGB pair opcode";
       return false;
@@ -407,6 +417,15 @@ eval_alpha_op(struct r300_pair_eval *e, struct rc_pair_instruction *pair,
       if (!eval_alpha_arg(e, pair, sub, 0, &s0))
          return false;
       *result = s0 - floorf(s0);
+      return true;
+   case RC_OPCODE_CND:
+      /* Paired instruction convention (r300_reg.h L1884):
+       * If ARG2 > 0.5, return ARG0, else return ARG1. */
+      if (!eval_alpha_arg(e, pair, sub, 0, &s0) ||
+          !eval_alpha_arg(e, pair, sub, 1, &s1) ||
+          !eval_alpha_arg(e, pair, sub, 2, &s2))
+         return false;
+      *result = (s2 > 0.5f) ? s0 : s1;
       return true;
    default:
       e->error = "unhandled Alpha pair opcode";
