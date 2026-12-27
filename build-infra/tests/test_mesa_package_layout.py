@@ -114,6 +114,15 @@ def test_release_package_needs_llvm_vertex_shaders(
         layout.check_configuration(configured_build)
 
 
+def test_package_versions_follow_the_source_version() -> None:
+    # pacman sorts 27.0.0devel below 27.0.0, and a hyphen is not allowed.
+    version = (ROOT.parent / "VERSION").read_text().strip().replace("-", "")
+    recipes = sorted((ROOT / "packaging").glob("mesa-gororoba*/PKGBUILD"))
+    assert recipes
+    for recipe in recipes:
+        assert f"\npkgver={version}\n" in recipe.read_text(), recipe
+
+
 def test_session_files_leave_the_vertex_backend_to_the_build() -> None:
     for name in ("90-mesa-gororoba-r300.conf", "mesa-gororoba-env.sh"):
         text = (ROOT / "packaging/mesa-gororoba" / name).read_text()

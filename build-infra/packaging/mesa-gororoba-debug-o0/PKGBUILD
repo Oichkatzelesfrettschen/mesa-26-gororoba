@@ -2,8 +2,8 @@
 # The selected profile supplies optimization and instrumentation; shared staging owns /usr.
 pkgname=mesa-gororoba-debug-o0
 epoch=2
-pkgver=26.2.0
-pkgrel=7
+pkgver=27.0.0devel
+pkgrel=1
 pkgdesc='Mesa r300/R3V stock system replacement (debug, x86-64 baseline)'
 _variant=debug
 _profile=2_r300_full_debug_o0_x86_64v1-clang22-distcc-cache
