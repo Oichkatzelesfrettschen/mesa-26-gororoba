@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import struct
 import subprocess
@@ -120,7 +121,8 @@ def test_package_versions_follow_the_source_version() -> None:
     recipes = sorted((ROOT / "packaging").glob("mesa-gororoba*/PKGBUILD"))
     assert recipes
     for recipe in recipes:
-        assert f"\npkgver={version}\n" in recipe.read_text(), recipe
+        assignments = re.findall(r"^\s*pkgver\+?=(.*)$", recipe.read_text(), re.M)
+        assert assignments == [version], recipe
 
 
 def test_session_files_leave_the_vertex_backend_to_the_build() -> None:

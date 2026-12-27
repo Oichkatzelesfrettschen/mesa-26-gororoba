@@ -66,6 +66,7 @@ def package_fixture(tmp_path: Path) -> tuple[Path, dict[str, str]]:
         shutil.copy2(INFRA_ROOT / relative, destination)
     (source_root / "meson.build").write_text("project('package-identity')\n")
     (source_root / "meson.options").touch()
+    (source_root / "VERSION").write_text("26.2\n")
     (source_root / ".gitignore").write_text("/build/\n")
     for arguments in (
         ["init", "-q"],
@@ -148,6 +149,15 @@ def test_package_callbacks_require_caller_selected_python(
     result = run_callback(root, environment, "build")
     assert result.returncode != 0
     assert "requires caller-selected PYTHON" in result.stdout + result.stderr
+
+
+def test_build_refuses_a_package_version_other_than_the_source(
+    package_fixture: tuple[Path, dict[str, str]],
+) -> None:
+    root, environment = package_fixture
+    result = run_callback(root, environment, "pkgver=26.1; build")
+    assert result.returncode != 0
+    assert "differs from the source version 26.2" in result.stderr
 
 
 def test_default_package_build_records_source_control_identity(
