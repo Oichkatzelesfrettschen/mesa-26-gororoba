@@ -267,13 +267,7 @@ ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
 
    /* If this is a compute shader, compute the limit based on shared size */
    if (ir3_shader_compute(v)) {
-      unsigned threads_per_wg =
-         v->local_size[0] * v->local_size[1] * v->local_size[2];
-      unsigned waves_per_wg =
-         DIV_ROUND_UP(threads_per_wg, compiler->info->threadsize_base *
-                                         (double_threadsize ? 2 : 1) *
-                                         compiler->info->wave_granularity) *
-         compiler->info->wave_granularity;
+      unsigned waves_per_wg = ir3_get_waves_per_wg(v, double_threadsize);
 
       /* Shared is allocated in chunks of 1k */
       unsigned shared_per_wg = ALIGN_POT(v->shared_size, 1024);
@@ -318,15 +312,26 @@ ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
 }
 
 /* Get the maximum number of waves that could be launched limited by reg size.
+ * With A8XX_WAVE_PAIR_ENABLE FS waves get registers two pairs at a time,
+ * so FS can't use the space left over that is smaller than that, unless only
+ * one pair fits at all. Waves of other stages can, so it is not lost.
  */
 unsigned
 ir3_get_reg_dependent_max_waves(const struct ir3_compiler *compiler,
-                                unsigned reg_count, bool double_threadsize)
+                                mesa_shader_stage stage, unsigned reg_count,
+                                bool double_threadsize)
 {
-   return reg_count ? (compiler->reg_size_vec4 /
-                       (reg_count * (double_threadsize ? 2 : 1)) *
-                       compiler->info->wave_granularity)
-                    : compiler->info->max_waves;
+   if (!reg_count)
+      return compiler->info->max_waves;
+
+   unsigned pairs = compiler->reg_size_vec4 /
+                    (reg_count * (double_threadsize ? 2 : 1));
+
+   if (stage == MESA_SHADER_FRAGMENT &&
+       compiler->info->props.has_fs_wave_pair_mode && pairs > 1)
+      pairs = ROUND_DOWN_TO(pairs, 2);
+
+   return pairs * compiler->info->wave_granularity;
 }
 
 /* Get the minimum number of registers a shader must declare, even if it doesn't
@@ -350,6 +355,32 @@ ir3_get_min_reg_count(const struct ir3_shader_variant *v, bool double_threadsize
    return (v->compiler->info->props.reg_size_vec4 /
       ((max_waves / v->compiler->info->wave_granularity) *
        (double_threadsize ? 2 : 1) + 1)) + 1;
+}
+
+unsigned
+ir3_get_waves_per_wg(struct ir3_shader_variant *v, bool double_threadsize)
+{
+   assert(ir3_shader_compute(v));
+
+   struct ir3_compiler *compiler = v->compiler;
+   unsigned threads_per_wg;
+
+   if (v->local_size_variable) {
+      if (v->type == MESA_SHADER_KERNEL) {
+         threads_per_wg =
+            compiler->info->threadsize_base * (double_threadsize ? 2 : 1);
+      } else {
+         /* We have to expect the worst case. */
+         threads_per_wg = compiler->max_variable_workgroup_size;
+      }
+   } else {
+      threads_per_wg = v->local_size[0] * v->local_size[1] * v->local_size[2];
+   }
+
+   return DIV_ROUND_UP(threads_per_wg, compiler->info->threadsize_base *
+                                          (double_threadsize ? 2 : 1) *
+                                          compiler->info->wave_granularity) *
+          compiler->info->wave_granularity;
 }
 
 void
@@ -385,6 +416,8 @@ ir3_collect_info(struct ir3_shader_variant *v)
 
    bool in_preamble = false;
    bool has_eq = false;
+   bool has_input = false;
+   bool has_ei = false;
 
    /* Track which registers are currently aliases because they shouldn't be
     * included in the GPR footprint.
@@ -451,9 +484,14 @@ ir3_collect_info(struct ir3_shader_variant *v)
                info->ldp_count += components;
          }
 
-         if ((instr->opc == OPC_BARY_F || instr->opc == OPC_FLAT_B) &&
-             (instr->dsts[0]->flags & IR3_REG_EI))
-            info->last_baryf = info->instrs_count;
+         if (is_input(instr)) {
+            has_input = true;
+
+            if (instr->dsts[0]->flags & IR3_REG_EI) {
+               info->last_baryf = info->instrs_count;
+               has_ei = true;
+            }
+         }
 
          if ((instr->opc == OPC_NOP) && (instr->flags & IR3_INSTR_EQ)) {
             info->last_helper = info->instrs_count;
@@ -530,6 +568,10 @@ ir3_collect_info(struct ir3_shader_variant *v)
       }
    }
 
+   if (has_input && !has_ei) {
+      info->last_baryf = info->instrs_count;
+   }
+
    /* for vertex shader, the inputs are loaded into registers before the shader
     * is executed, so max_regs from the shader instructions might not properly
     * reflect the # of registers actually used, especially in case passthrough
@@ -583,12 +625,7 @@ ir3_collect_info(struct ir3_shader_variant *v)
       }
    }
 
-   /* TODO: for a5xx and below, is there a separate regfile for
-    * half-registers?
-    */
-   unsigned regs_count =
-      info->max_reg + 1 +
-      (compiler->gen >= 6 ? ((info->max_half_reg + 2) / 2) : 0);
+   unsigned regs_count = info->max_reg + 1 + (info->max_half_reg + 2) / 2;
 
    info->double_threadsize = ir3_should_double_threadsize(v, regs_count);
 
@@ -598,12 +635,13 @@ ir3_collect_info(struct ir3_shader_variant *v)
       info->max_reg = MAX2(info->max_reg, min_reg_count - 1);
 
    /* TODO this is different for earlier gens, but earlier gens don't use this */
-   info->subgroup_size = v->info.double_threadsize ? 128 : 64;
+   info->subgroup_size = compiler->info->threadsize_base *
+                         (info->double_threadsize ? 2 : 1);
 
    unsigned reg_independent_max_waves =
       ir3_get_reg_independent_max_waves(v, info->double_threadsize);
    unsigned reg_dependent_max_waves = ir3_get_reg_dependent_max_waves(
-      compiler, regs_count, info->double_threadsize);
+      compiler, v->type, regs_count, info->double_threadsize);
    info->max_waves = MIN2(reg_independent_max_waves, reg_dependent_max_waves);
    assert(info->max_waves <= v->compiler->info->max_waves);
 
@@ -1041,6 +1079,26 @@ ir3_instr_remove(struct ir3_instruction *instr)
    }
 }
 
+struct ir3_instruction *
+ir3_instr_prev(struct ir3_instruction *instr)
+{
+   if (instr->node.prev == &instr->block->instr_list) {
+      return NULL;
+   }
+
+   return list_entry(instr->node.prev, struct ir3_instruction, node);
+}
+
+struct ir3_instruction *
+ir3_instr_next(struct ir3_instruction *instr)
+{
+   if (instr->node.next == &instr->block->instr_list) {
+      return NULL;
+   }
+
+   return list_entry(instr->node.next, struct ir3_instruction, node);
+}
+
 void
 ir3_instr_create_rpt(struct ir3_instruction **instrs, unsigned n)
 {
@@ -1202,7 +1260,7 @@ ir3_create_collect(struct ir3_builder *build,
    /* There should be at least one non-undef source to determine the type of the
     * destination.
     */
-   assert(non_undef_src != -1);
+   assume(non_undef_src != -1);
    unsigned flags = dest_flags(arr[non_undef_src]);
 
    /* If any of the sources are themselves collects, flatten their sources into
@@ -1637,9 +1695,8 @@ static unsigned
 cp_flags(unsigned flags)
 {
    /* only considering these flags (at least for now): */
-   flags &= (IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_FNEG | IR3_REG_FABS |
-             IR3_REG_SNEG | IR3_REG_SABS | IR3_REG_BNOT | IR3_REG_RELATIV |
-             IR3_REG_SHARED);
+   flags &= (IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_SRC_MODS |
+             IR3_REG_RELATIV | IR3_REG_SHARED);
    return flags;
 }
 
@@ -1755,7 +1812,7 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
          return false;
       break;
    case 2:
-      valid_flags = ir3_cat2_absneg(instr->opc) | IR3_REG_CONST |
+      valid_flags = ir3_cat2_absneg(compiler, instr->opc, n) | IR3_REG_CONST |
                     IR3_REG_RELATIV | IR3_REG_IMMED | IR3_REG_SHARED;
 
       if (flags & ~valid_flags)
@@ -1828,6 +1885,9 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
       case OPC_DP2ACC:
       case OPC_DP4ACC:
          break;
+      case OPC_MAD32_U16:
+         valid_flags = IR3_REG_CONST | IR3_REG_HI;
+         break;
       default:
          valid_flags |= IR3_REG_CONST;
       }
@@ -1856,7 +1916,7 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
       /* TODO double check if this is still the case on a4xx */
       if (flags & (IR3_REG_CONST | IR3_REG_IMMED))
          return false;
-      if (flags & (IR3_REG_SABS | IR3_REG_SNEG))
+      if (flags & (IR3_REG_SABS | IR3_REG_SNEG | IR3_REG_BNOT))
          return false;
       break;
    case 5:
@@ -1921,11 +1981,15 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
             return false;
 
          /* disallow immediates in anything but the SSBO slot argument for
-          * cat6 instructions:
+          * cat6 instructions.  The a5xx global form is the exception: its
+          * last source is an immediate byte offset occupying a field that is
+          * a register everywhere else, so it has to reach the encoder as one.
           */
          if ((is_global_a3xx_atomic(instr->opc) ||
               is_bindless_atomic(instr->opc)) &&
-             (n != 0)) {
+             (n != 0) &&
+             !(n == 3 && is_global_a3xx_atomic(instr->opc) &&
+               !(instr->srcs[0]->flags & IR3_REG_IMMED))) {
             return false;
          }
 
@@ -1953,7 +2017,10 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
          switch (instr->opc) {
          case OPC_LDIB:
          case OPC_STIB:
-            if (n != 0 && n != 2)
+            /* a6xx+ src2 is the immediate offset, but on a5xx it's the
+             * coordinates.
+             */
+            if (n != 0 && (n != 2 || compiler->gen < 6))
                return false;
             break;
          case OPC_RESINFO:
@@ -2074,8 +2141,7 @@ static bool
 is_unmodified_full_gpr(struct ir3_register *src)
 {
    return !(src->flags & (IR3_REG_HALF | IR3_REG_CONST | IR3_REG_IMMED |
-                          IR3_REG_RELATIV | IR3_REG_FNEG | IR3_REG_FABS |
-                          IR3_REG_SNEG | IR3_REG_SABS | IR3_REG_BNOT));
+                          IR3_REG_RELATIV | IR3_REG_SRC_MODS));
 }
 
 /* Does `instr` move half of its full GPR src to its half dst? If this is the
@@ -2112,7 +2178,7 @@ ir3_is_subreg_move(struct ir3_instruction *instr)
 }
 
 inline unsigned
-ir3_cat2_absneg(opc_t opc)
+ir3_cat2_absneg(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
 {
    switch (opc) {
    case OPC_ADD_F:
@@ -2147,6 +2213,8 @@ ir3_cat2_absneg(opc_t opc)
    case OPC_MUL_S24:
    case OPC_MULL_U:
    case OPC_CLZ_S:
+   case OPC_NOT_B:
+   case OPC_MGEN_B:
       return 0;
 
    case OPC_ABSNEG_S:
@@ -2154,17 +2222,33 @@ ir3_cat2_absneg(opc_t opc)
 
    case OPC_AND_B:
    case OPC_OR_B:
-   case OPC_NOT_B:
    case OPC_XOR_B:
-   case OPC_BFREV_B:
    case OPC_CLZ_B:
+      if (compiler->gen >= 5) /* todo: check on a3xx */
+         return IR3_REG_BNOT;
+      return 0;
+
    case OPC_SHL_B:
    case OPC_SHR_B:
+      if (compiler->gen >= 6)
+         return src_n == 0 ? IR3_REG_BNOT : IR3_REG_SNEG;
+      return 0;
+
    case OPC_ASHR_B:
-   case OPC_MGEN_B:
+      if (compiler->gen >= 6 && src_n == 1)
+         return IR3_REG_SNEG;
+      return 0;
+
    case OPC_GETBIT_B:
+      if (src_n == 0 && compiler->gen >= 6)
+         return IR3_REG_BNOT;
+      return 0;
+
+   case OPC_BFREV_B:
    case OPC_CBITS_B:
-      return IR3_REG_BNOT;
+      if (compiler->gen >= 6)
+         return IR3_REG_BNOT;
+      return 0;
 
    default:
       return 0;

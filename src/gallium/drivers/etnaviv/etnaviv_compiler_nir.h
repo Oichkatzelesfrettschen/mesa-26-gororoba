@@ -238,9 +238,7 @@ real_def(nir_def *def, unsigned *swiz, unsigned *mask)
       case nir_op_vec2:
       case nir_op_vec3:
       case nir_op_vec4:
-         assert(!nir_def_used_by_if(def));
-         nir_foreach_use(use_src, def)
-            assert(nir_src_use_instr(use_src) == instr);
+         assert(nir_def_only_used_by_instr(def, instr));
 
          update_swiz_mask(alu, def, swiz, mask);
          break;
@@ -292,14 +290,13 @@ def_for_instr(nir_instr *instr)
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic == nir_intrinsic_load_uniform ||
           intr->intrinsic == nir_intrinsic_load_ubo ||
+          intr->intrinsic == nir_intrinsic_load_constant ||
           intr->intrinsic == nir_intrinsic_load_input ||
           intr->intrinsic == nir_intrinsic_load_instance_id ||
           intr->intrinsic == nir_intrinsic_load_vertex_id ||
-          intr->intrinsic == nir_intrinsic_load_texture_scale ||
-          intr->intrinsic == nir_intrinsic_load_texture_size_etna ||
-          intr->intrinsic == nir_intrinsic_load_sampler_lod_parameters ||
           intr->intrinsic == nir_intrinsic_ddx ||
-          intr->intrinsic == nir_intrinsic_ddy)
+          intr->intrinsic == nir_intrinsic_ddy ||
+          intr->intrinsic == nir_intrinsic_load_helper_invocation)
          def = &intr->def;
    } break;
    case nir_instr_type_deref:
@@ -419,8 +416,8 @@ emit_inst(struct etna_compile *c, struct etna_inst *inst)
 }
 
 void
-etna_emit_alu(struct etna_compile *c, nir_op op, struct etna_inst_dst dst,
-              struct etna_inst_src src[3], bool saturate);
+etna_emit_alu(struct etna_compile *c, nir_alu_instr *alu, struct etna_inst_dst dst,
+              struct etna_inst_src src[3]);
 
 void
 etna_emit_tex(struct etna_compile *c, nir_tex_instr *tex, unsigned dst_swiz,

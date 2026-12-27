@@ -20,7 +20,7 @@ anv_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'anv',
-    '--beta', with_vulkan_beta.to_string(),
+    vulkan_gen_beta_arg,
     '--device-prefix', 'gfx9',
     '--device-prefix', 'gfx11',
     '--device-prefix', 'gfx12',
@@ -120,6 +120,29 @@ idep_anv_drirc = declare_dependency(
   link_with : libanv_drirc,
 )
 
+libanv_gfx_hw_state_files = custom_target(
+  'libanv_gfx_hw_state',
+  input : ['anv_gfx_hw_state.py'],
+  output : ['anv_gfx_hw_state.c', 'anv_gfx_hw_state.h'],
+  command : [prog_python, '@INPUT0@',
+             '--code', '@OUTPUT0@',
+             '--header', '@OUTPUT1@'],
+)
+
+libanv_gfx_hw_state = static_library(
+  'libanv_gfx_hw_state',
+  libanv_gfx_hw_state_files,
+  include_directories : [
+    inc_include, inc_src, inc_intel,
+  ],
+  c_args : anv_flags,
+  gnu_symbol_visibility : 'hidden')
+
+idep_anv_gfx_hw_state = declare_dependency(
+  sources : libanv_gfx_hw_state_files[1],
+  link_with : libanv_gfx_hw_state,
+)
+
 libanv_per_hw_ver_libs = []
 anv_per_hw_ver_files = files(
   'genX_blorp_exec.c',
@@ -129,15 +152,16 @@ anv_per_hw_ver_files = files(
   'genX_cmd_draw.c',
   'genX_cmd_draw_generated_flush.h',
   'genX_cmd_draw_generated_indirect.h',
+  'genX_huc.h',
   'genX_cmd_video.c',
   'genX_cmd_video_enc.c',
   'genX_gfx_state.c',
   'genX_gpu_memcpy.c',
   'genX_init_state.c',
-  'genX_internal_kernels.c',
   'genX_query.c',
   'genX_simple_shader.c',
   'genX_shader.c',
+  'genX_utrace_blorp_exec.c',
 )
 if with_intel_vk_rt
   anv_per_hw_ver_files += files(
@@ -160,7 +184,7 @@ foreach _gfx_ver : ['90', '110', '120', '125', '200', '300', '350']
       idep_vulkan_runtime_headers, idep_mesautil,
       idep_intel_dev, idep_intel_driver_ds_headers,
       idep_intel_shaders, idep_intel_blorp,
-      idep_anv_drirc,
+      idep_anv_drirc, idep_anv_gfx_hw_state,
     ],
   )
 endforeach
@@ -227,6 +251,7 @@ libanv_files = files(
   'anv_nir_push_constants_analysis.c',
   'anv_nir_push_descriptor_analysis.c',
   'anv_nir_realign_cbv.c',
+  'anv_nir_xe2_r11g11b10_atomic_wa.c',
   'anv_perf.c',
   'anv_physical_device.c',
   'anv_pipeline_cache.c',
@@ -245,12 +270,14 @@ libanv_files = files(
   'anv_utrace.c',
   'anv_va.c',
   'anv_video.c',
+  'anv_video_brc_tables.c',
   'anv_wsi.c',
   'bvh/anv_bvh_defines.h',
 )
 
 anv_deps = [
   dep_libdrm,
+  dep_regex,
   dep_valgrind,
   idep_genxml,
   idep_mesautil,
@@ -262,6 +289,8 @@ anv_deps = [
   idep_intel_blorp,
   idep_mda,
   idep_anv_drirc,
+  idep_anv_gfx_hw_state,
+  idep_metrics_library_intel,
 ]
 
 if with_platform_x11

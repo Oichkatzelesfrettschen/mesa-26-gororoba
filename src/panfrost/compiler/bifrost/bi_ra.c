@@ -294,9 +294,17 @@ bi_compute_liveness_ra(bi_context *ctx)
 #define EVEN_BITS_MASK (0x5555555555555555ull)
 
 static uint64_t
-bi_make_affinity(uint64_t clobber, unsigned count, bool split_file)
+bi_make_affinity(uint64_t clobber, unsigned count, bool split_file,
+                 bool contains_blend, unsigned arch)
 {
    uint64_t clobbered = 0;
+
+   /* Blend shaders might read sample_id, but unlike cumulative_coverage, it's
+    * not explicitly preloaded by BLEND.
+    * Add it to the clobber set to ensure it's not written to before being read
+    * in the blend shader, even by multi register writes. */
+   if (contains_blend)
+      clobber |= BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_SAMPLE_ID, arch));
 
    for (unsigned i = 0; i < count; ++i)
       clobbered |= (clobber >> i);
@@ -322,7 +330,7 @@ bi_make_affinity(uint64_t clobber, unsigned count, bool split_file)
 static void
 bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
                      uint64_t preload_live, unsigned node_count, bool is_blend,
-                     bool split_file, unsigned arch)
+                     bool contains_blend, bool split_file, unsigned arch)
 {
    bool aligned_sr = arch >= 9;
    bi_foreach_instr_in_block_rev(block, ins) {
@@ -340,8 +348,9 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
           * offset, so we shift right. */
          unsigned count = bi_count_write_registers(ins, d);
          unsigned offset = ins->dest[d].offset;
-         uint64_t affinity =
-            bi_make_affinity(preload_live, count, split_file) >> offset;
+         uint64_t affinity = bi_make_affinity(preload_live, count, split_file,
+                                              contains_blend, arch) >>
+                             offset;
          /* Valhall needs >= 64-bit staging writes to be pair-aligned */
          if (aligned_sr && (count >= 2 || offset))
             affinity &= EVEN_BITS_MASK;
@@ -373,6 +382,23 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
          if (d == 1) {
             lcra_add_node_interference(l, node, bi_writemask(ins, 1),
                                        node_first, bi_writemask(ins, 0));
+         }
+      }
+
+      /* MMUL must not write its result into a multiply operand, but the
+       * accumulator (src2) may be reused.
+       */
+      if (ins->op == BI_OPCODE_MMUL_F32 ||
+          ins->op == BI_OPCODE_MMUL_V2F16 ||
+          ins->op == BI_OPCODE_MMUL_V4S8 ||
+          ins->op == BI_OPCODE_MMUL_V4U8) {
+         const unsigned dnode = ins->dest[0].value;
+         const unsigned dmask = bi_writemask(ins, 0);
+
+         for (unsigned s = 0; s < 2; ++s) {
+            if (bi_is_ssa(ins->src[s]))
+               lcra_add_node_interference(l, dnode, dmask, ins->src[s].value,
+                                          dmask);
          }
       }
 
@@ -408,7 +434,8 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
 }
 
 static void
-bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs)
+bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs,
+                        bool contains_blend)
 {
    bi_compute_liveness_ra(ctx);
    bi_postra_liveness(ctx);
@@ -417,7 +444,8 @@ bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs)
       uint8_t *live = mem_dup(blk->live_out, ctx->ssa_alloc);
 
       bi_mark_interference(blk, l, live, blk->reg_live_out, ctx->ssa_alloc,
-                           ctx->inputs->is_blend, !full_regs, ctx->arch);
+                           ctx->inputs->is_blend, contains_blend, !full_regs,
+                           ctx->arch);
 
       free(live);
    }
@@ -441,6 +469,8 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
    if (bifrost_debug & BIFROST_DBG_SPILL && !ctx->inputs->is_blend && (bifrost_debug & BIFROST_DBG_NOSSARA))
       default_affinity &= BITFIELD64_MASK(48) << 8;
 
+   bool contains_blend = false;
+
    bi_foreach_instr_global(ctx, ins) {
       bi_foreach_dest(ins, d)
          l->affinity[ins->dest[d].value] = default_affinity;
@@ -448,6 +478,8 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
       /* Blend shaders expect the src colour to be in blend_src0_c0
        * through c3 */
       if (ins->op == BI_OPCODE_BLEND && !ctx->inputs->is_blend) {
+         contains_blend = true;
+
          assert(bi_is_ssa(ins->src[0]));
          l->solutions[ins->src[0].value] =
             bi_preload_reg(BI_PRELOAD_BLEND_SRC0_C0, ctx->arch);
@@ -485,7 +517,7 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
       }
    }
 
-   bi_compute_interference(ctx, l, full_regs);
+   bi_compute_interference(ctx, l, full_regs, contains_blend);
 
    /* Coalesce register moves if we're allowed. We need to be careful due
     * to the restricted affinity induced by the blend shader ABI.
@@ -628,6 +660,15 @@ bi_choose_spill_node(bi_context *ctx, struct lcra_state *l)
    unsigned best_benefit = 0;
    signed best_node = -1;
 
+   /* consider spilling the node that we're trying to allocate,
+    * rather the ones interfering with it, if that would be
+    * better
+    */
+   if (!BITSET_TEST(no_spill, l->spill_node)) {
+      best_node = l->spill_node;
+      best_benefit = lcra_count_constraints(l, best_node);
+   }
+
    if (nodearray_is_sparse(&l->linear[l->spill_node])) {
       nodearray_sparse_foreach(&l->linear[l->spill_node], elem) {
          unsigned i = nodearray_sparse_key(elem);
@@ -702,26 +743,31 @@ bi_tls_ptr(bool hi)
 bi_instr *
 bi_load_tl(bi_builder *b, unsigned bits, bi_index dst, unsigned offset)
 {
+   bi_instr *I;
    if (b->shader->arch >= 9) {
       assert(offset < 0x8000);  /* valhall has 16 bit signed offset */
-      return bi_load_to(b, bits, dst, bi_tls_ptr(false), bi_tls_ptr(true),
-                        BI_SEG_TL, offset);
+      I = bi_load_to(b, bits, dst, bi_tls_ptr(false), bi_tls_ptr(true),
+                     BI_SEG_TL, offset);
    } else {
-      return bi_load_to(b, bits, dst, bi_imm_u32(offset), bi_zero(), BI_SEG_TL,
-                        0);
+      I = bi_load_to(b, bits, dst, bi_imm_u32(offset), bi_zero(), BI_SEG_TL, 0);
    }
+   I->mem_access = VA_MEMORY_ACCESS_FORCE;
+
+   return I;
 }
 
 void
 bi_store_tl(bi_builder *b, unsigned bits, bi_index src, unsigned offset)
 {
+   bi_instr *I;
    if (b->shader->arch >= 9) {
       assert(offset < 0x8000);  /* valhall has 16 bit signed offset */
-      bi_store(b, bits, src, bi_tls_ptr(false), bi_tls_ptr(true), BI_SEG_TL,
-               offset);
+      I = bi_store(b, bits, src, bi_tls_ptr(false), bi_tls_ptr(true), BI_SEG_TL,
+                   offset);
    } else {
-      bi_store(b, bits, src, bi_imm_u32(offset), bi_zero(), BI_SEG_TL, 0);
+      I = bi_store(b, bits, src, bi_imm_u32(offset), bi_zero(), BI_SEG_TL, 0);
    }
+   I->mem_access = VA_MEMORY_ACCESS_FORCE;
 }
 
 static void
@@ -789,7 +835,6 @@ bi_spill_register(bi_context *ctx, bi_index index, uint32_t offset,
             b.cursor = bi_after_instr(I);
             bi_store_tl(&b, count * 32, src, offset + (extra * 4));
 
-            ctx->spills++;
             /* Don't disable filling if spill_point is before index. */
             fill = found_spill_point;
          }
@@ -803,7 +848,6 @@ bi_spill_register(bi_context *ctx, bi_index index, uint32_t offset,
 
             bi_instr *ld = bi_load_tl(&b, bits, tmp, offset);
             ld->no_spill = true;
-            ctx->fills++;
          }
       }
    }
@@ -1151,18 +1195,9 @@ bi_out_of_ssa(bi_context *ctx)
 }
 
 static bool
-op_is_load_store(enum bi_opcode op)
+op_is_load(enum bi_opcode op)
 {
    switch (op) {
-   case BI_OPCODE_STORE_I8:
-   case BI_OPCODE_STORE_I16:
-   case BI_OPCODE_STORE_I24:
-   case BI_OPCODE_STORE_I32:
-   case BI_OPCODE_STORE_I48:
-   case BI_OPCODE_STORE_I64:
-   case BI_OPCODE_STORE_I96:
-   case BI_OPCODE_STORE_I128:
-      return true;
    case BI_OPCODE_LOAD_I8:
    case BI_OPCODE_LOAD_I16:
    case BI_OPCODE_LOAD_I24:
@@ -1177,7 +1212,25 @@ op_is_load_store(enum bi_opcode op)
    }
 }
 
-static uint64_t
+static bool
+op_is_store(enum bi_opcode op)
+{
+   switch (op) {
+   case BI_OPCODE_STORE_I8:
+   case BI_OPCODE_STORE_I16:
+   case BI_OPCODE_STORE_I24:
+   case BI_OPCODE_STORE_I32:
+   case BI_OPCODE_STORE_I48:
+   case BI_OPCODE_STORE_I64:
+   case BI_OPCODE_STORE_I96:
+   case BI_OPCODE_STORE_I128:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
 compute_spill_cost(bi_context *ctx)
 {
    void *mctx = ralloc_context(NULL);
@@ -1197,22 +1250,31 @@ compute_spill_cost(bi_context *ctx)
       bi_find_loop_blocks(ctx, block, loop_block);
 
       for (uint32_t b = 0; b < ctx->num_blocks; ++b) {
-         if (BITSET_SET(loop_block, b))
+         if (BITSET_TEST(loop_block, b))
             block_depth[b] += 1;
       }
    }
 
+   unsigned spills = 0, fills = 0;
    uint64_t cost = 0;
    bi_foreach_block(ctx, block) {
+      uint64_t per_spill_cost = 10 * (block_depth[block->index] + 1);
       bi_foreach_instr_in_block(block, I) {
-         if (op_is_load_store(I->op) && I->seg == BI_SEG_TL)
-            cost += 10 * (block_depth[block->index] + 1);
+         if (op_is_load(I->op) && I->seg == BI_SEG_TL) {
+            fills++;
+            cost += per_spill_cost;
+         } else if (op_is_store(I->op) && I->seg == BI_SEG_TL) {
+            spills++;
+            cost += per_spill_cost;
+         }
       }
    }
 
-   ralloc_free(mctx);
+   ctx->spills = spills;
+   ctx->fills = fills;
+   ctx->spill_cost = cost;
 
-   return cost;
+   ralloc_free(mctx);
 }
 
 void
@@ -1312,7 +1374,7 @@ bi_register_allocate(bi_context *ctx)
       }
    }
 
-   ctx->spill_cost = compute_spill_cost(ctx);
+   compute_spill_cost(ctx);
 
    assert(success);
    assert(l != NULL);

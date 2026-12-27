@@ -117,6 +117,11 @@ static uint32_t r300_depth_clear_cb_value(enum pipe_format format,
 
     format = r300_unbyteswap_array_format(format);
 
+#if UTIL_ARCH_BIG_ENDIAN
+    if (format == PIPE_FORMAT_B5G6R5_UNORM)
+        format = PIPE_FORMAT_R5G6B5_UNORM;
+#endif
+
     util_pack_color(rgba, format, &uc);
 
     if (util_format_get_blocksizebits(format) == 32) {
@@ -126,7 +131,7 @@ static uint32_t r300_depth_clear_cb_value(enum pipe_format format,
         return util_cpu_to_le32(uc.ui[0]);
     }
 
-    return uc.us | (uc.us << 16);
+    return uc.us | ((uint32_t)(uc.us) << 16);
 }
 
 static bool r300_cbzb_clear_allowed(struct r300_context *r300,
@@ -747,6 +752,214 @@ static void r300_resource_copy_region(struct pipe_context *pipe,
     pipe_sampler_view_reference(&src_view, NULL);
 }
 
+/* Whether the mipmaps of this unit come from a padded copy.
+ *
+ * caps->npot_textures is false, so an NPOT size has no mipmaps in hardware and
+ * the driver samples level zero. A power-of-two copy has mipmaps, but it
+ * takes one coordinate scale for all levels, while level i of the texture has
+ * floor(size / 2^i) texels. The two agree on the levels where 2^i divides the
+ * size. On other levels the texels drift apart by up to one texel, so the copy
+ * serves only textures whose first three reductions divide evenly.
+ *
+ * Levels below those are resampled as well. A host model gives up to 17 steps of
+ * 255 from the software reference there, against 2 steps on the first levels.
+ *
+ * The padding repeats the edge texels, which is what the OpenGL specification
+ * asks of CLAMP_TO_EDGE and of no other wrap mode. */
+static bool r300_wants_padded_view(struct r300_context *r300,
+                                   const struct r300_sampler_view *view,
+                                   const struct r300_sampler_state *sampler)
+{
+    struct pipe_screen *screen = r300->context.screen;
+    const struct pipe_framebuffer_state *fb = r300->fb_state.state;
+    const struct pipe_resource *tex = view->base.texture;
+    const struct pipe_sampler_state *state = &sampler->state;
+    const unsigned first = view->base.u.tex.first_level;
+    const unsigned last = view->base.u.tex.last_level;
+    const unsigned even_mask = BITFIELD_MASK(MIN2(last, first + 3));
+
+    if (tex->target != PIPE_TEXTURE_2D ||
+        view->base.target != PIPE_TEXTURE_2D ||
+        tex->nr_samples > 1 || last <= first)
+        return false;
+
+    if (util_is_power_of_two_nonzero(tex->width0) &&
+        util_is_power_of_two_nonzero(tex->height0))
+        return false;
+
+    if ((!util_is_power_of_two_nonzero(tex->width0) && (tex->width0 & even_mask)) ||
+        (!util_is_power_of_two_nonzero(tex->height0) && (tex->height0 & even_mask)))
+        return false;
+
+    if (util_next_power_of_two(MAX2(tex->width0, tex->height0)) >
+        screen->caps.max_texture_2d_size)
+        return false;
+
+    if (state->min_mip_filter == PIPE_TEX_MIPFILTER_NONE ||
+        state->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
+        state->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
+        state->compare_mode != PIPE_TEX_COMPARE_NONE ||
+        state->unnormalized_coords)
+        return false;
+
+    /* The shader clamps a fractional LOD range against the texture size. */
+    if (state->min_lod != floorf(state->min_lod) ||
+        state->max_lod != floorf(state->max_lod))
+        return false;
+
+    if (view->base.format != tex->format ||
+        !util_format_is_unorm(tex->format) ||
+        util_format_is_srgb(tex->format) ||
+        util_format_is_compressed(tex->format) ||
+        !screen->is_format_supported(screen, tex->format, tex->target, 0, 0,
+                                     PIPE_BIND_SAMPLER_VIEW |
+                                     PIPE_BIND_RENDER_TARGET))
+        return false;
+
+    for (unsigned i = 0; i < fb->nr_cbufs; i++) {
+        if (fb->cbufs[i].texture == tex)
+            return false;
+    }
+    return true;
+}
+
+static struct r300_sampler_view *
+r300_create_padded_view(struct r300_context *r300,
+                        const struct r300_sampler_view *view)
+{
+    struct pipe_context *pipe = &r300->context;
+    const struct pipe_resource *tex = view->base.texture;
+    struct pipe_resource templ = {
+        .target = PIPE_TEXTURE_2D,
+        .format = tex->format,
+        .width0 = util_next_power_of_two(tex->width0),
+        .height0 = util_next_power_of_two(tex->height0),
+        .depth0 = 1,
+        .array_size = 1,
+        .last_level = view->base.u.tex.last_level,
+        .usage = PIPE_USAGE_DEFAULT,
+        .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+    };
+    struct pipe_resource *copy = pipe->screen->resource_create(pipe->screen, &templ);
+    struct r300_sampler_view *padded;
+
+    if (!copy)
+        return NULL;
+
+    padded = (struct r300_sampler_view *)
+        r300_create_sampler_view_custom(pipe, copy, &view->base,
+                                        templ.width0, templ.height0);
+    pipe_resource_reference(&copy, NULL);
+    if (padded) {
+        padded->scale_coords = true;
+        padded->coord_scale[0] = (float)tex->width0 / templ.width0;
+        padded->coord_scale[1] = (float)tex->height0 / templ.height0;
+    }
+    return padded;
+}
+
+/* Draw each level into the level of the copy with the same number. The source
+ * coordinate runs from 0 to copy size / texture size on every level, and the
+ * sampler of the blitter repeats the edge beyond 1. */
+static bool r300_draw_padded_view(struct r300_context *r300,
+                                  const struct r300_sampler_view *view)
+{
+    struct pipe_context *pipe = &r300->context;
+    struct pipe_resource *src = view->base.texture;
+    struct pipe_resource *dst = view->padded_view->texture;
+    struct pipe_box srcbox;
+    bool complete = true;
+
+    u_box_2d(0, 0, dst->width0, dst->height0, &srcbox);
+
+    for (unsigned level = view->base.u.tex.first_level;
+         complete && level <= view->base.u.tex.last_level; level++) {
+        struct pipe_sampler_view src_templ, *src_view;
+        struct pipe_surface dst_templ, *dst_view;
+        struct pipe_box dstbox;
+
+        util_blitter_default_dst_texture(&dst_templ, dst, level, 0);
+        util_blitter_default_src_texture(r300->blitter, &src_templ, src, level);
+        dst_view = r300_create_surface_custom(pipe, dst, &dst_templ,
+                                              dst->width0, dst->height0);
+        src_view = r300_create_sampler_view_custom(pipe, src, &src_templ,
+                                                   src->width0, src->height0);
+        u_box_2d(0, 0, u_minify(dst->width0, level),
+                 u_minify(dst->height0, level), &dstbox);
+
+        /* The blitter divides the source box by the size of the level, so the
+         * shift makes that the size of level zero. */
+        complete = dst_view && src_view;
+        if (complete) {
+            r300_blitter_begin(r300, R300_COPY);
+            util_blitter_blit_generic(r300->blitter, dst_view, &dstbox, src_view,
+                                      &srcbox, src->width0 << level,
+                                      src->height0 << level, PIPE_MASK_RGBA,
+                                      PIPE_TEX_FILTER_LINEAR, NULL, false, false,
+                                      0, NULL);
+            r300_blitter_end(r300);
+        }
+
+        pipe_surface_reference(&dst_view, NULL, pipe, r300_surface_destroy);
+        pipe_sampler_view_reference(&src_view, NULL);
+    }
+    return complete;
+}
+
+/* Choose the padded copies for the next draw, and draw those that are out of
+ * date. This runs before the draw derives any state, because the blitter
+ * derives its own. */
+void r300_update_padded_views(struct r300_context *r300)
+{
+    struct r300_textures_state *state = r300->textures_state.state;
+    struct r300_sampler_view *chosen[ARRAY_SIZE(state->padded_views)] = {NULL};
+    const unsigned count = MIN2(state->sampler_view_count,
+                                state->sampler_state_count);
+
+    if (!SCREEN_DBG_ON(r300->screen, DBG_NPOT_MIPMAP) ||
+        r300->blitter->running || r300->skip_rendering)
+        return;
+
+    for (unsigned i = 0; i < count; i++) {
+        struct r300_sampler_view *view = state->sampler_views[i];
+        const struct r300_sampler_state *sampler = state->sampler_states[i];
+        unsigned writes;
+
+        /* The stipple texture leaves its unit while the draw derives its state,
+         * and the view of the application returns there. */
+        if ((int)i == r300->pstipple_bound_unit && !r300->pstipple_draw &&
+            &view->base == r300->pstipple_sampler_view)
+            view = (struct r300_sampler_view *)r300->pstipple_displaced_view;
+
+        if (!view || !sampler || !r300_wants_padded_view(r300, view, sampler))
+            continue;
+
+        writes = p_atomic_read(&r300_resource(view->base.texture)->write_count);
+        if (!view->padded_view) {
+            view->padded_view = (struct pipe_sampler_view *)
+                r300_create_padded_view(r300, view);
+            if (!view->padded_view)
+                continue;
+            view->padded_write_count = writes - 1;
+        }
+        if (view->padded_write_count != writes) {
+            if (!r300_draw_padded_view(r300, view))
+                continue;
+            view->padded_write_count = writes;
+            r300_mark_atom_dirty(r300, &r300->texture_cache_inval);
+        }
+        chosen[i] = (struct r300_sampler_view *)view->padded_view;
+        chosen[i]->texcache_region = view->texcache_region;
+    }
+
+    /* The blitter restores the views and so clears the choice of every unit. */
+    if (memcmp(state->padded_views, chosen, sizeof(chosen))) {
+        memcpy(state->padded_views, chosen, sizeof(chosen));
+        r300_mark_atom_dirty(r300, &r300->textures_state);
+        r300_mark_atom_dirty(r300, &r300->fs_rc_constant_state);
+    }
+}
+
 static bool r300_is_simple_msaa_resolve(const struct pipe_blit_info *info)
 {
     unsigned dst_width = u_minify(info->dst.resource->width0, info->dst.level);
@@ -795,6 +1008,8 @@ static void r300_simple_msaa_resolve(struct pipe_context *pipe,
     surf_tmpl.first_layer =
     surf_tmpl.last_layer = dst_layer;
     dstsurf = r300_surface(r300_create_surface(pipe, dst, &surf_tmpl));
+
+    r300_count_texture_write(dst);
 
     /* Enable AA resolve. */
     aa->dest = dstsurf;

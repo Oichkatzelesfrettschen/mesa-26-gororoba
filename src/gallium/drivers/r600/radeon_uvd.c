@@ -364,27 +364,7 @@ static struct ruvd_h264 get_h264_msg(struct ruvd_decoder *dec, struct pipe_h264_
 	result.log2_max_frame_num_minus4 = pic->pps->sps->log2_max_frame_num_minus4;
 	result.pic_order_cnt_type = pic->pps->sps->pic_order_cnt_type;
 	result.log2_max_pic_order_cnt_lsb_minus4 = pic->pps->sps->log2_max_pic_order_cnt_lsb_minus4;
-
-	switch (dec->base.chroma_format) {
-	case PIPE_VIDEO_CHROMA_FORMAT_NONE:
-		/* TODO: assert? */
-		break;
-	case PIPE_VIDEO_CHROMA_FORMAT_400:
-		result.chroma_format = 0;
-		break;
-	case PIPE_VIDEO_CHROMA_FORMAT_420:
-		result.chroma_format = 1;
-		break;
-	case PIPE_VIDEO_CHROMA_FORMAT_422:
-		result.chroma_format = 2;
-		break;
-	case PIPE_VIDEO_CHROMA_FORMAT_444:
-		result.chroma_format = 3;
-		break;
-	case PIPE_VIDEO_CHROMA_FORMAT_440:
-		result.chroma_format = 4;
-		break;
-	}
+	result.chroma_format = pic->pps->sps->chroma_format_idc;
 
 	result.pps_info_flags = 0;
 	result.pps_info_flags |= pic->pps->transform_8x8_mode_flag << 0;
@@ -933,6 +913,13 @@ static int ruvd_fence_wait(struct pipe_video_codec *decoder,
   return dec->ws->fence_wait(dec->ws, fence, timeout);
 }
 
+static void ruvd_destroy_fence(struct pipe_video_codec *decoder,
+			   struct pipe_fence_handle *fence)
+{
+	struct ruvd_decoder *dec = (struct ruvd_decoder *)decoder;
+	dec->ws->fence_reference(dec->ws, &fence, NULL);
+}
+
 /**
  * create and UVD decoder
  */
@@ -985,6 +972,7 @@ struct pipe_video_codec *ruvd_create_decoder(struct pipe_context *context,
 	dec->base.end_frame = ruvd_end_frame;
 	dec->base.flush = ruvd_flush;
 	dec->base.fence_wait = ruvd_fence_wait;
+	dec->base.destroy_fence = ruvd_destroy_fence;
 
 	dec->stream_type = profile2stream_type(dec, info.family);
 	dec->set_dtb = set_dtb;

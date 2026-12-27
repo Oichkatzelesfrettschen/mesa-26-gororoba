@@ -412,6 +412,11 @@ v3dX(emit_state)(struct pipe_context *pctx)
                         cl_emit_prepacked_sized(&job->bcl,
                                                 v3d->rasterizer->depth_offset_z16,
                                                 cl_packet_length(DEPTH_OFFSET));
+                } else if (job->zsbuf.texture &&
+                           util_format_get_depth_bits(job->zsbuf.format) == 24) {
+                        cl_emit_prepacked_sized(&job->bcl,
+                                                v3d->rasterizer->depth_offset_z24,
+                                                cl_packet_length(DEPTH_OFFSET));
                 } else {
                         cl_emit_prepacked_sized(&job->bcl,
                                                 v3d->rasterizer->depth_offset,
@@ -720,7 +725,9 @@ v3dX(emit_state)(struct pipe_context *pctx)
         if (v3d->dirty & V3D_DIRTY_OQ) {
                 cl_emit(&job->bcl, OCCLUSION_QUERY_COUNTER, counter) {
                         if (v3d->active_queries && v3d->current_oq) {
-                                counter.address = cl_address(v3d->current_oq, 0);
+                                counter.address =
+                                        cl_address(v3d->current_oq,
+                                                   v3d->current_oq_offset);
                         }
                 }
         }

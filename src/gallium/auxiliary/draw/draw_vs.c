@@ -47,7 +47,6 @@
 
 #include "tgsi/tgsi_dump.h"
 #include "tgsi/tgsi_exec.h"
-#include "tgsi/tgsi_ureg.h"
 
 DEBUG_GET_ONCE_BOOL_OPTION(gallium_dump_vs, "GALLIUM_DUMP_VS", false)
 
@@ -57,7 +56,6 @@ draw_create_vertex_shader(struct draw_context *draw,
                           const struct pipe_shader_state *shader)
 {
    struct draw_vertex_shader *vs = NULL;
-   struct pipe_shader_state state = *shader;
 
    if (draw->dump_vs) {
       tgsi_dump(shader->tokens, 0);
@@ -65,12 +63,12 @@ draw_create_vertex_shader(struct draw_context *draw,
 
 #if DRAW_LLVM_AVAILABLE
    if (draw->pt.middle.llvm) {
-      vs = draw_create_vs_llvm(draw, &state);
+      vs = draw_create_vs_llvm(draw, shader);
    }
 #endif
 
    if (!vs) {
-      vs = draw_create_vs_exec(draw, &state);
+      vs = draw_create_vs_exec(draw, shader);
    }
 
    if (vs) {
@@ -122,16 +120,20 @@ draw_bind_vertex_shader(struct draw_context *draw,
       draw_update_clip_flags(draw);
       draw_update_viewport_flags(draw);
 
-      /* Derivative-injection gradient outputs are slot-numbered relative to
-       * the bound vertex shader's output count, so extras allocated under
-       * the previous shader are stale for this one.  Re-arm them now: a
+      /* Injected face and gradient outputs are slot-numbered relative to the
+       * bound vertex shader's output count, so extras allocated under
+       * the previous shader are stale for this one.  draw_pt_arrays allocates
+       * the face again.  Re-arm the gradients now: a
        * backend that drives the draw module directly (r300) sizes its
        * vertex stride from draw_total_vs_outputs before any pipeline stage
        * runs, so a first-triangle allocation lands past the stride. */
-      if (draw->pipeline.derivative_inject &&
-          draw->pipeline.derivative_ddx_generic >= 0 &&
-          draw->pipeline.derivative_ddy_generic >= 0) {
+      const bool rearm_gradients =
+         draw->pipeline.derivative_inject &&
+         draw->pipeline.derivative_ddx_generic >= 0 &&
+         draw->pipeline.derivative_ddy_generic >= 0;
+      if (rearm_gradients || draw->pipeline.frontface_inject)
          draw_remove_extra_vertex_attribs(draw);
+      if (rearm_gradients) {
          draw_alloc_extra_vertex_attrib(draw, TGSI_SEMANTIC_GENERIC,
                                         draw->pipeline.derivative_ddx_generic);
          draw_alloc_extra_vertex_attrib(draw, TGSI_SEMANTIC_GENERIC,
@@ -251,19 +253,4 @@ draw_vs_get_emit(struct draw_context *draw,
    }
 
    return draw->vs.emit;
-}
-
-
-void
-draw_vs_attach_so(struct draw_vertex_shader *dvs,
-                  const struct pipe_stream_output_info *info)
-{
-   dvs->state.stream_output = *info;
-}
-
-
-void
-draw_vs_reset_so(struct draw_vertex_shader *dvs)
-{
-   memset(&dvs->state.stream_output, 0, sizeof(dvs->state.stream_output));
 }

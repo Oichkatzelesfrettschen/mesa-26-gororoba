@@ -12,6 +12,40 @@
          report_errorf(msg, ##__VA_ARGS__);             \
    } while(0)
 
+static bool
+is_fp8_type(gen_reg_type type)
+{
+   return type == GEN_TYPE_HF8 || type == GEN_TYPE_BF8;
+}
+
+static gen_reg_type
+conversion_src_type(const gen_inst &inst)
+{
+   /* VF encodes F values, not a separate register format. */
+   return inst.src[0].type == GEN_TYPE_VF ? GEN_TYPE_F : inst.src[0].type;
+}
+
+static bool
+is_format_conversion(const gen_inst &inst)
+{
+   const gen_reg_type src_type = conversion_src_type(inst);
+   return (inst.opcode == GEN_OP_MOV || inst.opcode == GEN_OP_SRND) &&
+          inst.dst.type != src_type &&
+          ((gen_type_is_float_or_bfloat(inst.dst.type) &&
+            gen_type_size_bytes(inst.dst.type) <= 4) ||
+           (gen_type_is_float_or_bfloat(src_type) && gen_type_is_int(inst.dst.type)));
+}
+
+static bool
+is_float_format_conversion(const gen_inst &inst)
+{
+   const gen_reg_type src_type = conversion_src_type(inst);
+   return is_format_conversion(inst) &&
+          gen_type_is_float_or_bfloat(inst.dst.type) &&
+          gen_type_is_float_or_bfloat(src_type) &&
+          gen_type_size_bytes(src_type) <= 4;
+}
+
 struct gen_validator {
    const intel_device_info *devinfo;
 
@@ -68,6 +102,7 @@ struct gen_validator {
       general_restrictions_on_region_parameters();
       special_restrictions_for_mixed_float_mode();
       region_alignment_rules();
+      float_conversion_alignment_rules();
       vector_immediate_restrictions();
       special_requirements_for_handling_double_precision_data_types();
       instruction_restrictions();
@@ -82,6 +117,23 @@ struct gen_validator {
    }
 
 private:
+   enum : uint32_t {
+      B   = BITFIELD_BIT(GEN_TYPE_B),
+      UB  = BITFIELD_BIT(GEN_TYPE_UB),
+      W   = BITFIELD_BIT(GEN_TYPE_W),
+      UW  = BITFIELD_BIT(GEN_TYPE_UW),
+      D   = BITFIELD_BIT(GEN_TYPE_D),
+      UD  = BITFIELD_BIT(GEN_TYPE_UD),
+      Q   = BITFIELD_BIT(GEN_TYPE_Q),
+      UQ  = BITFIELD_BIT(GEN_TYPE_UQ),
+      HF  = BITFIELD_BIT(GEN_TYPE_HF),
+      BF  = BITFIELD_BIT(GEN_TYPE_BF),
+      F   = BITFIELD_BIT(GEN_TYPE_F),
+      DF  = BITFIELD_BIT(GEN_TYPE_DF),
+      HF8 = BITFIELD_BIT(GEN_TYPE_HF8),
+      BF8 = BITFIELD_BIT(GEN_TYPE_BF8),
+   };
+
    static bool
    is_32bit_integer_operand(const gen_operand &op)
    {
@@ -409,7 +461,43 @@ private:
       if (src0_exec_type == GEN_TYPE_DF || src1_exec_type == GEN_TYPE_DF)
          return GEN_TYPE_DF;
 
+      if (src0_exec_type == GEN_TYPE_F || src1_exec_type == GEN_TYPE_F)
+         return GEN_TYPE_F;
+
+      if (src0_exec_type == GEN_TYPE_HF || src1_exec_type == GEN_TYPE_HF)
+         return GEN_TYPE_HF;
+
+      if (is_fp8_type(src0_exec_type) || is_fp8_type(src1_exec_type))
+         return src0_exec_type;
+
       UNREACHABLE("invalid execution type");
+   }
+
+   gen_pipe
+   inferred_sync_pipe() const
+   {
+      if (devinfo->verx10 < 125)
+         return GEN_PIPE_FLOAT;
+
+      if (gen_inst_is_send(inst))
+         return GEN_PIPE_NONE;
+
+      bool has_int_src  = false;
+      bool has_long_src = false;
+
+      for (unsigned i = 0; i < num_sources; i++) {
+         const gen_reg_type t = inst->src[i].type;
+         has_int_src  |= gen_type_is_int(t);
+         has_long_src |= gen_type_size_bytes(t) >= 8;
+      }
+
+      /* See also inferred_sync_pipe() from brw. */
+      if (devinfo->has_64bit_float_via_math_pipe && has_long_src)
+         return GEN_PIPE_NONE;
+
+      return has_long_src ? GEN_PIPE_LONG :
+             has_int_src  ? GEN_PIPE_INT  :
+                            GEN_PIPE_FLOAT;
    }
 
    bool
@@ -417,9 +505,18 @@ private:
    {
       assert(inst->opcode == GEN_OP_MATH);
 
+      if (inst->math.func == GEN_MATH_FDIV || inst->math.func == GEN_MATH_TANH) {
+         /* Same value as GEN_MATH_TANH but TANH is only supported in GFX35+
+          * while FDIV is only supported up to GFX12.5.
+          * TAHN don't require src1 while FDIV requries.
+          */
+         if (devinfo->verx10 >= 350)
+            return false;
+         return true;
+      }
+
       switch (inst->math.func) {
       case GEN_MATH_POW:
-      case GEN_MATH_FDIV:
       case GEN_MATH_INT_DIV_BOTH:
       case GEN_MATH_INT_DIV_QUOTIENT:
       case GEN_MATH_INT_DIV_REMAINDER:
@@ -435,6 +532,8 @@ private:
       case GEN_MATH_COS:
       case GEN_MATH_RSQRTM:
          return false;
+      default:
+         UNREACHABLE("unhandles math function");
       }
 
       return true;
@@ -542,8 +641,8 @@ private:
                   "AccWrControl is not present on Gfx20+.");
       }
 
-      /* TODO: Consider Large GRF for certain Xe platforms that support it. */
-      const unsigned max_grf = devinfo->ver >= 20 ? 256 : 128;
+      /* DG2-Xe2: 256 (Large GRF), Xe3: 256 (VRT) */
+      const unsigned max_grf = devinfo->verx10 >= 125 ? 256 : 128;
 
       if (gen_inst_has_dst(inst->opcode)) {
          ERROR_IF(!inst->dst.indirect &&
@@ -735,6 +834,17 @@ private:
                      src.subnr > 31,
                   "Align1 3-source source subregister offset is not encodable.");
 
+         ERROR_IF(src.file == GEN_ARF && i == 0 && (!is_null(src) && !is_accumulator(src)),
+                  "3-source ARF src0 must be null or accumulator");
+         ERROR_IF(src.file == GEN_ARF && i == 1 &&
+                  (!(is_null(src) && inst->opcode == GEN_OP_BFN) &&
+                   !is_accumulator(src)),
+                  "3-source ARF src1 must be an accumulator");
+         ERROR_IF(src.file == GEN_ARF && i == 2 &&
+                  (!is_null(src) && !
+                   (is_accumulator(src) && gen_type_is_float(src.type))),
+                  "3-source ARF src2 must be null or float accumulator (Bspec 56619)");
+
          if (i < 2) {
             ERROR_IF(src.region.vstride != 0  &&
                      src.region.vstride != 1  &&
@@ -796,6 +906,9 @@ private:
                      (src1_reg_nr <= src0_reg_nr &&
                       src0_reg_nr < src1_reg_nr + ex_mlen),
                      "Split-send payloads must not overlap.");
+
+            ERROR_IF(src0_len == 0, "Non-null sends must send something");
+            ERROR_IF(src1_len == 0, "Non-null sends must send something");
          }
       } else if (gen_inst_is_send(inst)) {
          ERROR_IF(inst->src[0].indirect,
@@ -824,6 +937,14 @@ private:
       if (gen_inst_is_send(inst))
          return;
 
+      if (inst->opcode == GEN_OP_MAD &&
+          (inst->dst.type == GEN_TYPE_D || inst->dst.type == GEN_TYPE_UD) &&
+          devinfo->ver >= 12 && devinfo->ver <= 30) {
+         ERROR_IF(inst->src[2].type != GEN_TYPE_W &&
+                  inst->src[2].type != GEN_TYPE_UW,
+                  "When destination of a MAD is DWord, src2 must be Word.");
+      }
+
       if (devinfo->ver >= 11) {
          if (num_sources == 3 && inst->opcode != GEN_OP_DPAS) {
             ERROR_IF(gen_type_size_bytes(inst->src[1].type) == 1 ||
@@ -833,26 +954,56 @@ private:
 
          if (num_sources == 2 && !is_null(inst->src[1]) &&
              inst->src[1].file != GEN_BAD_FILE) {
-            ERROR_IF(gen_type_size_bytes(inst->src[1].type) == 1,
+            ERROR_IF(gen_type_size_bytes(inst->src[1].type) == 1 &&
+                     !(devinfo->ver >= 35 && inst->opcode == GEN_OP_SRND &&
+                       inst->src[1].file != GEN_IMM),
                      "Byte data type is not supported for src1 regioning.");
          }
       }
 
       if (devinfo->ver >= 20 && inst->opcode == GEN_OP_SRND) {
-         const bool valid =
-            inst->dst.type == GEN_TYPE_HF &&
-            inst->src[0].type == GEN_TYPE_F &&
-            inst->src[1].type == GEN_TYPE_F;
-         ERROR_IF(!valid, "SRND requires dst=HF and src0/src1=F.");
+         /* BSpec 67102 (r63368).  max_verx10 == 0 means no limit. */
+         static const struct {
+            int min_verx10, max_verx10;
+            uint32_t dst, src0, src1;
+         } type_combinations[] = {
+            { 200, 300, HF,        F,       F  },
+            { 350,   0, HF,        F,       UW },
+            { 350,   0, HF8 | BF8, HF | BF, UB },
+         };
+
+         bool valid_types = false;
+         for (const auto &types : type_combinations) {
+            if (devinfo->verx10 >= types.min_verx10 &&
+                (!types.max_verx10 || devinfo->verx10 <= types.max_verx10) &&
+                (types.dst & BITFIELD_BIT(inst->dst.type)) &&
+                (types.src0 & BITFIELD_BIT(inst->src[0].type)) &&
+                (types.src1 & BITFIELD_BIT(inst->src[1].type))) {
+               valid_types = true;
+               break;
+            }
+         }
+         ERROR_IF(!valid_types,
+                  "Unsupported SRND type combination: dst=%s, src0=%s, src1=%s.",
+                  gen_reg_type_to_string(inst->dst.type),
+                  gen_reg_type_to_string(inst->src[0].type),
+                  gen_reg_type_to_string(inst->src[1].type));
       }
 
       if (!gen_inst_has_dst(inst->opcode))
          return;
 
       const gen_reg_type dst_type = inst->dst.type;
+      const bool allows_fp8 = inst->opcode == GEN_OP_MOV ||
+                              inst->opcode == GEN_OP_SRND ||
+                              inst->opcode == GEN_OP_DPAS;
 
-      ERROR_IF(gen_type_is_bfloat(dst_type) && !devinfo->has_bfloat16,
+      ERROR_IF(dst_type == GEN_TYPE_BF && !devinfo->has_bfloat16,
                "Bfloat destination requires bfloat16 support.");
+      ERROR_IF(is_fp8_type(dst_type) && !devinfo->has_fp8,
+               "FP8 destination requires fp8 support.");
+      ERROR_IF(is_fp8_type(dst_type) && !allows_fp8,
+               "FP8 destination is only supported for MOV, SRND, and DPAS.");
       ERROR_IF(dst_type == GEN_TYPE_DF && !devinfo->has_64bit_float,
                "64-bit float destination requires 64-bit float support.");
       ERROR_IF((dst_type == GEN_TYPE_Q || dst_type == GEN_TYPE_UQ) &&
@@ -865,8 +1016,12 @@ private:
 
          const gen_reg_type src_type = inst->src[s].type;
 
-         ERROR_IF(gen_type_is_bfloat(src_type) && !devinfo->has_bfloat16,
+         ERROR_IF(src_type == GEN_TYPE_BF && !devinfo->has_bfloat16,
                   "Bfloat source requires bfloat16 support.");
+         ERROR_IF(is_fp8_type(src_type) && !devinfo->has_fp8,
+                  "FP8 source requires fp8 support.");
+         ERROR_IF(is_fp8_type(src_type) && !allows_fp8,
+                  "FP8 source is only supported for MOV, SRND, and DPAS.");
          ERROR_IF(src_type == GEN_TYPE_DF && !devinfo->has_64bit_float,
                   "64-bit float source requires 64-bit float support.");
          ERROR_IF((src_type == GEN_TYPE_Q || src_type == GEN_TYPE_UQ) &&
@@ -924,7 +1079,9 @@ private:
 
       if (is_half_float_conversion()) {
          const gen_reg_type src0_type = inst->src[0].type;
-         const bool has_src1 = num_sources > 1 && !is_null(inst->src[1]);
+         /* SRND src1 is noise, not data being converted. */
+         const bool has_src1 = num_sources > 1 && inst->opcode != GEN_OP_SRND &&
+                               !is_null(inst->src[1]);
          const gen_reg_type src1_type = has_src1 ? inst->src[1].type : GEN_TYPE_INVALID;
 
          ERROR_IF(dst_type == GEN_TYPE_HF &&
@@ -952,7 +1109,8 @@ private:
                         "Conversions between integer and HF must be strided by a DWord on the destination.");
                ERROR_IF(inst->dst.subnr % 4 != 0,
                         "Conversions between integer and HF must be DWord-aligned on the destination.");
-            } else if (dst_type == GEN_TYPE_HF) {
+            } else if (dst_type == GEN_TYPE_HF &&
+                       (devinfo->ver < 35 || !is_float_format_conversion(*inst))) {
                ERROR_IF(dst_stride != 2 &&
                         !(is_mixed_float() &&
                           dst_stride == 1 &&
@@ -966,7 +1124,9 @@ private:
       const unsigned exec_type_size = gen_type_size_bytes(exec_type);
       const unsigned dst_type_size = gen_type_size_bytes(dst_type);
       const bool validate_dst_size_and_exec_size_ratio =
-         !is_mixed_float() && !is_mixed_bfloat();
+         !is_mixed_float() && !is_mixed_bfloat() &&
+         !(devinfo->ver >= 35 && inst->opcode == GEN_OP_SRND &&
+           is_float_format_conversion(*inst));
 
       if (validate_dst_size_and_exec_size_ratio && exec_type_size > dst_type_size) {
          if (!(dst_type_is_byte && inst_is_raw_move())) {
@@ -1019,7 +1179,6 @@ private:
             continue;
 
          const unsigned element_size = gen_type_size_bytes(inst->src[i].type);
-         const unsigned subreg = inst->src[i].subnr;
          const unsigned vstride = inst->src[i].region.vstride;
          const unsigned width = inst->src[i].region.width;
          const unsigned hstride = inst->src[i].region.hstride;
@@ -1049,8 +1208,9 @@ private:
             }
          }
 
-         if (inst->src[i].file == GEN_GRF) {
-            unsigned rowbase = subreg;
+         /* For indirect sources, subnr selects an address register. */
+         if (inst->src[i].file == GEN_GRF && !inst->src[i].indirect) {
+            unsigned rowbase = inst->src[i].subnr;
 
             for (unsigned y = 0; y < inst->exec_size / MAX2(width, 1u); y++) {
                bool spans_grfs = false;
@@ -1076,9 +1236,62 @@ private:
          }
       }
 
-      if (gen_inst_has_dst(inst->opcode) && !is_null(inst->dst)) {
+      if (devinfo->ver >= 12 ||
+          (gen_inst_has_dst(inst->opcode) && !is_null(inst->dst))) {
          ERROR_IF(inst->dst.region.hstride == 0,
                   "Destination horizontal stride must not be 0.");
+      }
+   }
+
+   /*
+    * Gfx35+ regioning rules for instructions mixing bfloat with other
+    * floating point types.
+    */
+   void
+   gfx35_bfloat_region_restrictions()
+   {
+      const bool has_dst = gen_inst_has_dst(inst->opcode);
+      const bool dst_is_bfloat = has_dst && gen_type_is_bfloat(inst->dst.type);
+      const unsigned dst_stride = has_dst ?
+         inst->dst.region.hstride * gen_type_size_bytes(inst->dst.type) : 0;
+
+      if (inst->opcode == GEN_OP_MATH) {
+         ERROR_IF(dst_is_bfloat && dst_stride != 2 && dst_stride != 4,
+                  "Bfloat math destination must be packed or have stride 2.");
+
+         for (unsigned i = 0; i < num_sources; i++) {
+            if (!gen_type_is_bfloat(inst->src[i].type) ||
+                gen_region_is_scalar(inst->src[i].region))
+               continue;
+
+            const unsigned stride = gen_byte_stride(inst->src[i]);
+            ERROR_IF(stride != 2 && stride != 4,
+                     "Bfloat math sources must be packed or have stride 2.");
+            ERROR_IF(stride == 4 && i != 0 && inst->src[i].subnr % 4 != 0,
+                     "Only src0 of bfloat math may access the upper bfloat of "
+                     "the fp32 execution channel.");
+         }
+         return;
+      }
+
+      /* BF16 Mixed mode Operations: bfloat operands must be strided to align
+       * to the second lowest bfloat of the fp32 execution channel.
+       */
+      ERROR_IF(dst_is_bfloat &&
+               (dst_stride != 4 || inst->dst.subnr % 4 != 2),
+               "Mixed mode bfloat destination must have stride 2 and be aligned "
+               "to the upper bfloat of the fp32 execution channel.");
+
+      for (unsigned i = 0; i < num_sources; i++) {
+         if (!gen_type_is_bfloat(inst->src[i].type) ||
+             gen_region_is_scalar(inst->src[i].region))
+            continue;
+
+         ERROR_IF(gen_byte_stride(inst->src[i]) != 4 ||
+                  inst->src[i].subnr % 4 != 2 ||
+                  inst->src[i].subnr / 4 != inst->dst.subnr / 4,
+                  "Mixed mode bfloat sources must have stride 2 and be aligned "
+                  "to the upper bfloat of the fp32 execution channel.");
       }
    }
 
@@ -1086,6 +1299,12 @@ private:
    special_restrictions_for_mixed_float_mode()
    {
       if (inst->opcode == GEN_OP_DPAS || inst->opcode == GEN_OP_SRND)
+         return;
+
+      /* Format conversions use their own layout rules.
+       * In particular, BF8 is not a BF16 arithmetic operand.
+       */
+      if (devinfo->ver >= 35 && is_float_format_conversion(*inst))
          return;
 
       ERROR_IF(is_pure_bfloat(),
@@ -1098,7 +1317,8 @@ private:
                   "Mixed bfloat mode is limited to SIMD16 on Gfx20+.");
 
          for (unsigned i = 0; i < num_sources; i++) {
-            ERROR_IF(gen_type_is_bfloat(inst->src[i].type) &&
+            ERROR_IF(devinfo->ver < 35 &&
+                     gen_type_is_bfloat(inst->src[i].type) &&
                      gen_region_is_scalar(inst->src[i].region),
                      "Broadcast of bfloat scalar is not supported.");
          }
@@ -1115,7 +1335,11 @@ private:
 
          const unsigned half_offset = devinfo->grf_size / 2;
 
-         if (gen_inst_has_dst(inst->opcode) && gen_type_is_bfloat(inst->dst.type)) {
+         if (devinfo->ver >= 35)
+            gfx35_bfloat_region_restrictions();
+
+         if (devinfo->ver < 35 &&
+             gen_inst_has_dst(inst->opcode) && gen_type_is_bfloat(inst->dst.type)) {
             const unsigned dst_stride = inst->dst.region.hstride;
             const bool dst_is_packed =
                is_packed(inst->exec_size * dst_stride, inst->exec_size, dst_stride);
@@ -1132,7 +1356,7 @@ private:
          }
 
          for (unsigned i = 0; i < num_sources; i++) {
-            if (!gen_type_is_bfloat(inst->src[i].type))
+            if (devinfo->ver >= 35 || !gen_type_is_bfloat(inst->src[i].type))
                continue;
 
             ERROR_IF(!is_packed(inst->src[i].region.vstride,
@@ -1403,15 +1627,17 @@ private:
 
          if (devinfo->verx10 >= 125 &&
              (gen_type_is_float(dst_type) || is_double_precision)) {
-            ERROR_IF(!gen_type_is_bfloat(type) &&
+            const bool xe3p_conversion = devinfo->ver >= 35 && is_format_conversion(*inst);
+            ERROR_IF(!xe3p_conversion && !gen_type_is_bfloat(type) &&
                      !is_scalar_region &&
                      !src_indirect &&
                      (!gen_region_is_linear(src.region) ||
-                      src_stride != dst_stride ||
-                      subreg != dst_subreg),
+                      src_stride != dst_stride || subreg != dst_subreg),
                      "Float and 64-bit source regions must preserve the LSB channel bit location unless using scalar broadcast.");
 
-            ERROR_IF((!src_indirect && src.file == GEN_ARF &&
+            const bool allow_arf_src =
+               xe3p_conversion && !is_double_precision && i == 0;
+            ERROR_IF((!allow_arf_src && !src_indirect && src.file == GEN_ARF &&
                       reg != GEN_ARF_SCALAR &&
                       reg != GEN_ARF_NULL &&
                       !is_accumulator(src)) ||
@@ -1426,6 +1652,11 @@ private:
              (gen_type_is_float_or_bfloat(type) || type_size == 8)) {
             ERROR_IF(src_indirect && vstride == GEN_VSTRIDE_ONE_DIMENSIONAL,
                      "Vx1 and VxH indirect addressing are not allowed for float, bfloat, and 64-bit source types.");
+         }
+
+         if (devinfo->ver >= 20 && (type == GEN_TYPE_B || type == GEN_TYPE_UB)) {
+            ERROR_IF(src_indirect && vstride == GEN_VSTRIDE_ONE_DIMENSIONAL,
+                     "Vx1 and VxH indirect addressing are not allowed for byte source types.");
          }
       }
 
@@ -1470,6 +1701,48 @@ private:
    void
    instruction_restrictions()
    {
+      if (inst->opcode == GEN_OP_MOV) {
+         /* BSpec 47429 (r47787) and BSpec 56798 (r77364). */
+         static const struct {
+            int min_verx10;
+            uint32_t dst, src0;
+         } type_combinations[] = {
+            {  90, B | UB | W | UW | D | UD,     B | UB | W | UW | D | UD          },
+            {  90, F | HF,                       B | UB | W | UW | D | UD          },
+            {  90, B | UB | W | UW | D | UD,     F | HF                            },
+            {  90, F | HF,                       F | HF                            },
+            {  90, DF,                           DF | F | Q | UQ | W | UW | D | UD },
+            {  90, F | Q | UQ | W | UW | D | UD, DF                                },
+            {  90, Q | UQ,                       Q | UQ | F | W | UW | D | UD      },
+            {  90, F | W | UW | D | UD,          Q | UQ                            },
+            { 125, BF,                           F                                 },
+            /* Mixed mode rules in BSpec 47273 (r72079) and 56640 (r72078)
+             * allow this.
+             */
+            { 125, F,                            BF                                },
+            { 350, BF,                           BF                                },
+            { 350, HF8 | BF8,                    HF                                },
+            { 350, HF,                           HF8 | BF8                         },
+         };
+
+         const gen_reg_type dst_type = inst->dst.type;
+         /* Use the scalar type for vector immediates. */
+         const gen_reg_type src_type =
+            (gen_reg_type)(inst->src[0].type & ~GEN_TYPE_VECTOR);
+         bool valid_types = false;
+         for (const auto &types : type_combinations) {
+            if (devinfo->verx10 >= types.min_verx10 &&
+                (types.dst & BITFIELD_BIT(dst_type)) &&
+                (types.src0 & BITFIELD_BIT(src_type))) {
+               valid_types = true;
+               break;
+            }
+         }
+         ERROR_IF(!valid_types, "Unsupported MOV type combination: dst=%s, src0=%s.",
+                  gen_reg_type_to_string(dst_type),
+                  gen_reg_type_to_string(inst->src[0].type));
+      }
+
       if (inst->opcode == GEN_OP_MUL) {
          const gen_reg_type src0_type = inst->src[0].type;
          const gen_reg_type src1_type = inst->src[1].type;
@@ -1581,11 +1854,13 @@ private:
             const bool two_srcs =
                inst->math.func == GEN_MATH_INVM ||
                inst->math.func == GEN_MATH_POW ||
-               inst->math.func == GEN_MATH_FDIV;
+               (inst->math.func == GEN_MATH_FDIV && devinfo->verx10 < 350);
 
             ERROR_IF(devinfo->verx10 >= 125 &&
-                     (inst->math.func == GEN_MATH_POW ||
-                      inst->math.func == GEN_MATH_FDIV),
+                     inst->math.func == GEN_MATH_POW,
+                     "MATH POW and FDIV are not supported on Gfx12.5+.");
+            ERROR_IF(devinfo->verx10 >= 125 && devinfo->verx10 < 350 &&
+                     inst->math.func == GEN_MATH_FDIV,
                      "MATH POW and FDIV are not supported on Gfx12.5+.");
 
             if (ieee_macro && devinfo->verx10 >= 125) {
@@ -1725,48 +2000,44 @@ private:
          ERROR_IF(inst->atomic_control,
                   "Atomic DPAS is not supported by the validator.");
 
-         const bool float_mode =
-            gen_type_is_float_or_bfloat(src1_type) ||
-            gen_type_is_float_or_bfloat(src2_type) ||
-            gen_type_is_float_or_bfloat(dst_type) ||
-            gen_type_is_float_or_bfloat(src0_type);
+         if (inst->swsb.mode && inst->swsb.regdist) {
+            const gen_pipe inferred_pipe = inferred_sync_pipe();
+            ERROR_IF(inst->swsb.pipe != GEN_PIPE_NONE &&
+                     inst->swsb.pipe != inferred_pipe,
+                     "DPAS RegDist with SBID must use an unspecified or inferred synchronization pipeline.");
+         }
 
-         if (float_mode) {
-            ERROR_IF(src1_type != GEN_TYPE_HF && src1_type != GEN_TYPE_BF,
-                     "DPAS src1 type must be HF or BF in floating-point mode.");
-            ERROR_IF(src2_type != GEN_TYPE_HF && src2_type != GEN_TYPE_BF,
-                     "DPAS src2 type must be HF or BF in floating-point mode.");
-            ERROR_IF(src1_type != src2_type,
-                     "DPAS src1 and src2 types must match in floating-point mode.");
+         static const struct {
+            int min_verx10;
+            uint32_t dst, src0, src1, src2;
+         } type_combinations[] = {
+            { 125, F,      F,      HF,        HF        },
+            { 125, F,      F,      BF,        BF        },
+            { 200, F | HF, F | HF, HF,        HF        },
+            { 200, F | BF, F | BF, BF,        BF        },
+            { 125, D,      D | UD, B | UB,    B | UB    },
+            { 125, UD,     UD,     UB,        UB        },
+            { 350, F | BF, F | BF, HF8 | BF8, HF8 | BF8 },
+         };
 
-            if (devinfo->ver < 20) {
-               ERROR_IF(dst_type != GEN_TYPE_F,
-                        "DPAS destination type must be F before Gfx20 in floating-point mode.");
-               ERROR_IF(src0_type != GEN_TYPE_F,
-                        "DPAS src0 type must be F before Gfx20 in floating-point mode.");
-            } else {
-               ERROR_IF(dst_type != GEN_TYPE_F && dst_type != src1_type,
-                        "DPAS destination type must be F or match src1/src2 on Gfx20+ in floating-point mode.");
-               ERROR_IF(src0_type != GEN_TYPE_F && src0_type != src1_type,
-                        "DPAS src0 type must be F or match src1/src2 on Gfx20+ in floating-point mode.");
-            }
-         } else {
-            ERROR_IF(dst_type != GEN_TYPE_D && dst_type != GEN_TYPE_UD,
-                     "DPAS destination type must be D or UD in integer mode.");
-            ERROR_IF(src0_type != GEN_TYPE_D && src0_type != GEN_TYPE_UD,
-                     "DPAS src0 type must be D or UD in integer mode.");
-            ERROR_IF(src1_type != GEN_TYPE_B && src1_type != GEN_TYPE_UB,
-                     "DPAS src1 type must be B or UB in integer mode.");
-            ERROR_IF(src2_type != GEN_TYPE_B && src2_type != GEN_TYPE_UB,
-                     "DPAS src2 type must be B or UB in integer mode.");
-
-            if (gen_type_is_uint(dst_type)) {
-               ERROR_IF(!gen_type_is_uint(src0_type) ||
-                        !gen_type_is_uint(src1_type) ||
-                        !gen_type_is_uint(src2_type),
-                        "DPAS with an unsigned destination requires all source types to be unsigned.");
+         bool valid_types = false;
+         for (const auto &types : type_combinations) {
+            if (devinfo->verx10 >= types.min_verx10 &&
+                (types.dst  & BITFIELD_BIT(dst_type)) &&
+                (types.src0 & BITFIELD_BIT(src0_type)) &&
+                (types.src1 & BITFIELD_BIT(src1_type)) &&
+                (types.src2 & BITFIELD_BIT(src2_type))) {
+               valid_types = true;
+               break;
             }
          }
+
+         ERROR_IF(!valid_types,
+                  "Unsupported DPAS type combination: dst=%s, src0=%s, src1=%s, src2=%s.",
+                  gen_reg_type_to_string(dst_type),
+                  gen_reg_type_to_string(src0_type),
+                  gen_reg_type_to_string(src1_type),
+                  gen_reg_type_to_string(src2_type));
       }
 
       if (inst->opcode == GEN_OP_AVG) {
@@ -1865,11 +2136,67 @@ private:
       }
    }
 
+   bool
+   lsc_data_size_is_2d_block(enum lsc_data_size data_size) const
+   {
+      return data_size == LSC_DATA_SIZE_D8 ||
+             data_size == LSC_DATA_SIZE_D16 ||
+             data_size == LSC_DATA_SIZE_D32 ||
+             data_size == LSC_DATA_SIZE_D64;
+   }
+
+   void
+   lsc_2d_block_restrictions(const gen_lsc_desc &desc)
+   {
+      ERROR_IF(devinfo->ver < 20,
+               "LSC 2D block messages require Xe2+.");
+      ERROR_IF(inst->send.sfid != GEN_SFID_UGM &&
+               inst->send.sfid != GEN_SFID_TGM,
+               "LSC 2D block messages must use UGM or TGM.");
+
+      if (inst->send.sfid == GEN_SFID_UGM) {
+         ERROR_IF(desc.addr_type != LSC_ADDR_SURFTYPE_FLAT,
+                  "UGM 2D block messages require flat A64 addressing.");
+         ERROR_IF(!lsc_data_size_is_2d_block(desc.data_size),
+                  "UGM 2D block messages require d8, d16, d32, or d64 data size.");
+
+         if (desc.op == LSC_OP_STORE_2D_BLOCK) {
+            ERROR_IF(desc.transpose || desc.vnni,
+                     "Transpose and VNNI transform operations are not allowed for "
+                     "Block Store messages. Bspec 57329 (r75199).");
+         } else if (desc.transpose) {
+            if (devinfo->ver < 35) {
+               ERROR_IF(desc.data_size != LSC_DATA_SIZE_D32,
+                        "GFX20+: UGM 2D block load message only support D32 "
+                        "transpose. Bspec 63972 (r66758)");
+            } else {
+               ERROR_IF(desc.data_size != LSC_DATA_SIZE_D32 &&
+                        desc.data_size != LSC_DATA_SIZE_D64,
+                        "GFX35+: UGM 2D block load message only support D32 and D64 "
+                        "transpose. Bspec 63972 (r66758)");
+            }
+         }
+      }
+
+      /* TODO: Add TGM 2D block message restrictions. */
+   }
+
+   static void
+   sendg_descriptor_restrictions()
+   {
+      /* TODO: add sendg validations */
+   }
+
    void
    send_descriptor_restrictions()
    {
       if (!gen_inst_is_send(inst) || inst->send.desc_is_reg)
          return;
+
+      if (inst->opcode == GEN_OP_SENDG || inst->opcode == GEN_OP_SENDGC) {
+         sendg_descriptor_restrictions();
+         return;
+      }
 
       const uint32_t desc = inst->send.desc_imm;
 
@@ -1914,10 +2241,18 @@ private:
          if (!devinfo->has_lsc)
             return;
 
-         ERROR_IF(lsc_opcode_has_transpose(lsc_msg_desc_opcode(devinfo, desc)) &&
-                  lsc_msg_desc_transpose(devinfo, desc) &&
-                  inst->exec_size != 1,
-                  "Transposed LSC vectors are restricted to exec_size=1.");
+         {
+            const gen_lsc_desc lsc_desc = gen_lsc_desc_decode(devinfo, desc);
+
+            if (lsc_opcode_is_2d_block(lsc_desc.op)) {
+               lsc_2d_block_restrictions(lsc_desc);
+               break;
+            }
+
+            ERROR_IF(lsc_opcode_has_transpose(lsc_desc.op) &&
+                     lsc_desc.transpose && inst->exec_size != 1,
+                     "Transposed LSC vectors are restricted to exec_size=1.");
+         }
          break;
 
       default:
@@ -1991,8 +2326,8 @@ private:
 
             } else if (src_idx == 0 && src_size == 1 && dst_size == 2) {
                if ((src_stride < 4) ||
-                   (src_stride == 4 && src_uniform_stride && ((2 * dst_subnr) % 16 == src_subnr / 2)) ||
-                   (src_stride == 8 && src_uniform_stride && ((2 * dst_subnr) % 8 == src_subnr / 4)))
+                   (src_stride == 4 && src_uniform_stride && (2 * (dst_subnr % 16) == src_subnr / 2)) ||
+                   (src_stride == 8 && src_uniform_stride && (2 * (dst_subnr % 8) == src_subnr / 4)))
                   allowed = true;
 
             } else if (src_idx == 0 && src_size == 1 && dst_size == 1 && dst_stride == 2) {
@@ -2013,15 +2348,92 @@ private:
                    (h == 2 && v < 2) ||
                    (h == 1 && v == 4 && (dst_subnr % 32 == 2 * (src_subnr / 4)) && (src_subnr % 2 == 0)) ||
                    (h == 2 && v == 4 && (dst_subnr % 32 == src_subnr / 2)) ||
-                   (h == 4 && v == 8 && (dst_subnr % 32 == src_subnr / 4)))
+                   (h == 4 && v == 8 && (dst_subnr % 16 == src_subnr / 4)))
                   allowed = true;
             }
          }
+
+         if (devinfo->ver >= 35 && is_float_format_conversion(*inst) &&
+             (src_idx == 1 || (dst_stride == 1 && dst_size < src_size)))
+            allowed = true;
 
          ERROR_IF(!allowed,
                   "Invalid register region for source %u. See special restrictions section.",
                   src_idx);
       }
+   }
+
+   /* BSpec 73578 (r77473), section 8:
+    * "Register Alignment Rules for Format convert instructions".
+    */
+   void
+   float_conversion_alignment_rules()
+   {
+      if (devinfo->ver < 35 || !is_float_format_conversion(*inst))
+         return;
+
+      const gen_operand &dst = inst->dst;
+      const gen_operand &src = inst->src[0];
+      const unsigned dst_size = gen_type_size_bytes(dst.type);
+      const unsigned src_size = gen_type_size_bytes(src.type);
+
+      if (dst_size == 1 || src_size == 1) {
+         if (inst->opcode == GEN_OP_MOV) {
+            ERROR_IF(!inst->no_mask, "FP8 MOV conversions require NoMask.");
+            ERROR_IF(inst->pred_control != GEN_PREDICATE_NONE ||
+                     inst->cmod != GEN_CONDITION_NONE || src.negate || src.abs,
+                     "FP8 MOV conversions must not use predication, conditional modifiers or source modifiers.");
+            ERROR_IF(src_size == 1 && inst->saturate,
+                     "FP8 MOV up-conversions must not use saturation.");
+         } else {
+            ERROR_IF(inst->src[1].file == GEN_IMM,
+                     "FP8 SRND must not use immediate noise.");
+         }
+      }
+
+      if (inst->opcode == GEN_OP_SRND && inst->src[1].file == GEN_GRF) {
+         /* FP8 noise uses byte 0 of a word; dst may use byte 0 or 1. */
+         const gen_operand &src1 = inst->src[1];
+         const bool byte_src1 = dst_size == 1 && src1.type == GEN_TYPE_UB;
+         ERROR_IF(byte_src1 && !src1.indirect && (src1.subnr & 1),
+                  "FP8 SRND GRF src1 offset must be even.");
+         if (!gen_region_is_scalar(src1.region)) {
+            const unsigned alignment = byte_src1 ? 2 : dst_size;
+            const unsigned src_stride = gen_byte_stride(src1);
+            const unsigned dst_stride = dst.region.hstride * dst_size;
+            bool aligned = src_stride == dst_stride || inst->exec_size == 1;
+            for (unsigned channel = 0; channel < inst->exec_size; channel++) {
+               const unsigned src_byte = src1.subnr + channel * src_stride;
+               const unsigned dst_byte = dst.subnr + channel * dst.region.hstride * dst_size;
+               aligned &= (src1.indirect || dst.indirect ||
+                           src_byte / alignment == dst_byte / alignment);
+            }
+            ERROR_IF(!aligned,
+                     "SRND GRF src1 must match every destination channel.");
+         }
+      }
+
+      if (dst_size >= src_size || dst.region.hstride != 1 || inst->exec_size == 1)
+         return;
+
+      /* Spec offsets are in elements; gen_operand::subnr is in bytes. */
+      ERROR_IF(src.file != GEN_GRF || !gen_region_is_packed(src.region),
+               "Packed floating-point down-conversions require a packed GRF source.");
+      /* Indirect offsets must satisfy these rules at execution time. */
+      ERROR_IF(!src.indirect &&
+               ((src_size == 4 && src.subnr != 0) ||
+                (src_size == 2 && src.subnr != 0 && src.subnr != 32)),
+               "Packed floating-point down-conversion source offset must be 0 for F, or 0/16 elements for HF/BF.");
+      ERROR_IF((src.indirect ? 0 : src.subnr) + inst->exec_size * src_size > devinfo->grf_size,
+               "Packed floating-point down-conversion source must not cross a GRF boundary.");
+
+      ERROR_IF(dst.file != GEN_GRF,
+               "Packed floating-point down-conversions require a GRF destination.");
+      ERROR_IF(!dst.indirect && dst.subnr % (dst_size == 1 ? 16 : 32) != 0,
+               "Packed floating-point down-conversion destination offset must be 0/16 elements for HF/BF, or 0/16/32/48 for FP8.");
+      ERROR_IF(!src.indirect && !dst.indirect && src_size == 2 && dst_size == 1 &&
+               dst.subnr % 32 != src.subnr / src_size,
+               "Packed HF-to-FP8 conversion offsets must match in elements modulo 32.");
    }
 
    void
@@ -2053,8 +2465,8 @@ private:
                ERROR_IF(inst->cmod != GEN_CONDITION_NONE,
                         "Scalar-register MOV with an immediate source cannot use a condition modifier.");
             }
-            ERROR_IF((inst->dst.subnr / 32) !=
-                     ((inst->dst.subnr + gen_type_size_bytes(inst->dst.type)) / 32),
+            ERROR_IF((inst->dst.subnr / 64) !=
+                     ((inst->dst.subnr + gen_type_size_bytes(inst->dst.type) - 1) / 64),
                      "Scalar-register destinations must not cross the lower/upper 8-dword boundary.");
             break;
          }

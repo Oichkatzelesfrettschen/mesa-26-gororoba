@@ -54,7 +54,9 @@ static const struct etna_op_info etna_ops[] = {
    OP(fdot2, DP2), OP(fdot3, DP3), OP(fdot4, DP4),
    OPC(fmin, SELECT, GT), OPC(fmax, SELECT, LT),
    OP(ffract, FRC), OP(frcp, RCP), OP(frsq, RSQ),
-   OP(fsqrt, SQRT), OP(fsin, SIN), OP(fcos, COS),
+   OP(fsqrt, SQRT),
+   OP(fsin_pi_etna, SIN), OP(fcos_pi_etna, COS),
+   OP(fsin_half_pi_etna, SIN), OP(fcos_half_pi_etna, COS),
    OP(fsign, SIGN), OP(ffloor, FLOOR), OP(fceil, CEIL),
    OP(flog2, LOG), OP(fexp2, EXP),
    OPC(seq, SET, EQ), OPC(sne, SET, NE), OPC(sge, SET, GE), OPC(slt, SET, LT),
@@ -64,12 +66,12 @@ static const struct etna_op_info etna_ops[] = {
    /* type convert */
    IOP(i2f32, I2F),
    IOP(i2i32, I2I),
-   OPCT(i2i16, I2I, TRUE, S16),
-   OPCT(i2i8,  I2I, TRUE, S8),
+   IOP(i2i16, I2I),
+   IOP(i2i8,  I2I),
    UOP(u2f32, I2F),
    UOP(u2u32, I2I),
-   OPCT(u2u16, I2I, TRUE, U16),
-   OPCT(u2u8,  I2I, TRUE, U8),
+   UOP(u2u16, I2I),
+   UOP(u2u8,  I2I),
    IOP(f2i32, F2I),
    OPCT(f2i16, F2I, TRUE, S16),
    OPCT(f2i8,  F2I, TRUE, S8),
@@ -85,6 +87,8 @@ static const struct etna_op_info etna_ops[] = {
    /* arithmetic */
    IOP(iadd, ADD),
    IOP(imul, IMULLO0),
+   IOP(imul_high, IMULHI0),
+   UOP(umul_high, IMULHI0),
    /* IOP(imad, IMADLO0), */
    IOP(ineg, ADD), /* ADD 0, -x */
    IOP(iabs, IABS),
@@ -125,10 +129,37 @@ static const struct etna_op_info etna_ops[] = {
    IOP(bitfield_insert_etna, BIT_INSERT),
 };
 
-void
-etna_emit_alu(struct etna_compile *c, nir_op op, struct etna_inst_dst dst,
-              struct etna_inst_src src[3], bool saturate)
+static enum isa_type
+i2i_type(unsigned bit_size, bool is_signed)
 {
+   switch (bit_size) {
+   case 32: return is_signed ? ISA_TYPE_S32 : ISA_TYPE_U32;
+   case 16: return is_signed ? ISA_TYPE_S16 : ISA_TYPE_U16;
+   case 8:  return is_signed ? ISA_TYPE_S8 : ISA_TYPE_U8;
+   default: UNREACHABLE("unsupported i2i width");
+   }
+}
+
+static struct etna_inst_src
+i2i_dst_type(unsigned bit_size, bool is_signed)
+{
+   unsigned code;
+
+   switch (bit_size) {
+   case 32: code = is_signed ? 2 : 5; break;
+   case 16: code = is_signed ? 3 : 6; break;
+   case 8:  code = is_signed ? 4 : 7; break;
+   default: UNREACHABLE("unsupported i2i width");
+   }
+
+   return etna_immediate_int(code << 4);
+}
+
+void
+etna_emit_alu(struct etna_compile *c, nir_alu_instr *alu, struct etna_inst_dst dst,
+              struct etna_inst_src src[3])
+{
+   nir_op op = alu->op;
    struct etna_op_info ei = etna_ops[op];
    unsigned swiz_scalar = INST_SWIZ_BROADCAST(ffs(dst.write_mask) - 1);
 
@@ -140,7 +171,7 @@ etna_emit_alu(struct etna_compile *c, nir_op op, struct etna_inst_dst dst,
       .type = ei.type,
       .cond = ei.cond,
       .dst = dst,
-      .sat = saturate,
+      .sat = op == nir_op_fsat,
       .src[0] = src[0],
       .src[1] = src[1],
       .src[2] = src[2],
@@ -150,19 +181,23 @@ etna_emit_alu(struct etna_compile *c, nir_op op, struct etna_inst_dst dst,
    switch (op) {
    case nir_op_fdiv:
    case nir_op_flog2:
-   case nir_op_fsin:
-   case nir_op_fcos:
-      if (c->specs->has_new_transcendentals)
+   case nir_op_fsin_pi_etna:
+   case nir_op_fcos_pi_etna:
+      if (etna_core_has_feature(c->info, ETNA_FEATURE_HAS_FAST_TRANSCENDENTALS))
          inst.rounding = ISA_ROUNDING_RTZ;
       FALLTHROUGH;
+   case nir_op_fsin_half_pi_etna:
+   case nir_op_fcos_half_pi_etna:
    case nir_op_frsq:
    case nir_op_frcp:
    case nir_op_fexp2:
    case nir_op_fsqrt:
    case nir_op_imul:
+   case nir_op_imul_high:
+   case nir_op_umul_high:
       /* scalar instructions we want src to be in x component */
-      inst.src[0].swiz = inst_swiz_compose(src[0].swiz, swiz_scalar);
-      inst.src[1].swiz = inst_swiz_compose(src[1].swiz, swiz_scalar);
+      inst.src[0] = etna_src_swizzle(src[0], swiz_scalar);
+      inst.src[1] = etna_src_swizzle(src[1], swiz_scalar);
       break;
    /* deal with instructions which don't have 1:1 mapping */
    case nir_op_fmin:
@@ -184,6 +219,18 @@ etna_emit_alu(struct etna_compile *c, nir_op op, struct etna_inst_dst dst,
       break;
    case nir_op_f2f32:
       inst.src[1] = etna_immediate_int(1);
+      break;
+   case nir_op_i2i32:
+   case nir_op_i2i16:
+   case nir_op_i2i8:
+      inst.type = i2i_type(alu->src[0].src.ssa->bit_size, true);
+      inst.src[1] = i2i_dst_type(alu->def.bit_size, true);
+      break;
+   case nir_op_u2u32:
+   case nir_op_u2u16:
+   case nir_op_u2u8:
+      inst.type = i2i_type(alu->src[0].src.ssa->bit_size, false);
+      inst.src[1] = i2i_dst_type(alu->def.bit_size, false);
       break;
    case nir_op_ineg:
       /* ADD 0, -x */
@@ -235,8 +282,15 @@ etna_emit_tex(struct etna_compile *c, nir_tex_instr * tex, unsigned dst_swiz,
       inst.opcode = ISA_OPC_TXF;
       inst.src[2] = etna_immediate_int(0x1100);
       break;
+   case nir_texop_txf_ms: {
+      int ms_index = nir_tex_instr_src_index(tex, nir_tex_src_ms_index);
+
+      inst.opcode = ISA_OPC_TXF_MS;
+      inst.src[1] = etna_immediate_int(nir_src_as_int(tex->src[ms_index].src));
+      break;
+   }
    case nir_texop_tg4:
-      inst.opcode = ISA_OPC_TG4;
+      inst.opcode = tex->is_shadow ? ISA_OPC_TG4PCF : ISA_OPC_TG4;
       inst.src[1] = etna_immediate_int(tex->component);
       break;
    default:

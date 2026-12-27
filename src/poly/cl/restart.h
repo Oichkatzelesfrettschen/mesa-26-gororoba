@@ -150,7 +150,7 @@ poly_setup_unroll_for_draw(global struct poly_heap *heap,
     * TODO: For multidraw, should be atomic. But multidraw+unroll isn't
     * currently wired up in any driver.
     */
-   uint old_heap_bottom_B = poly_heap_alloc_offs(heap, alloc_size);
+   uint old_heap_bottom_B = poly_heap_alloc_offs(heap, alloc_size, 16);
 
    /* Setup most of the descriptor. Count will be determined after unroll. */
    uint vertex_offset_idx = in_index_size_B > 0 ? 3 : 2;
@@ -173,6 +173,7 @@ poly_unroll_geometry(global uint32_t *out_draw,
                      uint32_t out_index_size_B,
                      uint32_t restart_index,
                      uint32_t flatshade_first,
+                     uint32_t emulate_flatshade_last,
                      enum mesa_prim mode,
                      local void *scratch)
 {
@@ -196,7 +197,8 @@ poly_unroll_geometry(global uint32_t *out_draw,
    }
 
    uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
-      index_buffer, index_buffer_range_el, in_draw[2], in_index_size_B));
+      index_buffer, index_buffer_range_el, in_draw[2], in_index_size_B,
+      nir_load_ro_sink_address_poly()));
    uint in_range_el = poly_index_buffer_range_el(
       index_buffer_range_el, in_draw[2]);
 
@@ -229,7 +231,9 @@ poly_unroll_geometry(global uint32_t *out_draw,
                                                   vtx, subprims);
             uint offset = needle + id;
 
-            uint x = ((out_prims_base + i) * per_prim) + vtx;
+            uint vtx_out = poly_output_vertex_id_for_topology(
+               mode, flatshade_first, emulate_flatshade_last, vtx);
+            uint x = ((out_prims_base + i) * per_prim) + vtx_out;
             uint y = poly_load_index(in_ptr, in_range_el, offset,
                                      in_index_size_B);
 
@@ -259,7 +263,7 @@ poly_unroll_restart(global uint32_t *out_draw,
 {
    poly_unroll_geometry(out_draw, heap, in_draw, index_buffer,
                         index_buffer_range_el, index_size_B, index_size_B,
-                        restart_index, flatshade_first, mode, scratch);
+                        restart_index, flatshade_first, false, mode, scratch);
 }
 
 static inline uint32_t
@@ -275,7 +279,8 @@ poly_count_restart_prims(constant uint *in_draw,
    uint count = in_draw[0];
 
    uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
-      index_buffer, index_buffer_range_el, in_draw[2], index_size_B));
+      index_buffer, index_buffer_range_el, in_draw[2], index_size_B,
+      nir_load_ro_sink_address_poly()));
    uint in_range_el = poly_index_buffer_range_el(
       index_buffer_range_el, in_draw[2]);
 

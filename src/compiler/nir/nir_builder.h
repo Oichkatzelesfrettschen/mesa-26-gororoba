@@ -26,6 +26,7 @@
 
 #include "util/bitscan.h"
 #include "util/half_float.h"
+#include "util/u_endian.h"
 #include "nir_control_flow.h"
 
 #ifdef __cplusplus
@@ -797,6 +798,24 @@ nir_swizzle(nir_builder *build, nir_def *src, const unsigned *swiz,
    return nir_mov_alu(build, alu_src, num_components);
 }
 
+/**
+ * Convert 64-bit values split into pairs of 32-bit components between the
+ * low-half-first order of nir_unpack_64_2x32() and memory order, which puts
+ * the high half first on big-endian hosts. Lowered 64-bit IO uses memory
+ * order.
+ */
+static inline nir_def *
+nir_64_2x32_memory_order(nir_builder *build, nir_def *src)
+{
+   static const unsigned swap[] = { 1, 0, 3, 2 };
+
+   assert(src->num_components == 2 || src->num_components == 4);
+   if (UTIL_ARCH_LITTLE_ENDIAN)
+      return src;
+
+   return nir_swizzle(build, src, swap, src->num_components);
+}
+
 /* Selects the right fdot given the number of components in each source. */
 static inline nir_def *
 nir_fdot(nir_builder *build, nir_def *src0, nir_def *src1)
@@ -1126,6 +1145,18 @@ nir_umin_imm(nir_builder *build, nir_def *x, uint64_t y)
 }
 
 static inline nir_def *
+nir_fmax_imm(nir_builder *build, nir_def *x, double y)
+{
+   return nir_fmax(build, x, nir_imm_floatN_t(build, y, x->bit_size));
+}
+
+static inline nir_def *
+nir_fmin_imm(nir_builder *build, nir_def *x, double y)
+{
+   return nir_fmin(build, x, nir_imm_floatN_t(build, y, x->bit_size));
+}
+
+static inline nir_def *
 _nir_mul_imm(nir_builder *build, nir_def *x, uint64_t y, bool amul)
 {
    assert(x->bit_size <= 64);
@@ -1257,6 +1288,15 @@ nir_ishl_imm(nir_builder *build, nir_def *x, uint32_t y)
 }
 
 static inline nir_def *
+nir_ishl_nuw(nir_builder *b, nir_def *x, nir_def *y)
+{
+   nir_def *d = nir_ishl(b, x, y);
+   if (nir_def_is_alu(d))
+      nir_def_as_alu(d)->no_unsigned_wrap = true;
+   return d;
+}
+
+static inline nir_def *
 nir_ishr_imm(nir_builder *build, nir_def *x, uint32_t y)
 {
    if (y == 0) {
@@ -1358,13 +1398,13 @@ nir_bitfield_insert_imm(nir_builder *build, nir_def *x, nir_def *insert, uint32_
 static inline nir_def *
 nir_extract_u8_imm(nir_builder *b, nir_def *a, unsigned i)
 {
-   return nir_extract_u8(b, a, nir_imm_intN_t(b, i, a->bit_size));
+   return nir_extract_u8(b, a, nir_imm_int(b, i));
 }
 
 static inline nir_def *
 nir_extract_i8_imm(nir_builder *b, nir_def *a, unsigned i)
 {
-   return nir_extract_i8(b, a, nir_imm_intN_t(b, i, a->bit_size));
+   return nir_extract_i8(b, a, nir_imm_int(b, i));
 }
 
 static inline nir_def *
@@ -2005,6 +2045,15 @@ nir_store_deref(nir_builder *build, nir_deref_instr *deref,
                                (enum gl_access_qualifier)0);
 }
 
+static inline nir_def *
+nir_atomic_deref(nir_builder *build, unsigned bit_size,
+                 nir_deref_instr *deref,
+                 nir_def *value, nir_atomic_op op)
+{
+   return nir_deref_atomic(build, bit_size, &deref->def, value,
+                           (enum gl_access_qualifier)0, op);
+}
+
 static inline void
 nir_build_write_masked_store(nir_builder *b, nir_deref_instr *vec_deref,
                              nir_def *value, unsigned component)
@@ -2036,14 +2085,11 @@ nir_build_write_masked_stores(nir_builder *b, nir_deref_instr *vec_deref,
    }
 }
 
-static inline void
-nir_copy_deref_with_access(nir_builder *build, nir_deref_instr *dest,
-                           nir_deref_instr *src,
-                           enum gl_access_qualifier dest_access,
-                           enum gl_access_qualifier src_access)
-{
-   nir_build_copy_deref(build, &dest->def, &src->def, dest_access, src_access);
-}
+void
+nir_copy_deref_with_access(nir_builder *build,
+                           nir_deref_instr *dst, nir_deref_instr *src,
+                           enum gl_access_qualifier dst_access,
+                           enum gl_access_qualifier src_access);
 
 #undef nir_copy_deref
 static inline void
@@ -2075,6 +2121,12 @@ nir_memcpy_deref(nir_builder *build, nir_deref_instr *dest,
 }
 
 static inline nir_def *
+nir_load_struct_field(nir_builder *build, nir_deref_instr *deref, int field)
+{
+   return nir_load_deref(build, nir_build_deref_struct(build, deref, field));
+}
+
+static inline nir_def *
 nir_load_var(nir_builder *build, nir_variable *var)
 {
    return nir_load_deref(build, nir_build_deref_var(build, var));
@@ -2085,6 +2137,14 @@ nir_store_var(nir_builder *build, nir_variable *var, nir_def *value,
               unsigned writemask)
 {
    nir_store_deref(build, nir_build_deref_var(build, var), value, writemask);
+}
+
+static inline nir_def *
+nir_atomic_var(nir_builder *build, nir_variable *var, nir_def *value,
+               nir_atomic_op op)
+{
+   return nir_atomic_deref(build, glsl_get_bit_size(var->type),
+                           nir_build_deref_var(build, var), value, op);
 }
 
 static inline void
@@ -2170,7 +2230,7 @@ nir_load_reg(nir_builder *b, nir_def *reg)
 }
 
 #undef nir_store_reg
-static inline void
+static inline nir_intrinsic_instr *
 nir_store_reg(nir_builder *b, nir_def *value, nir_def *reg)
 {
    ASSERTED nir_intrinsic_instr *decl = nir_reg_get_decl(reg);
@@ -2180,7 +2240,7 @@ nir_store_reg(nir_builder *b, nir_def *value, nir_def *reg)
    assert(value->num_components == num_components);
    assert(value->bit_size == bit_size);
 
-   nir_build_store_reg(b, value, reg);
+   return nir_build_store_reg(b, value, reg);
 }
 
 static inline nir_tex_src
@@ -2334,6 +2394,16 @@ nir_break_if(nir_builder *build, nir_def *cond)
 }
 
 static inline void
+nir_halt_if(nir_builder *build, nir_def *cond)
+{
+   nir_if *nif = nir_push_if(build, cond);
+   {
+      nir_jump(build, nir_jump_halt);
+   }
+   nir_pop_if(build, nif);
+}
+
+static inline void
 nir_build_call(nir_builder *build, nir_function *func, size_t count,
                nir_def **args)
 {
@@ -2385,6 +2455,12 @@ static inline nir_def *
 nir_inverse_ballot_imm(nir_builder *build, uint64_t imm, unsigned bit_size)
 {
    return nir_inverse_ballot(build, nir_imm_intN_t(build, imm, bit_size));
+}
+
+static inline nir_def *
+nir_quad_broadcast_imm(nir_builder *build, nir_def *x, uint32_t y)
+{
+   return nir_quad_broadcast(build, x, nir_imm_int(build, y));
 }
 
 nir_def *

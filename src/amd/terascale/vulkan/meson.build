@@ -30,7 +30,7 @@ terakan_entrypoints = custom_target(
     '--out-h', '@OUTPUT0@',
     '--out-c', '@OUTPUT1@',
     '--prefix', 'terakan',
-    '--beta', with_vulkan_beta.to_string(),
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )
@@ -78,6 +78,7 @@ libterakan_files = files(
   'terakan_descriptor_set_layout.c',
   'terakan_descriptor_set_layout.h',
   'terakan_descriptor_set_layout_mask.h',
+  'terakan_cube_layer_count.h',
   'terakan_tg4_metadata.h',
   'terakan_device.c',
   'terakan_device.h',
@@ -129,7 +130,9 @@ libterakan_files = files(
   'terakan_sampler.c',
   'terakan_sampler.h',
   'terakan_shader.c',
+  'terakan_compute_resource.h',
   'terakan_shader.h',
+  'terakan_spi_ps_input.h',
   'terakan_shader_sfn.cpp',
   'terakan_state.c',
   'terakan_state.h',
@@ -392,6 +395,49 @@ if with_tests
   test(
     'terakan-draw-indirect-offset',
     terakan_draw_indirect_offset_test,
+    suite : ['terakan'],
+  )
+  terakan_image_size_resource_test = executable(
+    'terakan_image_size_resource_test',
+    files('tests/terakan_image_size_resource_test.c'),
+    include_directories : [
+      inc_include,
+      inc_src,
+      inc_mesa,
+      inc_gallium,
+      inc_gallium_aux,
+      inc_amd,
+      inc_amd_common,
+      inc_compiler,
+      inc_util,
+      include_directories('.'),
+    ],
+    objects : libvulkan_terascale.extract_all_objects(recursive : false),
+    dependencies : libterakan_deps,
+    gnu_symbol_visibility : 'hidden',
+  )
+  test(
+    'terakan-image-size-resource',
+    terakan_image_size_resource_test,
+    suite : ['terakan'],
+  )
+  terakan_spi_ps_input_test = executable(
+    'terakan_spi_ps_input_test',
+    files('tests/terakan_spi_ps_input_test.c'),
+    include_directories : [
+      inc_include,
+      inc_src,
+      inc_gallium,
+      inc_gallium_aux,
+      inc_amd_common,
+      include_directories('.'),
+    ],
+    dependencies : [idep_nir_headers, idep_mesautil],
+    gnu_symbol_visibility : 'hidden',
+  )
+  test(
+    'terakan-spi-ps-input',
+    terakan_spi_ps_input_test,
     suite : ['terakan'],
   )
   terakan_robustness_metadata_test = executable(

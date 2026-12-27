@@ -1,6 +1,6 @@
 [wrap-file]
 directory = thiserror-impl-2.0.18
-source_url = https://crates.io/api/v1/crates/thiserror-impl/2.0.18/download
+source_url = https://static.crates.io/crates/thiserror-impl/2.0.18/download
 source_filename = thiserror-impl-2.0.18.tar.gz
 source_hash = ebc4ee7f67670e9b64d05fa4253e753e016c6c95ff35b89b7941d6b856dec1d5
 patch_directory = thiserror-impl-2-rs

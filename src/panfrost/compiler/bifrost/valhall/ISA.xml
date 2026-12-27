@@ -785,6 +785,28 @@
     <value desc="Quiet NaN">quiet_nan</value>
   </enum>
 
+  <enum name="Sub0">
+    <desc>
+      Selects which 4x4 column half of the packed 4x8 fp16 A register an
+      MMUL reads.
+    </desc>
+    <value desc="Columns 0-3" default="true">a0</value>
+    <value desc="Columns 4-7">a1</value>
+    <value desc="No submatrix selection">anone</value>
+    <reserved/>
+  </enum>
+
+  <enum name="Sub1">
+    <desc>
+      Selects which 4x4 column half of the packed 4x8 fp16 B register an
+      MMUL reads.
+    </desc>
+    <value desc="Columns 0-3" default="true">b0</value>
+    <value desc="Columns 4-7">b1</value>
+    <value desc="No submatrix selection">bnone</value>
+    <reserved/>
+  </enum>
+
   <!-- note that the `unused="true"` annotation here just means that this
        particular entry is unused by the compiler. This may be because the
        instruction isn't generated yet, but it may also be because there
@@ -2059,7 +2081,7 @@
     <src/>
   </ins>
 
-  <ins name="CLZ.u32" title="Count leading zeroes" dests="1" unused="true" unit="CVT">
+  <ins name="CLZ.u32" title="Count leading zeroes" dests="1" unused="true" unit="SFU">
     <opcode>
       <op val="0x91" start="48" mask="0x1FF"/>
       <op val="0x4" start="16" mask="0x1F"/> <!-- opcode2 -->
@@ -2070,7 +2092,7 @@
     <src/>
   </ins>
 
-  <ins name="CLZ.v2u16" title="Count leading zeroes" dests="1" unused="true" unit="CVT">
+  <ins name="CLZ.v2u16" title="Count leading zeroes" dests="1" unused="true" unit="SFU">
     <opcode>
       <op val="0x91" start="48" mask="0x1FF"/>
       <op val="0x5" start="16" mask="0x1F"/> <!-- opcode2 -->
@@ -2081,7 +2103,7 @@
     <src swizzle="true"/>
   </ins>
 
-  <ins name="CLZ.v4u8" title="Count leading zeroes" dests="1" unused="true" unit="CVT">
+  <ins name="CLZ.v4u8" title="Count leading zeroes" dests="1" unused="true" unit="SFU">
     <opcode>
       <op val="0x91" start="48" mask="0x1FF"/>
       <op val="0x6" start="16" mask="0x1F"/> <!-- opcode2 -->
@@ -2573,6 +2595,54 @@
     <src lane="28">A</src>
     <src lane="26">B</src>
   </ins>
+
+  <group name="MMUL" title="Cooperative matrix multiply" dests="1" unit="FMA">
+    <ins name="MMUL.v4s8">
+      <opcode>
+        <op val="0x100" start="48" mask="0x1FF"/>
+      </opcode>
+    </ins>
+    <ins name="MMUL.v4u8">
+      <opcode>
+        <op val="0x101" start="48" mask="0x1FF"/>
+      </opcode>
+    </ins>
+    <ins name="MMUL.f32">
+      <opcode>
+        <op val="0x102" start="48" mask="0x1FF"/>
+      </opcode>
+    </ins>
+    <desc>
+      4x4 cooperative matrix multiply and accumulate, calculating
+      $A \cdot B + C$. The matrices are spread across the subgroup with one
+      element per lane. The destination register must differ from A and B
+      (it may reuse the accumulator C).
+    </desc>
+    <src>A</src>
+    <src>B</src>
+    <src>C</src>
+  </group>
+
+  <group name="MMUL16" title="Cooperative matrix multiply, fp16 sources" dests="1" unit="FMA">
+    <ins name="MMUL.v2f16">
+      <opcode>
+        <op val="0x103" start="48" mask="0x1FF"/>
+      </opcode>
+    </ins>
+    <desc>
+      4x4 cooperative matrix multiply and accumulate on fp16 sources with an
+      fp32 accumulator, calculating $A \cdot B + C$. Each source register
+      holds a 4x8 fp16 matrix spread across the subgroup with two adjacent
+      columns per lane. sub0 and sub1 select which 4x4 column half of the A
+      and B registers is multiplied. The destination register must differ
+      from A and B (it may reuse the accumulator C).
+    </desc>
+    <src>A</src>
+    <src>B</src>
+    <src>C</src>
+    <va_mod name="sub0" start="28" size="2"/>
+    <va_mod name="sub1" start="26" size="2"/>
+  </group>
 
   <group name="ISUB" title="Integer subtract" dests="1" unused="true" unit="CVT">
     <ins name="ISUB.u32">
@@ -3195,7 +3265,7 @@
     <src>CD</src>
   </ins>
 
-  <ins name="CUBEFACE1" title="Cube map transform step 1" dests="1" unused="true" unit="SFU">
+  <ins name="CUBEFACE1" title="Cube map transform step 1" dests="1" unused="true" unit="CVT">
     <opcode>
       <op val="0xC0" start="48" mask="0x1FF"/>
     </opcode>
@@ -3205,7 +3275,7 @@
     <src absneg="true">Z coordinate as 32-bit floating point</src>
   </ins>
 
-  <ins name="CUBEFACE2_V9" title="Cube map transform step 2" dests="1" unit="SFU">
+  <ins name="CUBEFACE2_V9" title="Cube map transform step 2" dests="1" unit="CVT">
     <opcode>
       <op val="0xC1" start="48" mask="0x1FF"/>
     </opcode>

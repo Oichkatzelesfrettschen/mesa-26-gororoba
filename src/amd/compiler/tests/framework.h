@@ -7,6 +7,7 @@
 #define ACO_TEST_COMMON_H
 
 #include "aco_builder.h"
+
 #include "util/macros.h"
 
 #include "amd_family.h"
@@ -20,7 +21,7 @@ struct TestDef {
    void (*func)();
 };
 
-extern std::map<std::string, TestDef> *tests;
+extern std::map<std::string, TestDef>* tests;
 extern FILE* output;
 
 bool set_variant(const char* name);
@@ -35,9 +36,11 @@ set_variant(amd_gfx_level cls, const char* rest = "")
       variant = "gfx11_5";
    } else if (cls == GFX11_7) {
       variant = "gfx11_7";
+   } else if (cls == GFX12_1) {
+      variant = "gfx12_1";
    } else {
       unsigned num = cls - GFX6 + 6;
-      num -= (cls > GFX10_3) + ((cls > GFX11_7) ? 2 : 0);
+      num -= (cls > GFX10_3) + ((cls > GFX11_7) ? 2 : 0) + (cls > GFX12_1);
       variant = "gfx" + std::to_string(num);
    }
    variant += rest;

@@ -53,12 +53,12 @@
 #include "st_util.h"
 
 #include "pipe/p_context.h"
-#include "pipe/p_shader_tokens.h"
 #include "pipe/p_state.h"
 #include "pipe/p_defines.h"
 #include "util/format/u_format.h"
 #include "util/u_inlines.h"
 #include "util/u_simple_shaders.h"
+#include "nir/nir_blit_helpers.h"
 
 #include "cso_cache/cso_context.h"
 
@@ -176,7 +176,7 @@ set_vertex_shader_layered(struct st_context *st)
          st->clear.vs_layered = make_nir_clear_vertex_shader(st, true);
       } else {
          st->clear.vs_layered = util_make_layered_clear_helper_vertex_shader(pipe);
-         st->clear.gs_layered = util_make_layered_clear_geometry_shader(pipe);
+         st->clear.gs_layered = nir_create_layered_clear_shader(pipe);
       }
    }
 
@@ -277,6 +277,7 @@ clear_with_quad(struct gl_context *ctx, unsigned clear_buffers)
 
    cso_set_stream_outputs(cso, 0, NULL, NULL, 0);
    cso_set_sample_mask(cso, ~0);
+   cso_set_sample_coverage(cso, 1.0f, false);
    cso_set_min_samples(cso, 1);
    st->clear.raster.multisample = st->state.fb_num_samples > 1;
    cso_set_rasterizer(cso, &st->clear.raster);

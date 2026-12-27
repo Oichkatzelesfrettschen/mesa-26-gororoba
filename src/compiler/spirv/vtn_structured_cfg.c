@@ -155,6 +155,7 @@ enum vtn_branch_type {
    vtn_branch_type_terminate_ray,
    vtn_branch_type_emit_mesh_tasks,
    vtn_branch_type_return,
+   vtn_branch_type_abort,
 };
 
 static const char *
@@ -176,6 +177,7 @@ vtn_branch_type_to_string(enum vtn_branch_type t)
    CASE(terminate_ray);
    CASE(emit_mesh_tasks);
    CASE(return);
+   CASE(abort);
    }
 #undef CASE
    UNREACHABLE("unknown branch type");
@@ -370,6 +372,7 @@ structured_post_order_traversal(struct vtn_builder *b, struct vtn_block *block)
    case SpvOpReturnValue:
    case SpvOpEmitMeshTasksEXT:
    case SpvOpUnreachable:
+   case SpvOpAbortKHR:
       block->successors_count = 1;
       block->successors = vtn_zalloc(b, struct vtn_successor);
       break;
@@ -913,7 +916,7 @@ branch_type_for_successor(struct vtn_builder *b, struct vtn_block *block,
             pos + 1 == inner->end_pos ||
             (!has_early_merge && (pos + 1 == second_pos));
 
-         inner->needs_nloop = !natural_exit_from_if;
+         inner->needs_nloop |= !natural_exit_from_if;
          return vtn_branch_type_if_break;
       }
    }
@@ -972,6 +975,8 @@ branch_type_for_terminator(struct vtn_builder *b, struct vtn_block *block)
    case SpvOpReturnValue:
    case SpvOpUnreachable:
       return vtn_branch_type_return;
+   case SpvOpAbortKHR:
+      return vtn_branch_type_abort;
    default:
       UNREACHABLE("unexpected terminator operation");
       return vtn_branch_type_none;
@@ -1248,6 +1253,12 @@ vtn_emit_branch(struct vtn_builder *b, const struct vtn_block *block,
       nir_jump(&b->nb, nir_jump_return);
       break;
 
+   case vtn_branch_type_abort:
+      vtn_assert(block);
+      vtn_assert(block->branch);
+      vtn_handle_abort(b, block->branch, block->branch[0] >> SpvWordCountShift);
+      break;
+
    case vtn_branch_type_discard:
       if (b->convert_discard_to_demote) {
          nir_demote(&b->nb);
@@ -1501,7 +1512,9 @@ vtn_emit_control_flow_propagation(struct vtn_builder *b,
       nir_pop_if(&b->nb, NULL);
    }
 
-   if (top->needs_break_propagation) {
+   /* A continue must break out of each intervening wrapper loop. */
+   if (top->needs_break_propagation ||
+       (top->needs_continue_propagation && parent_with_nloop != top->innermost_loop)) {
       vtn_assert(parent_with_nloop->break_var);
       nir_break_if(&b->nb, nir_load_var(&b->nb, parent_with_nloop->break_var));
    }

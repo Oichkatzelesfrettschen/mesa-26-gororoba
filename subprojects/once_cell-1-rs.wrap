@@ -1,6 +1,6 @@
 [wrap-file]
 directory = once_cell-1.21.4
-source_url = https://crates.io/api/v1/crates/once_cell/1.21.4/download
+source_url = https://static.crates.io/crates/once_cell/1.21.4/download
 source_filename = once_cell-1.21.4.tar.gz
 source_hash = 9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50
 patch_directory = once_cell-1-rs

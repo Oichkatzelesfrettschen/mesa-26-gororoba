@@ -122,4 +122,5 @@ void r300_plug_in_stencil_ref_fallback(struct r300_context *r300)
 
     /* Override the draw function. */
     r300->context.draw_vbo = r300_stencilref_draw_vbo;
+    r300->context.draw_vbo_buffers = util_draw_vbo_buffers;
 }

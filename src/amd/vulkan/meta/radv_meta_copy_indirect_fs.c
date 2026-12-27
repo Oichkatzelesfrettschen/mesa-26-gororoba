@@ -15,7 +15,7 @@ get_gfx_copy_memory_to_image_indirect_pipeline_layout(struct radv_device *device
 
    const VkPushConstantRange pc_range = {
       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-      .size = 44,
+      .size = 48,
    };
 
    return vk_meta_get_pipeline_layout(&device->vk, &device->meta_state.device, NULL, &pc_range, &key, sizeof(key),
@@ -234,7 +234,7 @@ radv_gfx_copy_memory_to_image_indirect(struct radv_cmd_buffer *cmd_buffer,
          dst_image, pCopyMemoryToImageIndirectInfo->dstImageLayout, imageSubresource);
 
       if (!radv_is_buffer_format_supported(img_bsurf.format, NULL)) {
-         const uint32_t queue_mask = radv_image_queue_family_mask(dst_image, cmd_buffer->qf, cmd_buffer->qf);
+         const uint32_t queue_mask = radv_image_queue_family_mask(dst_image, cmd_buffer->qf);
          const VkFormat raw_format = vk_format_for_size(vk_format_get_blocksize(img_bsurf.format));
 
          if (!radv_dcc_formats_compatible(pdev->info.gfx_level, img_bsurf.format, raw_format, NULL) &&
@@ -291,7 +291,7 @@ radv_gfx_copy_memory_to_image_indirect(struct radv_cmd_buffer *cmd_buffer,
                .pNext = &iview_usage_info,
                .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
                .image = radv_image_to_handle(dst_image),
-               .viewType = radv_meta_get_view_type(dst_image),
+               .viewType = radv_meta_get_view_type(dst_image, true),
                .format = format,
                .subresourceRange =
                   {
@@ -346,12 +346,13 @@ radv_gfx_copy_memory_to_image_indirect(struct radv_cmd_buffer *cmd_buffer,
          radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(vertex_push_constants),
                                   vertex_push_constants);
 
-         uint32_t buffer_view_desc[4];
+         uint32_t buffer_view_desc[8] = {0};
          radv_make_texel_buffer_descriptor(device, 0, format, ~0, buffer_view_desc);
 
-         const uint32_t fragment_push_constants[7] = {
-            copy_addr,           copy_addr >> 32,     slice, buffer_view_desc[0], buffer_view_desc[1],
-            buffer_view_desc[2], buffer_view_desc[3],
+         const uint32_t fragment_push_constants[8] = {
+            copy_addr,           copy_addr >> 32,     slice,
+            buffer_view_desc[0], buffer_view_desc[1], buffer_view_desc[2],
+            buffer_view_desc[3], buffer_view_desc[4],
          };
 
          radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(vertex_push_constants),

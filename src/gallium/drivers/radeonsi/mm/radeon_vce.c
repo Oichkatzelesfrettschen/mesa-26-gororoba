@@ -24,6 +24,8 @@
 
 #define INTRAREFRESH_METHOD_BAR_BASED                 6
 
+#define FEEDBACK_SIZE                                 768
+
 static void task_info(struct rvce_encoder *enc, uint32_t op, uint32_t fb_idx)
 {
    RVCE_BEGIN(0x00000002); // task info
@@ -702,6 +704,14 @@ static unsigned int write_pps(struct rvce_encoder *enc, uint8_t nal_byte, uint8_
  */
 static void flush(struct rvce_encoder *enc, unsigned flags, struct pipe_fence_handle **fence)
 {
+   struct si_context *sctx = (struct si_context *)enc->base.context;
+
+   if (sctx->device_reset_callback.reset) {
+      enum pipe_reset_status status = enc->ws->ctx_query_reset_status(sctx->ctx, true, NULL, NULL);
+      if (status != PIPE_NO_RESET)
+         sctx->device_reset_callback.reset(sctx->device_reset_callback.data, status);
+   }
+
    enc->ws->cs_flush(&enc->cs, flags, fence);
 }
 
@@ -713,7 +723,7 @@ static void rvce_destroy(struct pipe_video_codec *encoder)
    struct rvce_encoder *enc = (struct rvce_encoder *)encoder;
    if (enc->stream_handle) {
       struct rvce_fb_buffer fb = {
-         .res = si_vid_create_buffer(enc->screen, PIPE_USAGE_STAGING, 0, 512),
+         .res = si_vid_create_buffer(enc->screen, PIPE_USAGE_STAGING, 0, FEEDBACK_SIZE),
       };
       enc->fb = &fb;
       session(enc);
@@ -817,7 +827,7 @@ static void rvce_begin_frame(struct pipe_video_codec *encoder, struct pipe_video
    if (!enc->stream_handle) {
       enc->stream_handle = si_vid_alloc_stream_handle();
       struct rvce_fb_buffer fb = {
-         .res = si_vid_create_buffer(enc->screen, PIPE_USAGE_STAGING, 0, 512),
+         .res = si_vid_create_buffer(enc->screen, PIPE_USAGE_STAGING, 0, FEEDBACK_SIZE),
       };
       enc->fb = &fb;
       session(enc);
@@ -920,7 +930,7 @@ static void rvce_encode_bitstream(struct pipe_video_codec *encoder,
    enc->bs_offset = 0;
 
    *fb = enc->fb = CALLOC_STRUCT(rvce_fb_buffer);
-   enc->fb->res = si_vid_create_buffer(enc->screen, PIPE_USAGE_STAGING, 0, 512);
+   enc->fb->res = si_vid_create_buffer(enc->screen, PIPE_USAGE_STAGING, 0, FEEDBACK_SIZE);
    if (!enc->fb->res) {
       RVID_ERR("Can't create feedback buffer.\n");
       return;
@@ -1073,7 +1083,7 @@ struct pipe_video_codec *si_vce_create_encoder(struct pipe_context *context,
       goto error;
    }
 
-   enc->fw_version = (sscreen->info.vce_fw_version & (0xff << 24)) >> 24;
+   enc->fw_version = (sscreen->info.vce_fw_version & (0xffu << 24)) >> 24;
 
    return &enc->base;
 
@@ -1089,7 +1099,7 @@ error:
  */
 bool si_vce_is_fw_version_supported(struct si_screen *sscreen)
 {
-   unsigned version = (sscreen->info.vce_fw_version & (0xff << 24)) >> 24;
+   unsigned version = (sscreen->info.vce_fw_version & (0xffu << 24)) >> 24;
    return version >= 40;
 }
 

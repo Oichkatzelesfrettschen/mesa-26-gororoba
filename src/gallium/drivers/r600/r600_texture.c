@@ -9,6 +9,7 @@
 #include "r600_pipe_common.h"
 #include "r600_cs.h"
 #include "r600_query.h"
+#include "drm-uapi/drm_fourcc.h"
 #include "util/format/u_format.h"
 #include "util/u_log.h"
 #include "util/u_memory.h"
@@ -529,7 +530,7 @@ static bool r600_texture_get_handle(struct pipe_screen* screen,
 	bool update_metadata = false;
 	unsigned stride, offset, slice_size;
 
-	ctx = threaded_context_unwrap_sync(ctx);
+	ctx = pipe_get_driver_context(threaded_context_unwrap_sync(ctx));
 	rctx = (struct r600_common_context*)(ctx ? ctx : rscreen->aux_context);
 
 	if (resource->target != PIPE_BUFFER) {
@@ -570,6 +571,13 @@ static bool r600_texture_get_handle(struct pipe_screen* screen,
 			rscreen->ws->buffer_set_metadata(rscreen->ws, res->buf, &metadata, NULL);
 		}
 
+		/* No format modifier describes this tiling. The kernel keeps
+		 * the layout with the buffer (DRM_RADEON_GEM_SET_TILING), and
+		 * r600_texture_from_handle reads it back.
+		 */
+		whandle->modifier = rtex->surface.u.legacy.level[0].mode ==
+				    RADEON_SURF_MODE_LINEAR_ALIGNED ?
+				    DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_INVALID;
 		slice_size = (uint64_t)rtex->surface.u.legacy.level[0].slice_size_dw * 4;
 	} else {
 		/* Move a suballocated buffer into a non-suballocated allocation. */
@@ -618,6 +626,7 @@ static bool r600_texture_get_handle(struct pipe_screen* screen,
 
 	whandle->stride = stride;
 	whandle->offset = offset + slice_size * whandle->layer;
+	whandle->size = res->buf->size;
 
 	return rscreen->ws->buffer_get_handle(rscreen->ws, res->buf, whandle);
 }
@@ -965,7 +974,7 @@ r600_texture_create_object(struct pipe_screen *screen,
 	rtex->is_depth = util_format_has_depth(util_format_description(rtex->resource.b.b.format));
 
 	rtex->surface = *surface;
-	rtex->size = rtex->surface.surf_size;
+	rtex->size = rtex->surface.total_size;
 	rtex->db_render_format = base->format;
 
 	/* Tiled depth textures utilize the non-displayable tile order.

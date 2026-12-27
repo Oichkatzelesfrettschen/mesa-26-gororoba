@@ -88,6 +88,9 @@ public:
    static int max_slots() { return s_max_slots; }
 
    bool addr_for_src() const { return m_addr_for_src; }
+   /* The last add_vec_instructions call failed because the read ports of the
+    * group are used up, not because of a slot or co-issue conflict. */
+   bool rejected_for_readport() const { return m_rejected_for_readport; }
    bool has_kill_op() const { return m_has_kill_op; }
    bool has_update_exec() const { return m_has_pred_update; }
 
@@ -122,6 +125,7 @@ private:
 
    PRegister m_addr_used{nullptr};
 
+   bool m_rejected_for_readport{false};
    int m_param_used{-1};
 
    int m_nesting_depth{0};

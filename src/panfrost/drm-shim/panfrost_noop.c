@@ -68,6 +68,9 @@ panfrost_ioctl_get_param(int fd, unsigned long request, void *arg)
       /* Assume an MP4 GPU */
       gp->value = 0xF;
       return 0;
+   case DRM_PANFROST_PARAM_L2_FEATURES:
+      gp->value = 0x7120306;
+      return 0;
    case DRM_PANFROST_PARAM_TILER_FEATURES:
       gp->value = 0x809;
       return 0;
@@ -180,7 +183,7 @@ panthor_ioctl_dev_query(int fd, unsigned long request, void *arg)
    switch (dev_query->type) {
    case DRM_PANTHOR_DEV_QUERY_GPU_INFO: {
       struct drm_panthor_gpu_info *gpu_info =
-         (struct drm_panthor_gpu_info *)dev_query->pointer;
+         (struct drm_panthor_gpu_info *)(uintptr_t)dev_query->pointer;
 
       gpu_info->gpu_id = pan_get_gpu_id() << 16;
       gpu_info->gpu_rev = 0;
@@ -209,20 +212,20 @@ panthor_ioctl_dev_query(int fd, unsigned long request, void *arg)
    }
    case DRM_PANTHOR_DEV_QUERY_CSIF_INFO: {
       struct drm_panthor_csif_info *csif_info =
-         (struct drm_panthor_csif_info *)dev_query->pointer;
+         (struct drm_panthor_csif_info *)(uintptr_t)dev_query->pointer;
 
       unsigned arch = pan_get_gpu_id() >> 12;
 
       csif_info->csg_slot_count = 8;
       csif_info->cs_slot_count = 8;
       csif_info->cs_reg_count = arch >= 12 ? 128 : 96;
-      csif_info->scoreboard_slot_count = 8;
+      csif_info->scoreboard_slot_count = arch >= 11 ? 16 : 8;
       csif_info->unpreserved_cs_reg_count = 4;
       return 0;
    }
    case DRM_PANTHOR_DEV_QUERY_TIMESTAMP_INFO: {
       struct drm_panthor_timestamp_info *timestamp_info =
-         (struct drm_panthor_timestamp_info *)dev_query->pointer;
+         (struct drm_panthor_timestamp_info *)(uintptr_t)dev_query->pointer;
 
       /* Noop values */
       timestamp_info->timestamp_frequency = 0;
@@ -233,7 +236,7 @@ panthor_ioctl_dev_query(int fd, unsigned long request, void *arg)
    }
    case DRM_PANTHOR_DEV_QUERY_GROUP_PRIORITIES_INFO: {
       struct drm_panthor_group_priorities_info *priorities_info =
-         (struct drm_panthor_group_priorities_info *)dev_query->pointer;
+         (struct drm_panthor_group_priorities_info *)(uintptr_t)dev_query->pointer;
 
       /* Default values */
       priorities_info->allowed_mask =

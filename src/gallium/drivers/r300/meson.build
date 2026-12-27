@@ -143,10 +143,8 @@ if with_tests
     suite : ['r300'],
   )
 
-  # transform_DP2 lowering guard: RC_OPCODE_DP2 -> RC_OPCODE_DP3 with the Z/W
-  # swizzles of both sources forced to ZERO, so the three-term dot reproduces the
-  # true two-term dot.  Nothing else pins this rc-level lowering (the pair value
-  # oracle never sees DP2; the parity test only evaluates opcode semantics).
+  # Two-term dot contract: nir_to_rc emits RC_OPCODE_DP2A with a zero addend, and
+  # the pair program reproduces the true two-term dot from the X and Y lanes.
   test(
     'r300-dp2-lowering',
     executable(
@@ -284,7 +282,7 @@ if with_tests
         inc_amd_r300_common,
         inc_amd_r300_compiler,
       ],
-      link_with : [libr300, libgallium],
+      link_with : [libr300, libgalliumvl, libgallium],
       dependencies : [dep_llvm, idep_mesautil, idep_nir, idep_xmlconfig],
       gnu_symbol_visibility : 'hidden',
     ),
@@ -307,7 +305,7 @@ if with_tests
         inc_amd_r300_common,
         inc_amd_r300_compiler,
       ],
-      link_with : [libr300, libgallium],
+      link_with : [libr300, libgalliumvl, libgallium],
       dependencies : [dep_llvm, idep_mesautil, idep_nir, idep_xmlconfig],
       gnu_symbol_visibility : 'hidden',
     ),
@@ -330,7 +328,7 @@ if with_tests
         inc_amd_r300_common,
         inc_amd_r300_compiler,
       ],
-      link_with : [libr300, libgallium],
+      link_with : [libr300, libgalliumvl, libgallium],
       dependencies : [dep_llvm, idep_mesautil, idep_nir, idep_xmlconfig],
       gnu_symbol_visibility : 'hidden',
     ),
@@ -583,7 +581,7 @@ if with_tests
         inc_amd_r300_common,
         inc_amd_r300_compiler,
       ],
-      link_with : [libr300, libgallium],
+      link_with : [libr300, libgalliumvl, libgallium],
       dependencies : [dep_llvm, idep_mesautil, idep_nir, idep_xmlconfig],
       gnu_symbol_visibility : 'hidden',
     ),
@@ -607,6 +605,42 @@ if with_tests
       ],
       link_with : [libr300],
       dependencies : [dep_llvm, dep_m, idep_mesautil, idep_nir, idep_xmlconfig],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['r300'],
+  )
+
+  test(
+    'r300-pack-float24',
+    executable(
+      'r300_pack_float24_test',
+      files('tests/r300_pack_float24_test.c'),
+      c_args : r300_test_c_args,
+      include_directories : [
+        inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+        inc_amd_r300_common,
+        inc_amd_r300_compiler,
+      ],
+      link_with : [libr300, libgallium, libgalliumvl],
+      dependencies : [dep_llvm, idep_mesautil, idep_nir, idep_xmlconfig],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['r300'],
+  )
+
+  test(
+    'r300-export-handle',
+    executable(
+      'r300_export_handle_test',
+      files('tests/r300_export_handle_test.c'),
+      c_args : r300_test_c_args,
+      include_directories : [
+        inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+        inc_amd_r300_common,
+        inc_amd_r300_compiler,
+      ],
+      link_with : [libr300, libgallium, libgalliumvl],
+      dependencies : [dep_llvm, idep_mesautil, idep_nir, idep_xmlconfig],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['r300'],
@@ -837,7 +871,7 @@ if with_tests
       inc_amd_r300_common,
       inc_amd_r300_compiler,
     ],
-    link_with : [libr300, libgallium],
+    link_with : [libr300, libgalliumvl, libgallium],
     dependencies : [dep_llvm, idep_mesautil, idep_nir, idep_xmlconfig],
     gnu_symbol_visibility : 'hidden',
   )
@@ -995,7 +1029,7 @@ if with_tests
         inc_amd_r300_common,
         include_directories('.'),
       ],
-      link_with : [libr300, libgallium],
+      link_with : [libr300, libgalliumvl, libgallium],
       dependencies : [dep_llvm, idep_mesautil, idep_nir, idep_xmlconfig],
       gnu_symbol_visibility : 'hidden',
     ),
@@ -1034,7 +1068,7 @@ if with_tests
         inc_amd_r300_common,
         include_directories('.'),
       ],
-      link_with : [libr300, libgallium],
+      link_with : [libr300, libgalliumvl, libgallium],
       dependencies : [idep_mesautil],
       gnu_symbol_visibility : 'hidden',
     ),

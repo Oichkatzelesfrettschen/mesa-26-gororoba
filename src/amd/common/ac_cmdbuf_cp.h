@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <stdbool.h>
 
+#include "ac_rgp.h"
 #include "amd_family.h"
 
 #include "util/macros.h"
@@ -33,7 +34,7 @@ ac_emit_cp_indirect_buffer(struct ac_cmdbuf *cs, uint64_t va, uint32_t cdw,
 
 void
 ac_emit_cp_cond_exec(struct ac_cmdbuf *cs, enum amd_gfx_level gfx_level,
-                     uint64_t va, uint32_t count);
+                     uint64_t va, uint32_t count, bool predicate);
 
 void
 ac_emit_cp_write_data_head(struct ac_cmdbuf *cs, uint32_t engine_sel,
@@ -97,7 +98,8 @@ ac_emit_cp_gfx_scratch(struct ac_cmdbuf *cs, enum amd_gfx_level gfx_level,
 void
 ac_emit_cp_acquire_mem(struct ac_cmdbuf *cs, enum amd_gfx_level gfx_level,
                        enum amd_ip_type ip_type, uint32_t engine,
-                       uint32_t gcr_cntl);
+                       uint32_t gcr_cntl, bool *context_roll,
+                       enum ac_rgp_flush_bits *flush_bits);
 
 void
 ac_emit_cp_release_mem(struct ac_cmdbuf *cs, enum amd_gfx_level gfx_level,

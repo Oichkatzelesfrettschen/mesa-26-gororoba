@@ -95,12 +95,14 @@ vl_video_buffer_plane_order(enum pipe_format format)
       return const_resource_plane_order_YVU;
 
    case PIPE_FORMAT_NV12:
+   case PIPE_FORMAT_NV16:
    case PIPE_FORMAT_NV21:
    case PIPE_FORMAT_Y8_U8_V8_444_UNORM:
    case PIPE_FORMAT_Y8_U8_V8_440_UNORM:
    case PIPE_FORMAT_P010:
    case PIPE_FORMAT_P012:
    case PIPE_FORMAT_P016:
+   case PIPE_FORMAT_P210:
    case PIPE_FORMAT_IYUV:
       return const_resource_plane_order_YUV;
 
@@ -220,23 +222,39 @@ vl_video_buffer_template(struct pipe_resource *templ,
    templ->height0 = height;
 }
 
-void
-vl_video_buffer_destroy(struct pipe_video_buffer *buffer)
+static void
+vl_video_buffer_update_context(struct pipe_video_buffer *buffer,
+                               struct pipe_context *context)
 {
    struct vl_video_buffer *buf = (struct vl_video_buffer *)buffer;
    unsigned i;
-
-   assert(buf);
 
    for (i = 0; i < VL_NUM_COMPONENTS; ++i) {
       if (buf->sampler_view_planes[i])
          buf->base.context->sampler_view_release(buf->base.context, buf->sampler_view_planes[i]);
       if (i < buf->num_sampler_view_components)
          buf->base.context->sampler_view_release(buf->base.context, buf->sampler_view_components[i]);
-      pipe_resource_reference(&buf->resources[i], NULL);
+      buf->sampler_view_planes[i] = NULL;
+      buf->sampler_view_components[i] = NULL;
    }
 
    vl_video_buffer_set_associated_data(buffer, NULL, NULL, NULL);
+   buf->num_sampler_view_components = 0;
+   buf->base.context = context;
+}
+
+void
+vl_video_buffer_destroy(struct pipe_video_buffer *buffer)
+{
+   struct vl_video_buffer *buf = (struct vl_video_buffer *)buffer;
+
+   assert(buf);
+
+   vl_video_buffer_update_context(buffer, NULL);
+
+   /* A context update keeps the planes, so the release belongs here alone. */
+   for (unsigned i = 0; i < VL_NUM_COMPONENTS; ++i)
+      pipe_resource_reference(&buf->resources[i], NULL);
 
    FREE(buffer);
 }
@@ -489,6 +507,7 @@ vl_video_buffer_create_ex2(struct pipe_context *pipe,
    buffer->base.get_sampler_view_planes = vl_video_buffer_sampler_view_planes;
    buffer->base.get_sampler_view_components = vl_video_buffer_sampler_view_components;
    buffer->base.get_surfaces = vl_video_buffer_get_surfaces;
+   buffer->base.update_context = vl_video_buffer_update_context;
 
    for (i = 0; i < num_planes; ++i)
       buffer->resources[i] = resources[i];

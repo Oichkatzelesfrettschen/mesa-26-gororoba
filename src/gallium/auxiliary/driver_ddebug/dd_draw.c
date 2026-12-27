@@ -41,83 +41,7 @@
 #include <inttypes.h>
 #include "util/detect.h"
 #include "c99_alloca.h"
-
-void
-dd_get_debug_filename_and_mkdir(char *buf, size_t buflen, bool verbose)
-{
-   static unsigned index;
-   char dir[256];
-   const char *proc_name = util_get_process_name();
-
-   if (!proc_name) {
-      fprintf(stderr, "dd: can't get the process name\n");
-      proc_name = "unknown";
-   }
-
-   snprintf(dir, sizeof(dir), "%s/"DD_DIR, debug_get_option("HOME", "."));
-
-   if (os_mkdir(dir, 0774) && errno != EEXIST)
-      fprintf(stderr, "dd: can't create a directory (%i)\n", errno);
-
-   snprintf(buf, buflen, "%s/%s_%u_%08u", dir, proc_name, (unsigned int)getpid(),
-            (unsigned int)p_atomic_inc_return(&index) - 1);
-
-   if (verbose)
-      fprintf(stderr, "dd: dumping to file %s\n", buf);
-}
-
-FILE *
-dd_get_debug_file(bool verbose)
-{
-   char name[512];
-   FILE *f;
-
-   dd_get_debug_filename_and_mkdir(name, sizeof(name), verbose);
-   f = fopen(name, "w");
-   if (!f) {
-      fprintf(stderr, "dd: can't open file %s\n", name);
-      return NULL;
-   }
-
-   return f;
-}
-
-void
-dd_parse_apitrace_marker(const char *string, int len, unsigned *call_number)
-{
-   unsigned num;
-   char *s;
-
-   if (len <= 0)
-      return;
-
-   /* Make it zero-terminated. */
-   s = alloca(len + 1);
-   memcpy(s, string, len);
-   s[len] = 0;
-
-   /* Parse the number. */
-   errno = 0;
-   num = strtol(s, NULL, 10);
-   if (errno)
-      return;
-
-   *call_number = num;
-}
-
-void
-dd_write_header(FILE *f, struct pipe_screen *screen, unsigned apitrace_call_number)
-{
-   char cmd_line[4096];
-   if (util_get_command_line(cmd_line, sizeof(cmd_line)))
-      fprintf(f, "Command: %s\n", cmd_line);
-   fprintf(f, "Driver vendor: %s\n", screen->get_vendor(screen));
-   fprintf(f, "Device vendor: %s\n", screen->get_device_vendor(screen));
-   fprintf(f, "Device name: %s\n\n", screen->get_name(screen));
-
-   if (apitrace_call_number)
-      fprintf(f, "Last apitrace call: %u\n\n", apitrace_call_number);
-}
+#include "compiler/nir/nir.h"
 
 FILE *
 dd_get_file_stream(struct dd_screen *dscreen, unsigned apitrace_call_number)
@@ -150,28 +74,35 @@ dd_dump_dmesg(FILE *f)
 #endif
 }
 
-static unsigned
-dd_num_active_viewports(struct dd_draw_state *dstate)
+bool
+dd_shader_uses_multiple_viewports(const struct pipe_shader_state *state)
 {
-   struct tgsi_shader_info info;
-   const struct tgsi_token *tokens;
-
-   if (dstate->shaders[MESA_SHADER_GEOMETRY])
-      tokens = dstate->shaders[MESA_SHADER_GEOMETRY]->state.shader.tokens;
-   else if (dstate->shaders[MESA_SHADER_TESS_EVAL])
-      tokens = dstate->shaders[MESA_SHADER_TESS_EVAL]->state.shader.tokens;
-   else if (dstate->shaders[MESA_SHADER_VERTEX])
-      tokens = dstate->shaders[MESA_SHADER_VERTEX]->state.shader.tokens;
-   else
-      return 1;
-
-   if (tokens) {
-      tgsi_scan_shader(tokens, &info);
-      if (info.writes_viewport_index)
-         return PIPE_MAX_VIEWPORTS;
+   if (state->type == PIPE_SHADER_IR_TGSI) {
+      assert(state->tokens != NULL);
+      struct tgsi_shader_info info;
+      tgsi_scan_shader(state->tokens, &info);
+      return info.writes_viewport_index;
+   } else {
+      assert(state->type == PIPE_SHADER_IR_NIR &&
+             state->ir.nir != NULL);
+      return state->ir.nir->info.outputs_written & (VARYING_BIT_VIEWPORT |
+                                                    VARYING_BIT_VIEWPORT_MASK);
    }
+}
 
-   return 1;
+static bool
+dd_uses_multiple_viewports(const struct dd_draw_state *dstate)
+{
+   if (dstate->shaders[MESA_SHADER_MESH])
+      return dstate->shaders[MESA_SHADER_MESH]->state.shader.uses_multiple_viewports;
+   else if (dstate->shaders[MESA_SHADER_GEOMETRY])
+      return dstate->shaders[MESA_SHADER_GEOMETRY]->state.shader.uses_multiple_viewports;
+   else if (dstate->shaders[MESA_SHADER_TESS_EVAL])
+      return dstate->shaders[MESA_SHADER_TESS_EVAL]->state.shader.uses_multiple_viewports;
+   else if (dstate->shaders[MESA_SHADER_VERTEX])
+      return dstate->shaders[MESA_SHADER_VERTEX]->state.shader.uses_multiple_viewports;
+   else
+      return false;
 }
 
 #define COLOR_RESET	"\033[0m"
@@ -288,7 +219,8 @@ dd_dump_shader(struct dd_draw_state *dstate, mesa_shader_stage sh, FILE *f)
 
    if (sh == MESA_SHADER_FRAGMENT)
       if (dstate->rs) {
-         unsigned num_viewports = dd_num_active_viewports(dstate);
+         unsigned num_viewports = dd_uses_multiple_viewports(dstate) ?
+                                  PIPE_MAX_VIEWPORTS : 1;
 
          if (dstate->rs->state.rs.clip_plane_enable)
             DUMP(clip_state, &dstate->clip_state);
@@ -311,7 +243,7 @@ dd_dump_shader(struct dd_draw_state *dstate, mesa_shader_stage sh, FILE *f)
       return;
 
    fprintf(f, COLOR_SHADER "begin shader: %s" COLOR_RESET "\n", shader_str[sh]);
-   DUMP(shader_state, &dstate->shaders[sh]->state.shader);
+   DUMP(shader_state, &dstate->shaders[sh]->state.shader.cso);
 
    for (i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++)
       if (dstate->constant_buffers[sh][i].buffer ||
@@ -420,6 +352,9 @@ dd_dump_draw_vbo(struct dd_draw_state *dstate, struct pipe_draw_info *info,
 
    PRINT_NAMED(uint, "min_samples", dstate->min_samples);
    PRINT_NAMED(hex, "sample_mask", dstate->sample_mask);
+   fprintf(f, COLOR_STATE "sample_coverage" COLOR_RESET " = %f%s\n",
+           dstate->sample_coverage,
+           dstate->sample_coverage_invert ? " (inverted)" : "");
    fprintf(f, "\n");
 
    DUMP(framebuffer_state, &dstate->framebuffer_state);
@@ -870,8 +805,12 @@ dd_unreference_copy_of_draw_state(struct dd_draw_state_copy *state)
       pipe_so_target_reference(&dst->so_targets[i], NULL);
 
    for (i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
-      if (dst->shaders[i])
-         tgsi_free_tokens(dst->shaders[i]->state.shader.tokens);
+      if (dst->shaders[i]) {
+         if (dst->shaders[i]->state.shader.cso.type == PIPE_SHADER_IR_TGSI)
+            tgsi_free_tokens(dst->shaders[i]->state.shader.cso.tokens);
+         else
+            ralloc_free(state->shaders[i].state.shader.cso.ir.nir);
+      }
 
       for (j = 0; j < PIPE_MAX_CONSTANT_BUFFERS; j++)
          pipe_resource_reference(&dst->constant_buffers[i][j].buffer, NULL);
@@ -916,12 +855,16 @@ dd_copy_draw_state(struct dd_draw_state *dst, struct dd_draw_state *src)
       }
 
       if (src->shaders[i]) {
-         dst->shaders[i]->state.shader = src->shaders[i]->state.shader;
-         if (src->shaders[i]->state.shader.tokens) {
-            dst->shaders[i]->state.shader.tokens =
-               tgsi_dup_tokens(src->shaders[i]->state.shader.tokens);
+         dst->shaders[i]->state.shader.uses_multiple_viewports =
+            src->shaders[i]->state.shader.uses_multiple_viewports;
+         dst->shaders[i]->state.shader.cso = src->shaders[i]->state.shader.cso;
+         if (src->shaders[i]->state.shader.cso.type == PIPE_SHADER_IR_TGSI) {
+            if (src->shaders[i]->state.shader.cso.tokens)
+               dst->shaders[i]->state.shader.cso.tokens =
+                  tgsi_dup_tokens(src->shaders[i]->state.shader.cso.tokens);
          } else {
-            dst->shaders[i]->state.shader.ir.nir = NULL;
+            dst->shaders[i]->state.shader.cso.ir.nir =
+               nir_shader_clone(NULL, src->shaders[i]->state.shader.cso.ir.nir);
          }
       } else {
          dst->shaders[i] = NULL;
@@ -983,6 +926,8 @@ dd_copy_draw_state(struct dd_draw_state *dst, struct dd_draw_state *src)
    dst->stencil_ref = src->stencil_ref;
    dst->sample_mask = src->sample_mask;
    dst->min_samples = src->min_samples;
+   dst->sample_coverage = src->sample_coverage;
+   dst->sample_coverage_invert = src->sample_coverage_invert;
    dst->clip_state = src->clip_state;
    util_copy_framebuffer_state(&dst->framebuffer_state, &src->framebuffer_state);
    memcpy(dst->scissors, src->scissors, sizeof(src->scissors));

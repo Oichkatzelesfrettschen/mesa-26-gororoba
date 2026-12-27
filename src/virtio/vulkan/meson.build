@@ -24,24 +24,40 @@ vn_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'vn',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg,
   ],
 )
 
 icd_file_name = libname_prefix + 'vulkan_virtio.' + libname_suffix
 
+icd_command = [
+  prog_python, '@INPUT0@',
+  '--api-version', '1.4', '--xml', '@INPUT1@',
+  '--sizeof-pointer', sizeof_pointer,
+  '--icd-lib-path', vulkan_icd_lib_path,
+  '--icd-filename', icd_file_name,
+  '--out', '@OUTPUT@',
+]
+
+icd_dev_command = [
+  prog_python, '@INPUT0@',
+  '--api-version', '1.4', '--xml', '@INPUT1@',
+  '--sizeof-pointer', sizeof_pointer,
+  '--icd-lib-path', meson.current_build_dir(),
+  '--icd-filename', icd_file_name,
+  '--out', '@OUTPUT@',
+]
+
+if host_machine.system() == 'windows'
+  icd_command += '--use-backslash'
+  icd_dev_command += '--use-backslash'
+endif
+
 virtio_icd = custom_target(
   'virtio_icd',
   input : [vk_icd_gen, vk_api_xml],
   output : 'virtio_icd.' + vulkan_manifest_suffix,
-  command : [
-    prog_python, '@INPUT0@',
-    '--api-version', '1.4', '--xml', '@INPUT1@',
-    '--sizeof-pointer', sizeof_pointer,
-    '--icd-lib-path', vulkan_icd_lib_path,
-    '--icd-filename', icd_file_name,
-    '--out', '@OUTPUT@',
-  ],
+  command : icd_command,
   build_by_default : true,
   install_dir : with_vulkan_icd_dir,
   install_tag : 'runtime',
@@ -53,14 +69,7 @@ _dev_icd = custom_target(
   'virtio_devenv_icd',
   input : [vk_icd_gen, vk_api_xml],
   output : _dev_icdname,
-  command : [
-    prog_python, '@INPUT0@',
-    '--api-version', '1.4', '--xml', '@INPUT1@',
-    '--sizeof-pointer', sizeof_pointer,
-    '--icd-lib-path', meson.current_build_dir(),
-    '--icd-filename', icd_file_name,
-    '--out', '@OUTPUT@',
-  ],
+  command : icd_dev_command,
   build_by_default : true,
 )
 
@@ -89,6 +98,7 @@ libvn_files = files(
   'vn_ring.c',
   'vn_renderer_internal.c',
   'vn_renderer_util.c',
+  'vn_sync.c',
 )
 
 vn_incs = [
@@ -99,6 +109,7 @@ vn_incs = [
 
 vn_deps = [
   dep_thread,
+  dep_venus_protocol,
   idep_mesautil,
   idep_vulkan_util,
   idep_vulkan_lite_runtime,
@@ -110,6 +121,7 @@ vn_c_args = [
   no_override_init_args,
   soong_compat_c_args,
 ] + cc.get_supported_arguments([
+  '-Werror=gnu-pointer-arith',
   '-Werror=switch',
 ])
 

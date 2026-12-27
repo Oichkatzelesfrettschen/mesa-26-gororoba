@@ -12,6 +12,10 @@
 extern "C" {
 #endif
 
+/* Minimum required DRM version (Linux kernel 6.11.2+). */
+#define AC_AMDGPU_DRM_MAJOR 3
+#define AC_AMDGPU_DRM_MINOR 59
+
 struct radeon_info;
 
 enum radeon_family
@@ -26,6 +30,14 @@ enum radeon_family
    CHIP_RS400,
    CHIP_RC410,
    CHIP_RS480,
+   /* Silicon identity alias: CHIP_RS485M names the specific RS485M mobile
+    * IGP silicon (Dell Vostro 1000, PCI 1002:5974, subsystem 1028:022a) within
+    * the RS480 family. Because Linux kernel DRM UAPI (RADEON_INFO_DEVICE_ID)
+    * and driver dispatch evaluate the family as CHIP_RS480, CHIP_RS485M
+    * aliases CHIP_RS480 for binary, switch-case, and ioctl compatibility
+    * while providing an explicit named silicon identity.
+    */
+#define CHIP_RS485M CHIP_RS480
    /* R4xx-based cores. (GFX2) */
    CHIP_R420,
    CHIP_R423,
@@ -130,10 +142,12 @@ enum radeon_family
    CHIP_GFX1156,
    /* GFX11.7 */
    CHIP_GFX1170,
+   CHIP_GFX1171,
    /* GFX12 (RDNA 4) */
    CHIP_GFX1200,        /* Radeon 9060 */
    CHIP_GFX1201,        /* Radeon 9070 */
    CHIP_GFX1210,
+   CHIP_GFX1310,
    CHIP_LAST,
 };
 
@@ -158,6 +172,7 @@ enum amd_gfx_level
    GFX11_7,
    GFX12,
    GFX12_1,
+   GFX13,
 
    NUM_GFX_VERSIONS,
 };
@@ -224,6 +239,7 @@ enum vcn_version{
 
    VCN_5_0_0,
    VCN_5_0_1,
+   VCN_5_0_2,
    VCN_5_3_0,
 };
 

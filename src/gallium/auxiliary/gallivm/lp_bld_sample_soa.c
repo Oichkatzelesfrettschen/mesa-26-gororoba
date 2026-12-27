@@ -2252,6 +2252,21 @@ lp_build_sample_aniso(struct lp_build_sample_context *bld,
 
    LLVMValueRef dudk = lp_build_select(coord_bld, sample_along_x, dudx, dudy);
    LLVMValueRef dvdk = lp_build_select(coord_bld, sample_along_x, dvdx, dvdy);
+   if (lp_elliptical_aniso) {
+      /* Full tap vector along the true major axis of the footprint
+       * ellipse.
+       */
+      dudk = aniso_values->step_s;
+      dvdk = aniso_values->step_t;
+      if (bld->lodf_bld.type.length != coord_bld->type.length) {
+         dudk = lp_build_unpack_broadcast_aos_scalars(bld->gallivm,
+                                                      bld->lodf_bld.type,
+                                                      coord_bld->type, dudk);
+         dvdk = lp_build_unpack_broadcast_aos_scalars(bld->gallivm,
+                                                      bld->lodf_bld.type,
+                                                      coord_bld->type, dvdk);
+      }
+   }
 
    LLVMValueRef accumulator[4] = {
       lp_build_alloca(gallivm, bld->texel_bld.vec_type, "r"),
@@ -2290,8 +2305,20 @@ lp_build_sample_aniso(struct lp_build_sample_context *bld,
       k = lp_build_broadcast_scalar(int_coord_bld, k);
 
       LLVMValueRef float_k = lp_build_int_to_float(coord_bld, k);
-      float_k = lp_build_add(coord_bld, float_k, base_k);
-      float_k = lp_build_mul(coord_bld, float_k, rcp_N_plus_one);
+      if (lp_elliptical_aniso) {
+         /* N taps spread evenly over the whole footprint:
+          * (k + 0.5) / N - 0.5
+          */
+         LLVMValueRef half_c =
+            lp_build_const_vec(gallivm, coord_bld->type, 0.5);
+         float_k = lp_build_mul(coord_bld,
+                                lp_build_add(coord_bld, float_k, half_c),
+                                rcp_N);
+         float_k = lp_build_sub(coord_bld, float_k, half_c);
+      } else {
+         float_k = lp_build_add(coord_bld, float_k, base_k);
+         float_k = lp_build_mul(coord_bld, float_k, rcp_N_plus_one);
+      }
 
       LLVMValueRef u_offset = lp_build_mul(coord_bld, float_k, dudk);
       LLVMValueRef v_offset = lp_build_mul(coord_bld, float_k, dvdk);
@@ -4793,6 +4820,48 @@ lp_build_img_op_no_format(struct gallivm_state *gallivm,
 }
 
 
+/**
+ * Return the bound image's layout with the channel types of the shader's
+ * format qualifier if the two differ in pure integer-ness.
+ */
+static const struct util_format_description *
+lp_img_access_format_desc(const struct util_format_description *format_desc,
+                          enum pipe_format qualifier,
+                          struct util_format_description *tmp)
+{
+   if (qualifier == PIPE_FORMAT_NONE ||
+       format_desc->layout != UTIL_FORMAT_LAYOUT_PLAIN)
+      return format_desc;
+
+   const struct util_format_description *qual_desc =
+      util_format_description(qualifier);
+   if (!qual_desc || qual_desc->block.bits != format_desc->block.bits ||
+       util_format_is_pure_integer(qualifier) ==
+       util_format_is_pure_integer(format_desc->format))
+      return format_desc;
+
+   const struct util_format_channel_description *qual_chan =
+      &qual_desc->channel[util_format_get_first_non_void_channel(qualifier)];
+
+   *tmp = *format_desc;
+   for (unsigned i = 0; i < format_desc->nr_channels; i++) {
+      if (tmp->channel[i].type == UTIL_FORMAT_TYPE_VOID)
+         continue;
+
+      /* Bail out if a channel can't hold the qualifier's type. */
+      if (qual_chan->type == UTIL_FORMAT_TYPE_FLOAT &&
+          tmp->channel[i].size != 16 && tmp->channel[i].size != 32)
+         return format_desc;
+
+      tmp->channel[i].type = qual_chan->type;
+      tmp->channel[i].normalized = qual_chan->normalized;
+      tmp->channel[i].pure_integer = qual_chan->pure_integer;
+   }
+
+   return tmp;
+}
+
+
 void
 lp_build_img_op_soa(const struct lp_static_texture_state *static_texture_state,
                     struct lp_sampler_dynamic_state *dynamic_state,
@@ -4803,8 +4872,10 @@ lp_build_img_op_soa(const struct lp_static_texture_state *static_texture_state,
 {
    const enum pipe_texture_target target = params->target;
    const unsigned dims = texture_dims(target);
+   struct util_format_description access_desc;
    const struct util_format_description *format_desc =
-      util_format_description(static_texture_state->format);
+      lp_img_access_format_desc(util_format_description(static_texture_state->format),
+                                params->format, &access_desc);
    const struct util_format_description *res_format_desc =
       util_format_description(static_texture_state->res_format);
    LLVMValueRef x = params->coords[0], y = params->coords[1],

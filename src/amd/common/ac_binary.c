@@ -16,63 +16,89 @@
 #define SPILLED_VGPRS 0x8
 
 /* Parse configuration data in .AMDGPU.config section format. */
-void ac_parse_shader_binary_config(const char *data, size_t nbytes, unsigned wave_size,
-                                   const struct ac_compiler_info *compiler_info,
-                                   struct ac_shader_config *conf)
+void ac_parse_llvm_binary_config(const char *data, size_t nbytes, unsigned wave_size,
+                                 const struct ac_compiler_info *compiler_info,
+                                 struct ac_shader_config *conf)
 {
+   unsigned lds_granularity = compiler_info->gfx_level >= GFX7 ? 512 : 256;
+   unsigned ps_lds_granularity = compiler_info->gfx_level >= GFX11 ? 1024 : lds_granularity;
+
    for (size_t i = 0; i < nbytes; i += 8) {
       unsigned reg = util_le32_to_cpu(*(uint32_t *)(data + i));
       unsigned value = util_le32_to_cpu(*(uint32_t *)(data + i + 4));
+
       switch (reg) {
       case R_00B028_SPI_SHADER_PGM_RSRC1_PS:
       case R_00B128_SPI_SHADER_PGM_RSRC1_VS:
       case R_00B228_SPI_SHADER_PGM_RSRC1_GS:
       case R_00B848_COMPUTE_PGM_RSRC1:
-      case R_00B428_SPI_SHADER_PGM_RSRC1_HS:
-         if (wave_size == 32 || compiler_info->wave64_vgpr_alloc_granularity == 8)
-            conf->num_vgprs = MAX2(conf->num_vgprs, (G_00B028_VGPRS(value) + 1) * 8);
-         else
-            conf->num_vgprs = MAX2(conf->num_vgprs, (G_00B028_VGPRS(value) + 1) * 4);
+      case R_00B428_SPI_SHADER_PGM_RSRC1_HS: {
+         unsigned vgprs_field = compiler_info->gfx_level >= GFX13
+                                   ? G_00B028_VGPRS_GFX13(value)
+                                   : G_00B028_VGPRS_GFX6(value);
+
+         conf->num_vgprs = MAX2(conf->num_vgprs,
+                                (vgprs_field + 1) *
+                                compiler_info->wave64_vgpr_encode_granularity *
+                                (wave_size == 32 ? 2 : 1));
 
          conf->num_sgprs = MAX2(conf->num_sgprs, (G_00B028_SGPRS(value) + 1) * 8);
-         /* TODO: LLVM doesn't set FLOAT_MODE for non-compute shaders */
+         /* TODO: LLVM doesn't set FLOAT_MODE or MEM_ORDERED for non-compute shaders,
+          * and sets MEM_ORDERED on GFX12+.
+          */
+         bool has_mem_ordered =
+            compiler_info->gfx_level >= GFX10 && compiler_info->gfx_level < GFX12;
          conf->float_mode = G_00B028_FLOAT_MODE(value);
+         conf->mem_ordered = (reg != R_00B848_COMPUTE_PGM_RSRC1 ||
+                              G_00B848_MEM_ORDERED(value)) &&
+                             has_mem_ordered;
          conf->rsrc1 = value;
          break;
+      }
       case R_00B02C_SPI_SHADER_PGM_RSRC2_PS:
+         conf->lds_size = MAX2(conf->lds_size, G_00B02C_EXTRA_LDS_SIZE(value) * ps_lds_granularity);
          /* TODO: LLVM doesn't set SHARED_VGPR_CNT for all shader types */
-         conf->num_shared_vgprs = G_00B02C_SHARED_VGPR_CNT(value);
+         if (compiler_info->gfx_level < GFX13)
+            conf->num_shared_vgprs = G_00B02C_SHARED_VGPR_CNT(value);
          conf->rsrc2 = value;
          break;
       case R_00B12C_SPI_SHADER_PGM_RSRC2_VS:
-         conf->num_shared_vgprs = G_00B12C_SHARED_VGPR_CNT(value);
+         if (compiler_info->gfx_level < GFX13)
+            conf->num_shared_vgprs = G_00B12C_SHARED_VGPR_CNT(value);
          conf->rsrc2 = value;
          break;
       case R_00B22C_SPI_SHADER_PGM_RSRC2_GS:
-         conf->num_shared_vgprs = G_00B22C_SHARED_VGPR_CNT(value);
+         if (compiler_info->gfx_level < GFX13)
+            conf->num_shared_vgprs = G_00B22C_SHARED_VGPR_CNT(value);
          conf->rsrc2 = value;
          break;
       case R_00B42C_SPI_SHADER_PGM_RSRC2_HS:
-         conf->num_shared_vgprs = G_00B42C_SHARED_VGPR_CNT(value);
+         if (compiler_info->gfx_level < GFX13)
+            conf->num_shared_vgprs = G_00B42C_SHARED_VGPR_CNT(value);
          conf->rsrc2 = value;
          break;
       case R_00B84C_COMPUTE_PGM_RSRC2:
+         conf->lds_size = MAX2(conf->lds_size, G_00B84C_LDS_SIZE(value) * lds_granularity);
          conf->rsrc2 = value;
          break;
-      case R_00B8A0_COMPUTE_PGM_RSRC3:
-         conf->num_shared_vgprs = G_00B8A0_SHARED_VGPR_CNT(value);
+      case R_00B8B4_COMPUTE_PGM_RSRC3: /* gfx940 */
+      case R_00B8A0_COMPUTE_PGM_RSRC3: /* gfx10-gfx12 */
+      case R_00B88C_COMPUTE_PGM_RSRC3: /* gfx13+ */
+         if (compiler_info->gfx_level < GFX13)
+            conf->num_shared_vgprs = G_00B8A0_SHARED_VGPR_CNT(value);
          conf->rsrc3 = value;
          break;
-      case R_02865C_SPI_PS_INPUT_ENA:
-      case R_0286CC_SPI_PS_INPUT_ENA:
+      case R_0286CC_SPI_PS_INPUT_ENA: /* gfx6-11.5 */
+      case R_02865C_SPI_PS_INPUT_ENA: /* gfx12+ */
          conf->spi_ps_input_ena = value;
          break;
-      case R_028660_SPI_PS_INPUT_ADDR:
-      case R_0286D0_SPI_PS_INPUT_ADDR:
+      case R_0286D0_SPI_PS_INPUT_ADDR: /* gfx6-11.5 */
+      case R_028660_SPI_PS_INPUT_ADDR: /* gfx12+ */
          conf->spi_ps_input_addr = value;
          break;
       case R_0286E8_SPI_TMPRING_SIZE:
-      case R_00B860_COMPUTE_TMPRING_SIZE:
+      case R_00B860_COMPUTE_TMPRING_SIZE: /* gfx6-12 */
+      case R_00B858_COMPUTE_TMPRING_SIZE: /* gfx13+ */
          if (compiler_info->gfx_level >= GFX11)
             conf->scratch_bytes_per_wave = G_00B860_WAVESIZE(value) * 256;
          else
@@ -100,17 +126,6 @@ void ac_parse_shader_binary_config(const char *data, size_t nbytes, unsigned wav
 
    if (!conf->spi_ps_input_addr)
       conf->spi_ps_input_addr = conf->spi_ps_input_ena;
-
-   /* Enable 64-bit and 16-bit denormals, because there is no performance
-    * cost.
-    *
-    * Don't enable denormals for 32-bit floats, because:
-    * - denormals disable output modifiers
-    * - denormals break v_mad_f32
-    * - GFX6 & GFX7 would be very slow
-    */
-   conf->float_mode &= ~V_00B028_FP_32_DENORMS;
-   conf->float_mode |= V_00B028_FP_16_64_DENORMS;
 }
 
 unsigned ac_align_shader_binary_for_prefetch(enum amd_gfx_level gfx_level,

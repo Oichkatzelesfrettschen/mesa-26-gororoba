@@ -20,7 +20,6 @@
 #ifdef GLX_USE_APPLEGL
 #include "apple/apple_glx_context.h"
 #include "apple/apple_glx.h"
-#include "util/u_debug.h"
 #else
 #ifndef GLX_USE_WINDOWSGL
 #include <X11/extensions/xf86vmode.h>
@@ -233,6 +232,8 @@ Bool
 glx_context_init(struct glx_context *gc,
        struct glx_screen *psc, struct glx_config *config)
 {
+   gc->in_display_list = false;
+
    gc->majorOpcode = __glXSetupForCommand(psc->display->dpy);
    if (!gc->majorOpcode)
       return False;
@@ -246,6 +247,31 @@ glx_context_init(struct glx_context *gc,
       gc->renderType = GLX_DONT_CARE;
 
    return True;
+}
+
+void
+glx_display_add_context(struct glx_context *gc)
+{
+   struct glx_display *priv = gc->psc->display;
+
+   simple_mtx_lock(&priv->contexts_lock);
+   list_addtail(&gc->link, &priv->contexts);
+   gc->in_display_list = true;
+   simple_mtx_unlock(&priv->contexts_lock);
+}
+
+void
+glx_display_remove_context(struct glx_context *gc)
+{
+   /* never added, or left behind by a closed display */
+   if (!gc->in_display_list)
+      return;
+
+   struct glx_display *priv = gc->psc->display;
+
+   simple_mtx_lock(&priv->contexts_lock);
+   list_del(&gc->link);
+   simple_mtx_unlock(&priv->contexts_lock);
 }
 
 /**
@@ -382,10 +408,11 @@ CreateContext(Display *dpy, int generic_id, struct glx_config *config,
 
       if (error != False || isDirect != gc->isDirect) {
          gc->vtable->destroy(gc);
-         gc = NULL;
+         return NULL;
       }
    }
 
+   glx_display_add_context(gc);
    return (GLXContext) gc;
 }
 
@@ -610,12 +637,6 @@ __glXCopyContext(Display *dpy, struct glx_context *source,
    if (!opcode) {
       return;
    }
-
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
-   if (gc->isDirect) {
-      /* NOT_DONE: This does not work yet */
-   }
-#endif
 
    /*
     ** If the source is the current context, send its tag so that the context
@@ -1126,12 +1147,6 @@ glXChooseVisual(Display * dpy, int screen, int *attribList)
       }
    }
 
-#ifdef GLX_USE_APPLEGL
-   if(visualList && debug_get_bool_option("LIBGL_DUMP_VISUALID", false)) {
-      printf("visualid 0x%lx\n", visualList[0].visualid);
-   }
-#endif
-
    return visualList;
 }
 
@@ -1153,8 +1168,12 @@ glXQueryExtensionsString(Display * dpy, int screen)
             __glXQueryServerString(dpy, screen, GLX_EXTENSIONS);
       }
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
-      is_direct_capable = (psc->display->driver != 0);
+#if defined(GLX_DIRECT_RENDERING)
+      /* AppleGL does not populate direct_support; it relies on server and
+       * force-enabled extensions instead.
+       */
+      is_direct_capable = (psc->display->driver != GLX_DRIVER_NONE &&
+                           psc->display->driver != GLX_DRIVER_APPLEGL);
 #endif
       __glXCalculateUsableExtensions(psc, is_direct_capable);
    }
@@ -1229,7 +1248,6 @@ _GLX_PUBLIC
 GLX_ALIAS(Display *, glXGetCurrentDisplayEXT, (void), (),
           glXGetCurrentDisplay)
 
-#ifndef GLX_USE_APPLEGL
 _GLX_PUBLIC GLXContext
 glXImportContextEXT(Display *dpy, GLXContextID contextID)
 {
@@ -1331,11 +1349,10 @@ glXImportContextEXT(Display *dpy, GLXContextID contextID)
    ctx->xid = contextID;
    ctx->imported = GL_TRUE;
    ctx->share_xid = share;
+   glx_display_add_context(ctx);
 
    return (GLXContext) ctx;
 }
-
-#endif
 
 _GLX_PUBLIC int
 glXQueryContext(Display * dpy, GLXContext ctx_user, int attribute, int *value)
@@ -1771,10 +1788,15 @@ GLX_ALIAS(int, glXGetFBConfigAttribSGIX,
           (Display * dpy, GLXFBConfigSGIX config, int attribute, int *value),
           (dpy, config, attribute, value), glXGetFBConfigAttrib)
 
-_GLX_PUBLIC GLX_ALIAS(GLXFBConfigSGIX *, glXChooseFBConfigSGIX,
-                 (Display * dpy, int screen, int *attrib_list,
-                  int *nelements), (dpy, screen, attrib_list, nelements),
-                 glXChooseFBConfig)
+/* The SGIX prototype takes a non-const attribute list, so an alias to
+ * glXChooseFBConfig would join two function types.
+ */
+_GLX_PUBLIC GLXFBConfigSGIX *
+glXChooseFBConfigSGIX(Display *dpy, int screen, int *attrib_list,
+                      int *nelements)
+{
+   return glXChooseFBConfig(dpy, screen, attrib_list, nelements);
+}
 
 _GLX_PUBLIC GLX_ALIAS(XVisualInfo *, glXGetVisualFromFBConfigSGIX,
                  (Display * dpy, GLXFBConfigSGIX config),
@@ -2276,10 +2298,21 @@ static const struct name_address_pair GLX_functions[] = {
    /*** GLX 1.4 ***/
    GLX_FUNCTION2(glXGetProcAddress, glXGetProcAddressARB),
 
-#ifndef GLX_USE_APPLEGL
+   /* Both the DRI and AppleGL back ends implement swap control, so these
+    * are unconditional; the AppleGL versions sit in
+    * apple/apple_glx_swap_interval.c.
+    */
    /*** GLX_SGI_swap_control ***/
    GLX_FUNCTION(glXSwapIntervalSGI),
 
+   /*** GLX_MESA_swap_control ***/
+   GLX_FUNCTION(glXSwapIntervalMESA),
+   GLX_FUNCTION(glXGetSwapIntervalMESA),
+
+   /*** GLX_EXT_swap_control ***/
+   GLX_FUNCTION(glXSwapIntervalEXT),
+
+#ifndef GLX_USE_APPLEGL
    /*** GLX_SGI_video_sync ***/
    GLX_FUNCTION(glXGetVideoSyncSGI),
    GLX_FUNCTION(glXWaitVideoSyncSGI),
@@ -2305,10 +2338,6 @@ static const struct name_address_pair GLX_functions[] = {
    /*** GLX_MESA_copy_sub_buffer ***/
    GLX_FUNCTION(glXCopySubBufferMESA),
 
-   /*** GLX_MESA_swap_control ***/
-   GLX_FUNCTION(glXSwapIntervalMESA),
-   GLX_FUNCTION(glXGetSwapIntervalMESA),
-
    /*** GLX_OML_sync_control ***/
    GLX_FUNCTION(glXWaitForSbcOML),
    GLX_FUNCTION(glXWaitForMscOML),
@@ -2319,12 +2348,9 @@ static const struct name_address_pair GLX_functions[] = {
    /*** GLX_EXT_texture_from_pixmap ***/
    GLX_FUNCTION(glXBindTexImageEXT),
    GLX_FUNCTION(glXReleaseTexImageEXT),
-
-   /*** GLX_EXT_swap_control ***/
-   GLX_FUNCTION(glXSwapIntervalEXT),
 #endif
 
-#if defined(GLX_DIRECT_RENDERING) && defined(GLX_USE_DRM)
+#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
    /*** DRI configuration ***/
    GLX_FUNCTION(glXGetScreenDriver),
    GLX_FUNCTION(glXGetDriverConfig),
@@ -2340,7 +2366,7 @@ static const struct name_address_pair GLX_functions[] = {
    GLX_FUNCTION(glXQueryCurrentRendererStringMESA),
 
    /*** GLX_MESA_gl_interop ***/
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
+#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
    GLX_FUNCTION2(glXGLInteropQueryDeviceInfoMESA, MesaGLInteropGLXQueryDeviceInfo),
    GLX_FUNCTION2(glXGLInteropExportObjectMESA, MesaGLInteropGLXExportObject),
    GLX_FUNCTION2(glXGLInteropFlushObjectsMESA, MesaGLInteropGLXFlushObjects),
@@ -2400,7 +2426,7 @@ GLX_ALIAS(__GLXextFuncPtr, glXGetProcAddress,
           (const GLubyte * procName),
           (procName), glXGetProcAddressARB)
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
+#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
 
 PUBLIC int
 MesaGLInteropGLXQueryDeviceInfo(Display *dpy, GLXContext context,
@@ -2411,7 +2437,7 @@ MesaGLInteropGLXQueryDeviceInfo(Display *dpy, GLXContext context,
 
    __glXLock();
 
-   if (!gc || gc->xid == None || !gc->isDirect) {
+   if (!gc || gc->xid == None || !gc->isDirect || !gc->psc->frontend_screen) {
       __glXUnlock();
       return MESA_GLINTEROP_INVALID_CONTEXT;
    }
@@ -2431,7 +2457,7 @@ MesaGLInteropGLXExportObject(Display *dpy, GLXContext context,
 
    __glXLock();
 
-   if (!gc || gc->xid == None || !gc->isDirect) {
+   if (!gc || gc->xid == None || !gc->isDirect || !gc->psc->frontend_screen) {
       __glXUnlock();
       return MESA_GLINTEROP_INVALID_CONTEXT;
    }
@@ -2452,7 +2478,7 @@ MesaGLInteropGLXFlushObjects(Display *dpy, GLXContext context,
 
    __glXLock();
 
-   if (!gc || gc->xid == None || !gc->isDirect) {
+   if (!gc || gc->xid == None || !gc->isDirect || !gc->psc->frontend_screen) {
       __glXUnlock();
       return MESA_GLINTEROP_INVALID_CONTEXT;
    }
@@ -2462,4 +2488,4 @@ MesaGLInteropGLXFlushObjects(Display *dpy, GLXContext context,
    return ret;
 }
 
-#endif /* defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) */
+#endif /* defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL) */

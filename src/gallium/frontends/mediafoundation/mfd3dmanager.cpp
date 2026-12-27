@@ -20,8 +20,6 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
-#pragma once
-
 #include "mfd3dmanager.h"
 #include <algorithm>
 #include <iterator>
@@ -61,36 +59,12 @@ CMFD3DManager::Shutdown( bool bReleaseDeviceManager )
 {
    HRESULT hr = S_OK;
 
-   m_spDevice = nullptr;
-   m_spVideoDevice = nullptr;
-   m_spDevice11 = nullptr;
-   m_spStagingQueue = nullptr;
+   m_spDevice.Reset();
+   m_spVideoDevice.Reset();
+   m_spDevice11.Reset();
+   m_spStagingQueue.Reset();
 
-   if( m_spVideoSampleAllocator )
-   {
-      m_spVideoSampleAllocator->UninitializeSampleAllocator();
-      m_spVideoSampleAllocator = nullptr;
-   }
-
-   if( m_spSatdStatsBufferPool )
-   {
-      m_spSatdStatsBufferPool.Reset();
-   }
-
-   if( m_spBitsUsedStatsBufferPool )
-   {
-      m_spBitsUsedStatsBufferPool.Reset();
-   }
-
-   if( m_spQPMapStatsBufferPool )
-   {
-      m_spQPMapStatsBufferPool.Reset();
-   }
-
-   if( m_spReconstructedPictureBufferPool )
-   {
-      m_spReconstructedPictureBufferPool.Reset();
-   }
+   ReleaseAllocators();
 
    // Release scheduler registrations before closing the device handle
    m_ContextPriorityMgr.m_registeredQueues.clear();
@@ -105,7 +79,7 @@ CMFD3DManager::Shutdown( bool bReleaseDeviceManager )
          m_hDevice = NULL;
       }
       if( bReleaseDeviceManager )
-         m_spDeviceManager = nullptr;
+         m_spDeviceManager.Reset();
    }
 
    if( m_pPipeContext )
@@ -136,6 +110,40 @@ CMFD3DManager::Shutdown( bool bReleaseDeviceManager )
    }
 
    return hr;
+}
+
+void CMFD3DManager::ReleaseAllocators()
+{
+   if( m_spVideoSampleAllocator )
+   {
+      m_spVideoSampleAllocator->UninitializeSampleAllocator();
+      m_spVideoSampleAllocator.Reset();
+   }
+
+   if( m_spSatdStatsBufferPool )
+   {
+      m_spSatdStatsBufferPool.Reset();
+   }
+
+   if( m_spBitsUsedStatsBufferPool )
+   {
+      m_spBitsUsedStatsBufferPool.Reset();
+   }
+
+   if( m_spQPMapStatsBufferPool )
+   {
+      m_spQPMapStatsBufferPool.Reset();
+   }
+
+   if( m_spReconstructedPictureBufferPool )
+   {
+      m_spReconstructedPictureBufferPool.Reset();
+   }
+
+   if( m_spD3D12BitstreamMFBufferManager )
+   {
+      m_spD3D12BitstreamMFBufferManager.Reset();
+   }
 }
 
 static inline HRESULT
@@ -399,12 +407,12 @@ CMFD3DManager::xOnSetD3DManager( ULONG_PTR ulParam )
    CHECKNULL_GOTO( m_pVlScreen = vl_win32_screen_create_from_d3d12_device( m_spDevice.Get(), m_pWinsys ),
                    MF_E_DXGI_DEVICE_NOT_INITIALIZED,
                    done );
-   CHECKNULL_GOTO( m_pPipeContext = pipe_create_multimedia_context( m_pVlScreen->pscreen, false ),
+   CHECKNULL_GOTO( m_pPipeContext = pipe_create_multimedia_context( m_pVlScreen->pscreen, 0 ),
                    MF_E_DXGI_DEVICE_NOT_INITIALIZED,
                    done );
 
    m_pVlScreen->pscreen->interop_query_device_info( m_pVlScreen->pscreen,
-                                                    sizeof( d3d12_interop_device_info1 ),
+                                                    sizeof( m_ScreenInteropInfo ),
                                                     &m_ScreenInteropInfo );
    assert( m_ScreenInteropInfo.set_context_queue_priority_manager != NULL );
 

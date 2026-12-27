@@ -87,8 +87,9 @@ brw_workaround_emit_dummy_mov_mulmac(brw_shader &s)
 
       /* Issue 2 */
       else if ((!IS_MUL_CLASS(prev_inst) && !IS_MACL_CLASS(prev_inst)) &&
-               (IS_MACL_CLASS(inst) && IS_FLAT(inst, 1)) &&
-               (prev_inst->sources && phys_nr(s.devinfo, inst->src[1]) ==
+               (prev_inst->sources > 1 &&
+                IS_MACL_CLASS(inst) && IS_FLAT(inst, 1)) &&
+               (phys_nr(s.devinfo, inst->src[1]) ==
                 phys_nr(s.devinfo, prev_inst->src[1]))) {
          emit_mov = true;
       }
@@ -199,6 +200,7 @@ brw_workaround_memory_fence_before_eot(brw_shader &s)
       dummy_fence->mlen = reg_unit(s.devinfo);
       dummy_fence->ex_mlen = 0;
       dummy_fence->sfid = GEN_SFID_UGM;
+      assert(!s.key->use_efficient_64bit);
       dummy_fence->size_written = REG_SIZE * reg_unit(s.devinfo);
       dummy_fence->desc = lsc_fence_msg_desc(s.devinfo, LSC_FENCE_TILE,
                                              LSC_FLUSH_TYPE_NONE_6, false) |
@@ -267,9 +269,7 @@ brw_workaround_nomask_control_flow(brw_shader &s)
     * whether the flag register is live at any point.
     */
    foreach_block_reverse(block, s.cfg) {
-      BITSET_WORD flag_liveout = live_vars.block_data[block->num]
-                                               .flag_liveout[0];
-      STATIC_ASSERT(ARRAY_SIZE(live_vars.block_data[0].flag_liveout) == 1);
+      uint32_t flag_liveout = live_vars.block_data[block->num].flag_liveout;
 
       foreach_inst_in_block_reverse_safe(brw_inst, inst, block) {
          if (!inst->predicate && inst->exec_size >= 8)

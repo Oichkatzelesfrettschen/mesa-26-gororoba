@@ -652,6 +652,7 @@ public:
          parser->curKernel = NULL;
          break;
       case SpvOpTypePointer:
+      case SpvOpTypeUntypedPointerKHR:
          parser->parseTypePointer(ins);
          break;
       case SpvOpTypeImage:
@@ -984,6 +985,18 @@ clc_compile_to_llvm_module(LLVMContext &llvm_ctx,
    if (args->features.atomic_scope_device) {
       c->getTargetOpts().OpenCLExtensionsAsWritten.push_back("+__opencl_c_atomic_scope_device");
    }
+   if (args->features.atomic_fp32_add || args->features.atomic_fp32_minmax) {
+      // TODO: something inside clang unconditionally enables this and min_max?
+      c->getPreprocessorOpts().addMacroDef("cl_ext_float_atomics=1");
+      if (args->features.atomic_fp32_add) {
+         c->getPreprocessorOpts().addMacroDef("__opencl_c_ext_fp32_global_atomic_add=1");
+         c->getPreprocessorOpts().addMacroDef("__opencl_c_ext_fp32_local_atomic_add=1");
+      }
+      if (args->features.atomic_fp32_minmax) {
+         c->getPreprocessorOpts().addMacroDef("__opencl_c_ext_fp32_global_atomic_min_max=1");
+         c->getPreprocessorOpts().addMacroDef("__opencl_c_ext_fp32_local_atomic_min_max=1");
+      }
+   }
    if (args->features.extended_bit_ops) {
       c->getPreprocessorOpts().addMacroDef("cl_khr_extended_bit_ops=1");
    }
@@ -1176,6 +1189,7 @@ llvm_mod_to_spirv(std::unique_ptr<::llvm::Module> mod,
          "SPV_EXT_shader_atomic_float_add",
          "SPV_EXT_shader_atomic_float_min_max",
          "SPV_KHR_float_controls",
+         "SPV_INTEL_inline_assembly",
          NULL,
       };
       extensions = default_extensions;

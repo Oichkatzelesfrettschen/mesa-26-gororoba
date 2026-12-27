@@ -18,10 +18,13 @@ Both profiles build the same core API surface:
 
 Both profiles keep software rasterizers and non-r300 hardware drivers out:
 
-- `llvm = 'disabled'`
-- `draw-use-llvm = false`
 - no `swrast`, `llvmpipe`, `softpipe`, r600, radeonsi, or terakan
 - no Rusticl, D3D10 UMD, MediaFoundation, or unrelated video codecs
+
+LLVM compiles the vertex shaders of the release profile only:
+
+- release config: `llvm = 'enabled'`, `draw-use-llvm = true`
+- debug configs: `llvm = 'disabled'`, `draw-use-llvm = false`
 
 Zink is a deliberate debug-profile exception, not a shared exclusion:
 
@@ -54,14 +57,20 @@ annotations, libunwind, Perfetto CPU-side timeline hooks, standalone compiler
 tools, and the mesa overlay/device-select Vulkan layers.  The release profile
 keeps those debug-only surfaces out of the artifact.
 
-The release and debug profiles intentionally keep `llvm = 'disabled'` and
-`draw-use-llvm = false` until the no-LLVM RS485M SW-TCL baseline has a retained
-measurement.  A Vostro experiment branch named
-`r300/rs482-swtcl-draw-jit-release` demonstrated the alternate profile shape
-(`llvm = 'enabled'`, `draw-use-llvm = true`) for Gallium draw JIT throughput, but
-that branch is an after-baseline performance lane.  It is not the canonical
-release profile because draw LLVM changes the SW-TCL execution substrate being
-measured.
+RS485M (PCI `1002:5974`, subsystem `1028:022a`) has no vertex unit:
+`r300_parse_chipset()` in `src/amd/r300/common/r300_chipset.c` leaves `has_tcl`
+false for it, so the Gallium draw module runs every vertex shader on the CPU.
+The release profile compiles them with LLVM.  One glmark2 run per setting on
+that part gave these frame rates with LLVM and with `DRAW_USE_LLVM=0` on the
+same build: build 126 and 21, bump 38 and 4, shadow 60 and 15, refract 9 and 2.
+Scenes bound by fragments stay equal (effect2d 30 and 30, desktop 31 and 32).
+The raw output is in `steinmarder-r300`, bundle
+`src/re/r300/results/cachyos_vostro1000_rs482_glmark2_live_20260608T175236Z/`.
+
+The package sets no `DRAW_USE_LLVM` in its session files, so the build option
+decides.  Set `DRAW_USE_LLVM=0` for a measurement of the C interpreter, and
+name the setting beside each vertex result.  The debug profiles keep LLVM out, so gdb and
+valgrind see the interpreter.
 
 `egl-native-platform = 'surfaceless'` makes `EGL_DEFAULT_DISPLAY` use the
 surfaceless platform, the renderD128 headless path the Piglit/dEQP lane runs

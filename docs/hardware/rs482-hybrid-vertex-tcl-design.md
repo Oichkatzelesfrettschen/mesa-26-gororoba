@@ -508,7 +508,7 @@ R500 adds native `SIN`/`COS` in the alpha op (`r500_fragprog_emit.c`); on the
 R300-class RS485M fragment ALU those are not native. What the r300 screen lowers
 before emit (`r300_screen.c`): `lower_sincos` (sin/cos to a range-reduce +
 polynomial), `lower_fpow` ("POW is only in the VS", so on the fragment ALU it
-becomes `EX2(y * LG2(x))`), `lower_fsqrt` (to an `RSQ`/`RCP` form), `lower_fdph`.
+becomes `EX2(y * LG2(x))`), `lower_fsqrt` (to an `RSQ`/`RCP` form).
 
 The R2VB restage path (`r300_r2vb_restage_vs_as_fs`) only flips the NIR stage
 and does not re-run the screen-level POW lower, so a restaged or

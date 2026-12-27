@@ -121,6 +121,37 @@ static struct VADriverVTableVPP vtable_vpp =
    &vlVaQueryVideoProcPipelineCaps
 };
 
+static void
+vlVaDeviceResetCallback(void *data, enum pipe_reset_status status)
+{
+   vlVaDriver *drv = data;
+
+   assert(status != PIPE_NO_RESET);
+
+   drv->reset_status = status;
+}
+
+static struct pipe_context *
+vlVaCreatePipeContext(vlVaDriver *drv)
+{
+   unsigned flags = 0;
+
+   if (drv->vscreen->pscreen->caps.prefer_compute_for_multimedia && drv->vscreen->pscreen->caps.compute)
+      flags |= PIPE_CONTEXT_COMPUTE_ONLY;
+   if (drv->vscreen->pscreen->caps.device_reset_status_query)
+      flags |= PIPE_CONTEXT_LOSE_CONTEXT_ON_RESET;
+
+   struct pipe_context *pipe = pipe_create_multimedia_context(drv->vscreen->pscreen, flags);
+   if (pipe && pipe->set_device_reset_callback) {
+      struct pipe_device_reset_callback cb = {
+         .reset = vlVaDeviceResetCallback,
+         .data = drv,
+      };
+      pipe->set_device_reset_callback(pipe, &cb);
+   }
+   return pipe;
+}
+
 VA_PUBLIC_API VAStatus
 VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
 {
@@ -168,8 +199,6 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
 #endif
       if (!drv->vscreen)
          drv->vscreen = vl_dri3_screen_create(ctx->native_dpy, ctx->x11_screen);
-      if (!drv->vscreen)
-         drv->vscreen = vl_xlib_swrast_screen_create(ctx->native_dpy, ctx->x11_screen);
       break;
    case VA_DISPLAY_WAYLAND:
    case VA_DISPLAY_DRM:
@@ -196,7 +225,11 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
           * so don't try to override them.
           */
          bool honor_dri_prime = ctx->display_type == VA_DISPLAY_WAYLAND;
-         drv->vscreen = vl_drm_screen_create(drm_info->fd, honor_dri_prime);
+         bool use_zink = false;
+#ifdef GALLIUM_ZINK
+         use_zink = zink;
+#endif
+         drv->vscreen = vl_drm_screen_create(drm_info->fd, honor_dri_prime, use_zink);
       }
       break;
    }
@@ -213,8 +246,7 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
    if (!drv->vscreen->pscreen->get_video_param || !drv->vscreen->pscreen->is_video_format_supported)
       goto error_pipe;
 
-   bool compute_only = drv->vscreen->pscreen->caps.prefer_compute_for_multimedia;
-   drv->pipe = pipe_create_multimedia_context(drv->vscreen->pscreen, compute_only);
+   drv->pipe = vlVaCreatePipeContext(drv);
    if (!drv->pipe)
       goto error_pipe;
 
@@ -275,7 +307,7 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
 
    drv = VL_VA_DRIVER(ctx);
    mtx_lock(&drv->mutex);
-   config = handle_table_get(drv->htab, config_id);
+   config = vlVaLookupConfig(drv, config_id);
    mtx_unlock(&drv->mutex);
 
    if (!config)
@@ -313,12 +345,11 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
    if (!context)
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
 
+   context->b.type = VL_VA_OBJECT_CONTEXT;
    context->templat.profile = config->profile;
    context->templat.entrypoint = config->entrypoint;
-   context->templat.chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420;
    context->templat.width = picture_width;
    context->templat.height = picture_height;
-   context->templat.expect_chunked_decode = true;
    context->desc.base.profile = config->profile;
    context->desc.base.entry_point = config->entrypoint;
 
@@ -412,10 +443,6 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
       break;
    }
 
-   mtx_init(&context->mutex, mtx_plain);
-   context->surfaces = _mesa_set_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
-   context->buffers = _mesa_set_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
-
    mtx_lock(&drv->mutex);
    *context_id = handle_table_add(drv->htab, context);
    mtx_unlock(&drv->mutex);
@@ -432,6 +459,7 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
          *context_id = VA_INVALID_ID;
          return VA_STATUS_ERROR_ALLOCATION_FAILED;
       }
+      pipe_reference_init(&context->decoder->reference, 1);
    }
 
    return VA_STATUS_SUCCESS;
@@ -451,36 +479,11 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
 
    drv = VL_VA_DRIVER(ctx);
    mtx_lock(&drv->mutex);
-   context = handle_table_get(drv->htab, context_id);
+   context = vlVaLookupContext(drv, context_id);
    if (!context) {
       mtx_unlock(&drv->mutex);
       return VA_STATUS_ERROR_INVALID_CONTEXT;
    }
-
-   mtx_lock(&context->mutex);
-
-   set_foreach(context->surfaces, entry) {
-      vlVaSurface *surf = (vlVaSurface *)entry->key;
-      assert(surf->ctx == context);
-      surf->ctx = NULL;
-      if (surf->fence && context->decoder && context->decoder->destroy_fence) {
-         context->decoder->destroy_fence(context->decoder, surf->fence);
-         surf->fence = NULL;
-      }
-   }
-   _mesa_set_destroy(context->surfaces, NULL);
-
-   set_foreach(context->buffers, entry) {
-      vlVaBuffer *buf = (vlVaBuffer *)entry->key;
-      assert(buf->ctx == context);
-      vlVaGetBufferFeedback(buf);
-      buf->ctx = NULL;
-      if (buf->fence && context->decoder && context->decoder->destroy_fence) {
-         context->decoder->destroy_fence(context->decoder, buf->fence);
-         buf->fence = NULL;
-      }
-   }
-   _mesa_set_destroy(context->buffers, NULL);
 
    bool is_encode = context->desc.base.entry_point == PIPE_VIDEO_ENTRYPOINT_ENCODE;
    switch (u_reduce_video_profile(context->desc.base.profile)) {
@@ -489,9 +492,17 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
          if (context->desc.h264enc.frame_idx)
             _mesa_hash_table_destroy(context->desc.h264enc.frame_idx, NULL);
          for (uint32_t i = 0; i < ARRAY_SIZE(context->desc.h264enc.dpb); i++) {
-            struct pipe_video_buffer *buf = context->desc.h264enc.dpb[i].buffer;
-            if (buf && !context->desc.h264enc.dpb[i].id)
-               buf->destroy(buf);
+            uint32_t id = context->desc.h264enc.dpb[i].id;
+            if (id) {
+               vlVaSurface *surf = vlVaLookupSurface(drv, id);
+               assert(surf);
+               surf->dpb_id = NULL;
+               surf->dpb_buffer = NULL;
+            } else {
+               struct pipe_video_buffer *buf = context->desc.h264enc.dpb[i].buffer;
+               if (buf)
+                  buf->destroy(buf);
+            }
          }
          util_dynarray_fini(&context->desc.h264enc.raw_headers);
       } else {
@@ -505,9 +516,17 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
          if (context->desc.h265enc.frame_idx)
             _mesa_hash_table_destroy(context->desc.h265enc.frame_idx, NULL);
          for (uint32_t i = 0; i < ARRAY_SIZE(context->desc.h265enc.dpb); i++) {
-            struct pipe_video_buffer *buf = context->desc.h265enc.dpb[i].buffer;
-            if (buf && !context->desc.h265enc.dpb[i].id)
-               buf->destroy(buf);
+            uint32_t id = context->desc.h265enc.dpb[i].id;
+            if (id) {
+               vlVaSurface *surf = vlVaLookupSurface(drv, id);
+               assert(surf);
+               surf->dpb_id = NULL;
+               surf->dpb_buffer = NULL;
+            } else {
+               struct pipe_video_buffer *buf = context->desc.h265enc.dpb[i].buffer;
+               if (buf)
+                  buf->destroy(buf);
+            }
          }
          util_dynarray_fini(&context->desc.h265enc.raw_headers);
       } else {
@@ -519,9 +538,17 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
    case PIPE_VIDEO_FORMAT_AV1:
       if (is_encode) {
          for (uint32_t i = 0; i < ARRAY_SIZE(context->desc.av1enc.dpb); i++) {
-            struct pipe_video_buffer *buf = context->desc.av1enc.dpb[i].buffer;
-            if (buf && !context->desc.av1enc.dpb[i].id)
-               buf->destroy(buf);
+            uint32_t id = context->desc.av1enc.dpb[i].id;
+            if (id) {
+               vlVaSurface *surf = vlVaLookupSurface(drv, id);
+               assert(surf);
+               surf->dpb_id = NULL;
+               surf->dpb_buffer = NULL;
+            } else {
+               struct pipe_video_buffer *buf = context->desc.av1enc.dpb[i].buffer;
+               if (buf)
+                  buf->destroy(buf);
+            }
          }
          util_dynarray_fini(&context->desc.av1enc.raw_headers);
       }
@@ -531,14 +558,11 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
       break;
    }
 
-   if (context->decoder)
-      context->decoder->destroy(context->decoder);
+   pipe_video_codec_reference(&context->decoder, NULL);
    if (context->deint) {
       vl_deint_filter_cleanup(context->deint);
       FREE(context->deint);
    }
-   mtx_unlock(&context->mutex);
-   mtx_destroy(&context->mutex);
    FREE(context->desc.base.decrypt_key);
    util_dynarray_fini(&context->bs.buffers);
    util_dynarray_fini(&context->bs.sizes);
@@ -558,10 +582,7 @@ vlVaTerminate(VADriverContextP ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
    drv = ctx->pDriverData;
-   if (drv->proc)
-      drv->proc->destroy(drv->proc);
-   if (drv->pipe2)
-      drv->pipe2->destroy(drv->pipe2);
+   pipe_video_codec_reference(&drv->proc, NULL);
    drv->pipe->destroy(drv->pipe);
    drv->vscreen->destroy(drv->vscreen);
    handle_table_destroy(drv->htab);
@@ -569,4 +590,123 @@ vlVaTerminate(VADriverContextP ctx)
    FREE(drv);
 
    return VA_STATUS_SUCCESS;
+}
+
+static inline void *
+vlVaLookupObject(vlVaDriver *drv, unsigned type, unsigned id)
+{
+   vlVaBase *b = handle_table_get(drv->htab, id);
+   if (b && b->type == type)
+      return b;
+   return NULL;
+}
+
+vlVaConfig *
+vlVaLookupConfig(vlVaDriver *drv, VAConfigID config_id)
+{
+   return vlVaLookupObject(drv, VL_VA_OBJECT_CONFIG, config_id);
+}
+
+vlVaContext *
+vlVaLookupContext(vlVaDriver *drv, VAContextID context_id)
+{
+   return vlVaLookupObject(drv, VL_VA_OBJECT_CONTEXT, context_id);
+}
+
+vlVaImage *
+vlVaLookupImage(vlVaDriver *drv, VAImageID image_id)
+{
+   return vlVaLookupObject(drv, VL_VA_OBJECT_IMAGE, image_id);
+}
+
+vlVaBuffer *
+vlVaLookupBuffer(vlVaDriver *drv, VABufferID buffer_id)
+{
+   return vlVaLookupObject(drv, VL_VA_OBJECT_BUFFER, buffer_id);
+}
+
+vlVaSurface *
+vlVaLookupSurface(vlVaDriver *drv, VASurfaceID surface_id)
+{
+   return vlVaLookupObject(drv, VL_VA_OBJECT_SURFACE, surface_id);
+}
+
+vlVaSubpicture *
+vlVaLookupSubpicture(vlVaDriver *drv, VASubpictureID subpicture_id)
+{
+   return vlVaLookupObject(drv, VL_VA_OBJECT_SUBPICTURE, subpicture_id);
+}
+
+void
+vlVaHandleDeviceReset(vlVaDriver *drv)
+{
+   /* Create new pipe context first */
+   struct pipe_context *pipe = vlVaCreatePipeContext(drv);
+   if (!pipe) {
+      /* There is nothing else to do other than abort */
+      fprintf(stderr, "Failed to create new pipe context.\n");
+      abort();
+   }
+
+   /* Destroy codecs and all codec owned objects. */
+   unsigned handle = 0;
+   while ((handle = handle_table_get_next_handle(drv->htab, handle))) {
+      vlVaSurface *surface = NULL;
+      vlVaBase *b = handle_table_get(drv->htab, handle);
+
+      if (b->type == VL_VA_OBJECT_CONTEXT) {
+         vlVaContext *context = (vlVaContext *)b;
+         context->lost = true;
+         if (context->deint) {
+            vl_deint_filter_cleanup(context->deint);
+            FREE(context->deint);
+            context->deint = NULL;
+         }
+         pipe_video_codec_reference(&context->decoder, NULL);
+      } else if (b->type == VL_VA_OBJECT_BUFFER) {
+         vlVaBuffer *buffer = (vlVaBuffer *)b;
+         if (buffer->fence) {
+            buffer->codec->destroy_fence(buffer->codec, buffer->fence);
+            buffer->fence = NULL;
+         }
+         vlVaGetBufferFeedback(buffer);
+         pipe_video_codec_reference(&buffer->codec, NULL);
+      } else if (b->type == VL_VA_OBJECT_SURFACE) {
+         surface = (vlVaSurface *)b;
+      } else if (b->type == VL_VA_OBJECT_SUBPICTURE) {
+         vlVaSubpicture *subpicture = (vlVaSubpicture *)b;
+         surface = subpicture->surf;
+      }
+
+      if (surface) {
+         if (surface->fence) {
+            surface->codec->destroy_fence(surface->codec, surface->fence);
+            surface->fence = NULL;
+         }
+         if (surface->dpb_buffer) {
+            if (*surface->dpb_buffer) {
+               (*surface->dpb_buffer)->destroy(*surface->dpb_buffer);
+               *surface->dpb_buffer = NULL;
+            }
+            surface->dpb_buffer = NULL;
+            surface->buffer = NULL;
+         }
+         if (surface->buffer) {
+            if (surface->buffer->update_context) {
+               surface->buffer->update_context(surface->buffer, pipe);
+            } else {
+               surface->buffer->destroy(surface->buffer);
+               surface->buffer = NULL;
+            }
+         }
+         pipe_video_codec_reference(&surface->codec, NULL);
+      }
+   }
+   pipe_video_codec_reference(&drv->proc, NULL);
+
+   /* Switch to new pipe context */
+   drv->pipe->destroy(drv->pipe);
+   drv->pipe = pipe;
+
+   drv->reset_status = PIPE_NO_RESET;
 }

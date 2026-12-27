@@ -29,12 +29,11 @@
 #include "util/u_memory.h"
 #include "util/u_bitmask.h"
 #include "util/u_debug.h"
-#include "util/u_pstipple.h"
 
 #include "svga_context.h"
 #include "svga_debug.h"
-#include "svga_link.h"
 #include "svga_shader.h"
+#include "svga_link.h"
 #include "svga_tgsi.h"
 
 #include "VGPU10ShaderTokens.h"
@@ -182,6 +181,7 @@ struct svga_shader_emitter_v10
    char *ptr;
 
    /* Information about the shader and state (does not change) */
+   struct svga_shader shader;
    struct svga_compile_key key;
    struct tgsi_shader_info info;
    unsigned unit;
@@ -232,6 +232,8 @@ struct svga_shader_emitter_v10
     * The size should probably always match with that of svga_state.constbufs.
     */
    unsigned num_shader_consts[SVGA_MAX_CONST_BUFS];
+
+   struct svga_shader_const_offset const_offsets;
 
    /* Raw constant buffers */
    unsigned raw_buf_srv_start_index;  /* starting srv index for raw buffers */
@@ -326,9 +328,6 @@ struct svga_shader_emitter_v10
       /* front-face */
       unsigned face_input_index; /**< real fragment shader face reg (bool) */
       unsigned face_tmp_index;   /**< temp face reg converted to -1 / +1 */
-
-      unsigned pstipple_sampler_unit;
-      unsigned pstipple_sampler_state_index;
 
       unsigned fragcoord_input_index;  /**< real fragment position input reg */
       unsigned fragcoord_tmp_index;    /**< 1/w modified position temp reg */
@@ -911,8 +910,6 @@ translate_opcode(enum tgsi_opcode opcode)
       return VGPU10_OPCODE_OR;
    case TGSI_OPCODE_XOR:
       return VGPU10_OPCODE_XOR;
-   case TGSI_OPCODE_CONT:
-      return VGPU10_OPCODE_CONTINUE;
    case TGSI_OPCODE_EMIT:
       return VGPU10_OPCODE_EMIT;
    case TGSI_OPCODE_ENDPRIM:
@@ -1048,19 +1045,6 @@ translate_opcode(enum tgsi_opcode opcode)
    case TGSI_OPCODE_U2D:
       return VGPU10_OPCODE_UTOD;
 
-   case TGSI_OPCODE_SAMPLE_POS:
-      /* Note: we never actually get this opcode because there's no GLSL
-       * function to query multisample resource sample positions.  There's
-       * only the TGSI_SEMANTIC_SAMPLEPOS system value which contains the
-       * position of the current sample in the render target.
-       */
-      FALLTHROUGH;
-   case TGSI_OPCODE_SAMPLE_INFO:
-      /* NOTE: we never actually get this opcode because the GLSL compiler
-       * implements the gl_NumSamples variable with a simple constant in the
-       * constant buffer.
-       */
-      FALLTHROUGH;
    default:
       assert(!"Unexpected TGSI opcode in translate_opcode()");
       return VGPU10_OPCODE_NOP;
@@ -3113,6 +3097,10 @@ emit_vgpu10_property(struct svga_shader_emitter_v10 *emit,
       emit->fs.forceEarlyDepthStencil = true;
       break;
 
+   case TGSI_PROPERTY_VS_WINDOW_SPACE_POSITION:
+      assert(prop->u[0].Data == 0);
+      break;
+
    default:
       debug_printf("Unexpected TGSI property %s\n",
                    tgsi_property_names[prop->Property.PropertyName]);
@@ -3237,11 +3225,6 @@ alloc_common_immediates(struct svga_shader_emitter_v10 *emit)
 
    emit->common_immediate_pos[n++] =
       alloc_immediate_float4(emit, 0.0f, 1.0f, 0.5f, -1.0f);
-
-   if (emit->info.opcode_count[TGSI_OPCODE_LIT] > 0) {
-      emit->common_immediate_pos[n++] =
-         alloc_immediate_float4(emit, 128.0f, -128.0f, 0.0f, 0.0f);
-   }
 
    emit->common_immediate_pos[n++] =
       alloc_immediate_int4(emit, 0, 1, 2, -1);
@@ -5968,6 +5951,7 @@ emit_constant_declaration(struct svga_shader_emitter_v10 *emit)
     * Emit declaration for constant buffer [0].  We also allocate
     * room for the extra constants here.
     */
+   unsigned extra_consts_index = emit->num_shader_consts[0];
    total_consts = emit->num_shader_consts[0];
 
    /* Now, allocate constant slots for the "extra" constants.
@@ -5976,18 +5960,29 @@ emit_constant_declaration(struct svga_shader_emitter_v10 *emit)
     * in svga_state_constants.c
     */
 
+   if (emit->unit == MESA_SHADER_GEOMETRY) {
+      if (emit->key.gs.wide_point)
+         extra_consts_index--;
+   }
+
    /* Vertex position scale/translation */
    if (emit->vposition.need_prescale) {
       emit->vposition.prescale_cbuf_index = total_consts;
       total_consts += (2 * emit->vposition.num_prescale);
+      assert(emit->vposition.prescale_cbuf_index ==
+             (extra_consts_index + emit->const_offsets.prescale));
    }
 
    if (emit->unit == MESA_SHADER_VERTEX) {
       if (emit->key.vs.undo_viewport) {
          emit->vs.viewport_index = total_consts++;
+         assert(emit->vs.viewport_index ==
+                (extra_consts_index +  emit->const_offsets.viewport));
       }
       if (emit->key.vs.need_vertex_id_bias) {
          emit->vs.vertex_id_bias_index = total_consts++;
+         assert(emit->vs.vertex_id_bias_index ==
+                (extra_consts_index + emit->const_offsets.vertex_id_bias));
       }
    }
 
@@ -5999,11 +5994,16 @@ emit_constant_declaration(struct svga_shader_emitter_v10 *emit)
       for (i = 0; i < n; i++) {
          emit->clip_plane_const[i] = total_consts++;
       }
+      assert(emit->clip_plane_const[0] ==
+             (extra_consts_index + emit->const_offsets.clip_plane));
    }
+
+   assert(total_consts == (extra_consts_index + emit->const_offsets.texture));
 
    for (i = 0; i < emit->num_samplers; i++) {
 
       if (emit->key.tex[i].sampler_view) {
+
          /* Texcoord scale factors for RECT textures */
          if (emit->key.tex[i].unnormalized) {
             emit->texcoord_scale_index[i] = total_consts++;
@@ -6017,6 +6017,8 @@ emit_constant_declaration(struct svga_shader_emitter_v10 *emit)
    }
    if (emit->key.image_size_used) {
       emit->image_size_index = total_consts;
+      assert(emit->image_size_index ==
+             (extra_consts_index + emit->const_offsets.image_size));
       total_consts += emit->num_images;
    }
 
@@ -6476,7 +6478,7 @@ emit_memory_declarations(struct svga_shader_emitter_v10 *emit)
       /* Current state tracker only declares one shared memory for GLSL.
        * Use index 0 for this shared memory.
        */
-      emit_dword(emit, 0);
+      emit_dword(emit, TGSI_MEMORY_TYPE_SHARED);
       emit_dword(emit, emit->key.cs.mem_size); /* byte Count */
       end_emit_instruction(emit);
    }
@@ -7149,85 +7151,6 @@ emit_cmp(struct svga_shader_emitter_v10 *emit,
 
 
 /**
- * Emit code for TGSI_OPCODE_DST instruction.
- */
-static bool
-emit_dst(struct svga_shader_emitter_v10 *emit,
-         const struct tgsi_full_instruction *inst)
-{
-   /*
-    * dst.x = 1
-    * dst.y = src0.y * src1.y
-    * dst.z = src0.z
-    * dst.w = src1.w
-    */
-
-   struct tgsi_full_src_register s0_yyyy =
-      scalar_src(&inst->Src[0], TGSI_SWIZZLE_Y);
-   struct tgsi_full_src_register s0_zzzz =
-      scalar_src(&inst->Src[0], TGSI_SWIZZLE_Z);
-   struct tgsi_full_src_register s1_yyyy =
-      scalar_src(&inst->Src[1], TGSI_SWIZZLE_Y);
-   struct tgsi_full_src_register s1_wwww =
-      scalar_src(&inst->Src[1], TGSI_SWIZZLE_W);
-
-   /*
-    * If dst and either src0 and src1 are the same we need
-    * to create a temporary for it and insert a extra move.
-    */
-   unsigned tmp_move = get_temp_index(emit);
-   struct tgsi_full_src_register move_src = make_src_temp_reg(tmp_move);
-   struct tgsi_full_dst_register move_dst = make_dst_temp_reg(tmp_move);
-
-   /* MOV dst.x, 1.0 */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_X) {
-      struct tgsi_full_dst_register dst_x =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_X);
-      struct tgsi_full_src_register one = make_immediate_reg_float(emit, 1.0f);
-
-      emit_instruction_op1(emit, VGPU10_OPCODE_MOV, &dst_x, &one);
-   }
-
-   /* MUL dst.y, s0.y, s1.y */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_Y) {
-      struct tgsi_full_dst_register dst_y =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_Y);
-
-      emit_instruction_opn(emit, VGPU10_OPCODE_MUL, &dst_y, &s0_yyyy,
-                           &s1_yyyy, NULL, inst->Instruction.Saturate,
-                           inst->Instruction.Precise);
-   }
-
-   /* MOV dst.z, s0.z */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_Z) {
-      struct tgsi_full_dst_register dst_z =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_Z);
-
-      emit_instruction_opn(emit, VGPU10_OPCODE_MOV,
-                           &dst_z, &s0_zzzz, NULL, NULL,
-                           inst->Instruction.Saturate,
-                           inst->Instruction.Precise);
-  }
-
-   /* MOV dst.w, s1.w */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_W) {
-      struct tgsi_full_dst_register dst_w =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_W);
-
-      emit_instruction_opn(emit, VGPU10_OPCODE_MOV,
-                           &dst_w, &s1_wwww, NULL, NULL,
-                           inst->Instruction.Saturate,
-                           inst->Instruction.Precise);
-   }
-
-   emit_instruction_op1(emit, VGPU10_OPCODE_MOV, &inst->Dst[0], &move_src);
-   free_temp_indexes(emit);
-
-   return true;
-}
-
-
-/**
  * A helper function to return the stream index as specified in
  * the immediate register
  */
@@ -7295,93 +7218,6 @@ emit_ex2(struct svga_shader_emitter_v10 *emit,
                         NULL, NULL,
                         inst->Instruction.Saturate,
                         inst->Instruction.Precise);
-
-   return true;
-}
-
-
-/**
- * Emit code for TGSI_OPCODE_EXP instruction.
- */
-static bool
-emit_exp(struct svga_shader_emitter_v10 *emit,
-         const struct tgsi_full_instruction *inst)
-{
-   /*
-    * dst.x = 2 ^ floor(s0.x)
-    * dst.y = s0.x - floor(s0.x)
-    * dst.z = 2 ^ s0.x
-    * dst.w = 1.0
-    */
-
-   struct tgsi_full_src_register src_xxxx =
-      scalar_src(&inst->Src[0], TGSI_SWIZZLE_X);
-   unsigned tmp = get_temp_index(emit);
-   struct tgsi_full_src_register tmp_src = make_src_temp_reg(tmp);
-   struct tgsi_full_dst_register tmp_dst = make_dst_temp_reg(tmp);
-
-   /*
-    * If dst and src are the same we need to create
-    * a temporary for it and insert a extra move.
-    */
-   unsigned tmp_move = get_temp_index(emit);
-   struct tgsi_full_src_register move_src = make_src_temp_reg(tmp_move);
-   struct tgsi_full_dst_register move_dst = make_dst_temp_reg(tmp_move);
-
-   /* only use X component of temp reg */
-   tmp_dst = writemask_dst(&tmp_dst, TGSI_WRITEMASK_X);
-   tmp_src = scalar_src(&tmp_src, TGSI_SWIZZLE_X);
-
-   /* ROUND_NI tmp.x, s0.x */
-   emit_instruction_op1(emit, VGPU10_OPCODE_ROUND_NI, &tmp_dst,
-                        &src_xxxx); /* round to -infinity */
-
-   /* EXP dst.x, tmp.x */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_X) {
-      struct tgsi_full_dst_register dst_x =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_X);
-
-      emit_instruction_opn(emit, VGPU10_OPCODE_EXP, &dst_x, &tmp_src,
-                           NULL, NULL,
-                           inst->Instruction.Saturate,
-                           inst->Instruction.Precise);
-   }
-
-   /* ADD dst.y, s0.x, -tmp */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_Y) {
-      struct tgsi_full_dst_register dst_y =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_Y);
-      struct tgsi_full_src_register neg_tmp_src = negate_src(&tmp_src);
-
-      emit_instruction_opn(emit, VGPU10_OPCODE_ADD, &dst_y, &src_xxxx,
-                           &neg_tmp_src, NULL,
-                           inst->Instruction.Saturate,
-                           inst->Instruction.Precise);
-   }
-
-   /* EXP dst.z, s0.x */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_Z) {
-      struct tgsi_full_dst_register dst_z =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_Z);
-
-      emit_instruction_opn(emit, VGPU10_OPCODE_EXP, &dst_z, &src_xxxx,
-                           NULL, NULL,
-                           inst->Instruction.Saturate,
-                           inst->Instruction.Precise);
-   }
-
-   /* MOV dst.w, 1.0 */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_W) {
-      struct tgsi_full_dst_register dst_w =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_W);
-      struct tgsi_full_src_register one = make_immediate_reg_float(emit, 1.0f);
-
-      emit_instruction_op1(emit, VGPU10_OPCODE_MOV, &dst_w, &one);
-   }
-
-   emit_instruction_op1(emit, VGPU10_OPCODE_MOV, &inst->Dst[0], &move_src);
-
-   free_temp_indexes(emit);
 
    return true;
 }
@@ -7520,142 +7356,6 @@ emit_lg2(struct svga_shader_emitter_v10 *emit,
 
 
 /**
- * Emit code for TGSI_OPCODE_LIT instruction.
- */
-static bool
-emit_lit(struct svga_shader_emitter_v10 *emit,
-         const struct tgsi_full_instruction *inst)
-{
-   struct tgsi_full_src_register one = make_immediate_reg_float(emit, 1.0f);
-
-   /*
-    * If dst and src are the same we need to create
-    * a temporary for it and insert a extra move.
-    */
-   unsigned tmp_move = get_temp_index(emit);
-   struct tgsi_full_src_register move_src = make_src_temp_reg(tmp_move);
-   struct tgsi_full_dst_register move_dst = make_dst_temp_reg(tmp_move);
-
-   /*
-    * dst.x = 1
-    * dst.y = max(src.x, 0)
-    * dst.z = (src.x > 0) ? max(src.y, 0)^{clamp(src.w, -128, 128))} : 0
-    * dst.w = 1
-    */
-
-   /* MOV dst.x, 1.0 */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_X) {
-      struct tgsi_full_dst_register dst_x =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_X);
-      emit_instruction_op1(emit, VGPU10_OPCODE_MOV, &dst_x, &one);
-   }
-
-   /* MOV dst.w, 1.0 */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_W) {
-      struct tgsi_full_dst_register dst_w =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_W);
-      emit_instruction_op1(emit, VGPU10_OPCODE_MOV, &dst_w, &one);
-   }
-
-   /* MAX dst.y, src.x, 0.0 */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_Y) {
-      struct tgsi_full_dst_register dst_y =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_Y);
-      struct tgsi_full_src_register zero =
-         make_immediate_reg_float(emit, 0.0f);
-      struct tgsi_full_src_register src_xxxx =
-         swizzle_src(&inst->Src[0], TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
-                     TGSI_SWIZZLE_X, TGSI_SWIZZLE_X);
-
-      emit_instruction_opn(emit, VGPU10_OPCODE_MAX, &dst_y, &src_xxxx,
-                           &zero, NULL, inst->Instruction.Saturate, false);
-   }
-
-   /*
-    * tmp1 = clamp(src.w, -128, 128);
-    *   MAX tmp1, src.w, -128
-    *   MIN tmp1, tmp1, 128
-    *
-    * tmp2 = max(tmp2, 0);
-    *   MAX tmp2, src.y, 0
-    *
-    * tmp1 = pow(tmp2, tmp1);
-    *   LOG tmp2, tmp2
-    *   MUL tmp1, tmp2, tmp1
-    *   EXP tmp1, tmp1
-    *
-    * tmp1 = (src.w == 0) ? 1 : tmp1;
-    *   EQ tmp2, 0, src.w
-    *   MOVC tmp1, tmp2, 1.0, tmp1
-    *
-    * dst.z = (0 < src.x) ? tmp1 : 0;
-    *   LT tmp2, 0, src.x
-    *   MOVC dst.z, tmp2, tmp1, 0.0
-    */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_Z) {
-      struct tgsi_full_dst_register dst_z =
-         writemask_dst(&move_dst, TGSI_WRITEMASK_Z);
-
-      unsigned tmp1 = get_temp_index(emit);
-      struct tgsi_full_src_register tmp1_src = make_src_temp_reg(tmp1);
-      struct tgsi_full_dst_register tmp1_dst = make_dst_temp_reg(tmp1);
-      unsigned tmp2 = get_temp_index(emit);
-      struct tgsi_full_src_register tmp2_src = make_src_temp_reg(tmp2);
-      struct tgsi_full_dst_register tmp2_dst = make_dst_temp_reg(tmp2);
-
-      struct tgsi_full_src_register src_xxxx =
-         scalar_src(&inst->Src[0], TGSI_SWIZZLE_X);
-      struct tgsi_full_src_register src_yyyy =
-         scalar_src(&inst->Src[0], TGSI_SWIZZLE_Y);
-      struct tgsi_full_src_register src_wwww =
-         scalar_src(&inst->Src[0], TGSI_SWIZZLE_W);
-
-      struct tgsi_full_src_register zero =
-         make_immediate_reg_float(emit, 0.0f);
-      struct tgsi_full_src_register lowerbound =
-         make_immediate_reg_float(emit, -128.0f);
-      struct tgsi_full_src_register upperbound =
-         make_immediate_reg_float(emit, 128.0f);
-
-      emit_instruction_op2(emit, VGPU10_OPCODE_MAX, &tmp1_dst, &src_wwww,
-                           &lowerbound);
-      emit_instruction_op2(emit, VGPU10_OPCODE_MIN, &tmp1_dst, &tmp1_src,
-                           &upperbound);
-      emit_instruction_op2(emit, VGPU10_OPCODE_MAX, &tmp2_dst, &src_yyyy,
-                           &zero);
-
-      /* POW tmp1, tmp2, tmp1 */
-      /* LOG tmp2, tmp2 */
-      emit_instruction_op1(emit, VGPU10_OPCODE_LOG, &tmp2_dst, &tmp2_src);
-
-      /* MUL tmp1, tmp2, tmp1 */
-      emit_instruction_op2(emit, VGPU10_OPCODE_MUL, &tmp1_dst, &tmp2_src,
-                           &tmp1_src);
-
-      /* EXP tmp1, tmp1 */
-      emit_instruction_op1(emit, VGPU10_OPCODE_EXP, &tmp1_dst, &tmp1_src);
-
-      /* EQ tmp2, 0, src.w */
-      emit_instruction_op2(emit, VGPU10_OPCODE_EQ, &tmp2_dst, &zero, &src_wwww);
-      /* MOVC tmp1.z, tmp2, tmp1, 1.0 */
-      emit_instruction_op3(emit, VGPU10_OPCODE_MOVC, &tmp1_dst,
-                           &tmp2_src, &one, &tmp1_src);
-
-      /* LT tmp2, 0, src.x */
-      emit_instruction_op2(emit, VGPU10_OPCODE_LT, &tmp2_dst, &zero, &src_xxxx);
-      /* MOVC dst.z, tmp2, tmp1, 0.0 */
-      emit_instruction_op3(emit, VGPU10_OPCODE_MOVC, &dst_z,
-                           &tmp2_src, &tmp1_src, &zero);
-   }
-
-   emit_instruction_op1(emit, VGPU10_OPCODE_MOV, &inst->Dst[0], &move_src);
-   free_temp_indexes(emit);
-
-   return true;
-}
-
-
-/**
  * Emit Level Of Detail Query (LODQ) instruction.
  */
 static bool
@@ -7674,88 +7374,6 @@ emit_lodq(struct svga_shader_emitter_v10 *emit,
    emit_resource_register(emit, unit);
    emit_sampler_register(emit, unit);
    end_emit_instruction(emit);
-
-   return true;
-}
-
-
-/**
- * Emit code for TGSI_OPCODE_LOG instruction.
- */
-static bool
-emit_log(struct svga_shader_emitter_v10 *emit,
-         const struct tgsi_full_instruction *inst)
-{
-   /*
-    * dst.x = floor(lg2(abs(s0.x)))
-    * dst.y = abs(s0.x) / (2 ^ floor(lg2(abs(s0.x))))
-    * dst.z = lg2(abs(s0.x))
-    * dst.w = 1.0
-    */
-
-   struct tgsi_full_src_register src_xxxx =
-      scalar_src(&inst->Src[0], TGSI_SWIZZLE_X);
-   unsigned tmp = get_temp_index(emit);
-   struct tgsi_full_src_register tmp_src = make_src_temp_reg(tmp);
-   struct tgsi_full_dst_register tmp_dst = make_dst_temp_reg(tmp);
-   struct tgsi_full_src_register abs_src_xxxx = absolute_src(&src_xxxx);
-
-   /* only use X component of temp reg */
-   tmp_dst = writemask_dst(&tmp_dst, TGSI_WRITEMASK_X);
-   tmp_src = scalar_src(&tmp_src, TGSI_SWIZZLE_X);
-
-   /* LOG tmp.x, abs(s0.x) */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_XYZ) {
-      emit_instruction_op1(emit, VGPU10_OPCODE_LOG, &tmp_dst, &abs_src_xxxx);
-   }
-
-   /* MOV dst.z, tmp.x */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_Z) {
-      struct tgsi_full_dst_register dst_z =
-         writemask_dst(&inst->Dst[0], TGSI_WRITEMASK_Z);
-
-      emit_instruction_opn(emit, VGPU10_OPCODE_MOV,
-                           &dst_z, &tmp_src, NULL, NULL,
-                           inst->Instruction.Saturate, false);
-   }
-
-   /* FLR tmp.x, tmp.x */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_XY) {
-      emit_instruction_op1(emit, VGPU10_OPCODE_ROUND_NI, &tmp_dst, &tmp_src);
-   }
-
-   /* MOV dst.x, tmp.x */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_X) {
-      struct tgsi_full_dst_register dst_x =
-         writemask_dst(&inst->Dst[0], TGSI_WRITEMASK_X);
-
-      emit_instruction_opn(emit, VGPU10_OPCODE_MOV,
-                           &dst_x, &tmp_src, NULL, NULL,
-                           inst->Instruction.Saturate, false);
-   }
-
-   /* EXP tmp.x, tmp.x */
-   /* DIV dst.y, abs(s0.x), tmp.x */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_Y) {
-      struct tgsi_full_dst_register dst_y =
-         writemask_dst(&inst->Dst[0], TGSI_WRITEMASK_Y);
-
-      emit_instruction_op1(emit, VGPU10_OPCODE_EXP, &tmp_dst, &tmp_src);
-      emit_instruction_opn(emit, VGPU10_OPCODE_DIV, &dst_y, &abs_src_xxxx,
-                           &tmp_src, NULL, inst->Instruction.Saturate, false);
-   }
-
-   /* MOV dst.w, 1.0 */
-   if (inst->Dst[0].Register.WriteMask & TGSI_WRITEMASK_W) {
-      struct tgsi_full_dst_register dst_w =
-         writemask_dst(&inst->Dst[0], TGSI_WRITEMASK_W);
-      struct tgsi_full_src_register one =
-         make_immediate_reg_float(emit, 1.0f);
-
-      emit_instruction_op1(emit, VGPU10_OPCODE_MOV, &dst_w, &one);
-   }
-
-   free_temp_indexes(emit);
 
    return true;
 }
@@ -10962,6 +10580,26 @@ emit_resq(struct svga_shader_emitter_v10 *emit,
    return true;
 }
 
+static bool
+emit_txqs(struct svga_shader_emitter_v10 *emit,
+          const struct tgsi_full_instruction *inst)
+{
+      const unsigned unit = inst->Src[0].Register.Index;
+      begin_emit_instruction(emit);
+
+      VGPU10OpcodeToken0 token;
+
+      token.value = 0;  /* init all fields to zero */
+      token.opcodeType = VGPU10_OPCODE_SAMPLE_INFO;
+      token.instructionLength = 0; /* Filled in by end_emit_instruction() */
+      token.instReturnType = VGPU10_INSTRUCTION_RETURN_UINT;
+
+      emit_dword(emit, token.value);
+      emit_dst_register(emit, &inst->Dst[0]);
+      emit_resource_register(emit, unit);
+      end_emit_instruction(emit);
+      return true;
+}
 
 static bool
 emit_instruction(struct svga_shader_emitter_v10 *emit,
@@ -10976,7 +10614,6 @@ emit_instruction(struct svga_shader_emitter_v10 *emit,
    case TGSI_OPCODE_BGNLOOP:
    case TGSI_OPCODE_BRK:
    case TGSI_OPCODE_CEIL:
-   case TGSI_OPCODE_CONT:
    case TGSI_OPCODE_DDX:
    case TGSI_OPCODE_DDY:
    case TGSI_OPCODE_DIV:
@@ -11083,12 +10720,8 @@ emit_instruction(struct svga_shader_emitter_v10 *emit,
       return emit_cmp(emit, inst);
    case TGSI_OPCODE_COS:
       return emit_sincos(emit, inst);
-   case TGSI_OPCODE_DST:
-      return emit_dst(emit, inst);
    case TGSI_OPCODE_EX2:
       return emit_ex2(emit, inst);
-   case TGSI_OPCODE_EXP:
-      return emit_exp(emit, inst);
    case TGSI_OPCODE_IF:
       return emit_if(emit, &inst->Src[0]);
    case TGSI_OPCODE_KILL:
@@ -11097,12 +10730,8 @@ emit_instruction(struct svga_shader_emitter_v10 *emit,
       return emit_cond_discard(emit, inst);
    case TGSI_OPCODE_LG2:
       return emit_lg2(emit, inst);
-   case TGSI_OPCODE_LIT:
-      return emit_lit(emit, inst);
    case TGSI_OPCODE_LODQ:
       return emit_lodq(emit, inst);
-   case TGSI_OPCODE_LOG:
-      return emit_log(emit, inst);
    case TGSI_OPCODE_LRP:
       return emit_lrp(emit, inst);
    case TGSI_OPCODE_POW:
@@ -11151,6 +10780,8 @@ emit_instruction(struct svga_shader_emitter_v10 *emit,
       return emit_txl2(emit, inst);
    case TGSI_OPCODE_TXQ:
       return emit_txq(emit, inst);
+   case TGSI_OPCODE_TXQS:
+      return emit_txqs(emit, inst);
    case TGSI_OPCODE_UIF:
       return emit_if(emit, &inst->Src[0]);
    case TGSI_OPCODE_UMUL_HI:
@@ -12729,46 +12360,6 @@ transform_fs_twoside(const struct tgsi_token *tokens)
 
 
 /**
- * Modify the FS to do polygon stipple.
- */
-static const struct tgsi_token *
-transform_fs_pstipple(struct svga_shader_emitter_v10 *emit,
-                      const struct tgsi_token *tokens)
-{
-   const struct tgsi_token *new_tokens;
-   unsigned unit;
-
-   if (0) {
-      debug_printf("Before pstipple ------------------\n");
-      tgsi_dump(tokens,0);
-   }
-
-   new_tokens = util_pstipple_create_fragment_shader(tokens, &unit, 0,
-                                                     TGSI_FILE_INPUT);
-
-   emit->fs.pstipple_sampler_unit = unit;
-
-   /* The new sampler state is appended to the end of the samplers list */
-   emit->fs.pstipple_sampler_state_index = emit->key.num_samplers++;
-
-   /* Setup texture state for stipple */
-   emit->sampler_target[unit] = TGSI_TEXTURE_2D;
-   emit->key.tex[unit].swizzle_r = TGSI_SWIZZLE_X;
-   emit->key.tex[unit].swizzle_g = TGSI_SWIZZLE_Y;
-   emit->key.tex[unit].swizzle_b = TGSI_SWIZZLE_Z;
-   emit->key.tex[unit].swizzle_a = TGSI_SWIZZLE_W;
-   emit->key.tex[unit].target = PIPE_TEXTURE_2D;
-   emit->key.tex[unit].sampler_index = emit->fs.pstipple_sampler_state_index;
-
-   if (0) {
-      debug_printf("After pstipple ------------------\n");
-      tgsi_dump(new_tokens, 0);
-   }
-
-   return new_tokens;
-}
-
-/**
  * Modify the FS to support anti-aliasing point.
  */
 static const struct tgsi_token *
@@ -12802,24 +12393,10 @@ compute_input_mapping(struct svga_context *svga,
                       struct svga_shader_emitter_v10 *emit,
                       mesa_shader_stage unit)
 {
-   struct svga_shader *prevShader = NULL;   /* shader in the previous stage */
-
-   if (unit == MESA_SHADER_FRAGMENT) {
-      prevShader = svga->curr.gs ?
-         &svga->curr.gs->base : (svga->curr.tes ?
-         &svga->curr.tes->base : &svga->curr.vs->base);
-   } else if (unit == MESA_SHADER_GEOMETRY) {
-      prevShader = svga->curr.tes ? &svga->curr.tes->base : &svga->curr.vs->base;
-   } else if (unit == MESA_SHADER_TESS_EVAL) {
-      assert(svga->curr.tcs);
-      prevShader = &svga->curr.tcs->base;
-   } else if (unit == MESA_SHADER_TESS_CTRL) {
-      assert(svga->curr.vs);
-      prevShader = &svga->curr.vs->base;
-   }
+   struct svga_shader *prevShader = svga_get_previous_stage_shader(svga, unit);
 
    if (prevShader != NULL) {
-      svga_link_shaders(&prevShader->tgsi_info, &emit->info, &emit->linkage);
+      svga_link_shaders(&prevShader->info, &emit->shader.info, &emit->linkage);
       emit->prevShaderInfo = &prevShader->tgsi_info;
    } else {
       /**
@@ -12831,6 +12408,7 @@ compute_input_mapping(struct svga_context *svga,
                                          emit->info.file_max[TGSI_FILE_INPUT]);
    }
 }
+
 
 
 /**
@@ -12931,6 +12509,7 @@ svga_tgsi_vgpu10_translate(struct svga_context *svga,
 
    emit->signature.header.headerVersion = SVGADX_SIGNATURE_HEADER_VERSION_0;
 
+   emit->shader = *shader;
    emit->key = *key;
 
    emit->vposition.need_prescale = (emit->key.vs.need_prescale ||
@@ -13032,15 +12611,6 @@ svga_tgsi_vgpu10_translate(struct svga_context *svga,
       if (key->fs.light_twoside) {
          tokens = transform_fs_twoside(tokens);
       }
-      if (key->fs.pstipple) {
-         const struct tgsi_token *new_tokens =
-            transform_fs_pstipple(emit, tokens);
-         if (tokens != shader->tokens) {
-            /* free the two-sided shader tokens */
-            tgsi_free_tokens(tokens);
-         }
-         tokens = new_tokens;
-      }
       if (key->fs.aa_point) {
          tokens = transform_fs_aapoint(svga, tokens,
                                        key->fs.aa_point_coord_index);
@@ -13058,11 +12628,11 @@ svga_tgsi_vgpu10_translate(struct svga_context *svga,
     * included in the shader; otherwise, the header info is already up-to-date
     */
    if (tokens != shader->tokens) {
-      tgsi_scan_shader(tokens, &emit->info);
-   } else {
-      emit->info = shader->tgsi_info;
+      emit->shader.tokens = tokens;
+      svga_tgsi_scan_shader(&emit->shader);
    }
 
+   emit->info = emit->shader.tgsi_info;
    emit->num_outputs = emit->info.num_outputs;
 
    /**
@@ -13099,6 +12669,9 @@ svga_tgsi_vgpu10_translate(struct svga_context *svga,
    emit->raw_shaderbuf_srv_start_index = emit->key.srv_raw_shaderbuf_index;
    if (emit->info.shader_buffers_declared)
       emit->raw_shaderbufs = emit->key.raw_shaderbufs;
+
+   /* Get extra constants offsets from the constants emit code */
+   svga_get_extra_const_offsets(svga, unit, key, &emit->const_offsets);
 
    /*
     * Do actual shader translation.
@@ -13162,10 +12735,6 @@ svga_tgsi_vgpu10_translate(struct svga_context *svga,
 
    if (unit == MESA_SHADER_FRAGMENT) {
       struct svga_fs_variant *fs_variant = svga_fs_variant(variant);
-
-      fs_variant->pstipple_sampler_unit = emit->fs.pstipple_sampler_unit;
-      fs_variant->pstipple_sampler_state_index =
-         emit->fs.pstipple_sampler_state_index;
 
       /* If there was exactly one write to a fragment shader output register
        * and it came from a constant buffer, we know all fragments will have

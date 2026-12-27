@@ -189,6 +189,44 @@ inject_screen_gradient_info(struct draw_stage *stage,
 }
 
 
+/* Points and lines have no winding, and GLSL defines gl_FrontFacing as true for
+ * them.  Only a driver that asked for injection reads the face from a vertex
+ * attribute, and it takes the complement (see inject_front_face_info), so the
+ * front-facing constant is 0.0.  The value matches on every vertex, so a vertex
+ * the vbuf stage emitted for an earlier segment stays valid. */
+static void
+inject_constant_front_face(struct draw_stage *stage,
+                           struct prim_header *header,
+                           unsigned num_verts)
+{
+   const int slot = unfilled_stage(stage)->face_slot;
+
+   assert(stage->draw->pipeline.frontface_inject && slot >= 0);
+   for (unsigned i = 0; i < num_verts; ++i) {
+      float *face = header->v[i]->data[slot];
+      face[0] = face[1] = face[2] = face[3] = 0.0f;
+   }
+}
+
+
+static void
+unfilled_point(struct draw_stage *stage,
+               struct prim_header *header)
+{
+   inject_constant_front_face(stage, header, 1);
+   stage->next->point(stage->next, header);
+}
+
+
+static void
+unfilled_line(struct draw_stage *stage,
+              struct prim_header *header)
+{
+   inject_constant_front_face(stage, header, 2);
+   stage->next->line(stage->next, header);
+}
+
+
 static void
 point(struct draw_stage *stage,
       struct prim_header *header,
@@ -290,8 +328,8 @@ print_header_flags(unsigned flags)
  * Note edgeflags in the vertex struct is not sufficient as we will
  * need to manipulate them when decomposing primitives.
  *
- * We currently keep the vertex edgeflag and primitive edgeflag mask
- * separate until the last possible moment.
+ * The vertex edgeflag and the primitive edgeflag mask stay separate until
+ * the decomposition reads both.
  */
 static void
 unfilled_tri(struct draw_stage *stage,
@@ -326,6 +364,43 @@ unfilled_tri(struct draw_stage *stage,
 }
 
 
+/* A driver that calls draw_prepare_shader_outputs gets its FACE slot from
+ * draw_unfilled_prepare_outputs.  A driver that requests injection instead
+ * (r300) resolves the slot here, at the first primitive after a flush, against
+ * the bound shaders.  Returns whether this draw injects the face. */
+static bool
+unfilled_resolve_injected_face(struct draw_stage *stage)
+{
+   struct draw_context *draw = stage->draw;
+
+   if (!draw->pipeline.frontface_inject)
+      return false;
+
+   unfilled_stage(stage)->face_slot = draw_alloc_injected_frontface(draw);
+   return unfilled_stage(stage)->face_slot >= 0;
+}
+
+
+static void
+unfilled_first_point(struct draw_stage *stage,
+                     struct prim_header *header)
+{
+   stage->point = unfilled_resolve_injected_face(stage) ?
+      unfilled_point : draw_pipe_passthrough_point;
+   stage->point(stage, header);
+}
+
+
+static void
+unfilled_first_line(struct draw_stage *stage,
+                    struct prim_header *header)
+{
+   stage->line = unfilled_resolve_injected_face(stage) ?
+      unfilled_line : draw_pipe_passthrough_line;
+   stage->line(stage, header);
+}
+
+
 static void
 unfilled_first_tri(struct draw_stage *stage,
                    struct prim_header *header)
@@ -337,17 +412,7 @@ unfilled_first_tri(struct draw_stage *stage,
    unfilled->mode[0] = rast->front_ccw ? rast->fill_front : rast->fill_back;
    unfilled->mode[1] = rast->front_ccw ? rast->fill_back : rast->fill_front;
 
-   /* draw_unfilled_prepare_outputs allocates the FACE output for backends that
-    * call draw_prepare_shader_outputs. A backend that drives the draw module
-    * directly without that call (r300) requests injection via frontface_inject;
-    * allocate the FACE output here during the pipeline run, the same way the
-    * wide-point stage allocates gl_PointCoord. draw_alloc_extra_vertex_attrib is
-    * idempotent, so repeated draws reuse the slot. */
-   const struct draw_fragment_shader *fs = draw->fs.fragment_shader;
-   if (draw->pipeline.frontface_inject && fs && fs->info.uses_frontface) {
-      unfilled->face_slot =
-         draw_alloc_extra_vertex_attrib(draw, TGSI_SEMANTIC_FACE, 0);
-   }
+   unfilled_resolve_injected_face(stage);
 
    /* Same idea for the per-triangle screen-space gradients: allocate the two
     * extra outputs during the pipeline run and locate the differentiated VS
@@ -376,6 +441,8 @@ unfilled_flush(struct draw_stage *stage,
 {
    stage->next->flush(stage->next, flags);
 
+   stage->point = unfilled_first_point;
+   stage->line = unfilled_first_line;
    stage->tri = unfilled_first_tri;
 }
 
@@ -452,8 +519,8 @@ draw_unfilled_stage(struct draw_context *draw)
    unfilled->stage.name = "unfilled";
    unfilled->stage.next = NULL;
    unfilled->stage.tmp = NULL;
-   unfilled->stage.point = draw_pipe_passthrough_point;
-   unfilled->stage.line = draw_pipe_passthrough_line;
+   unfilled->stage.point = unfilled_first_point;
+   unfilled->stage.line = unfilled_first_line;
    unfilled->stage.tri = unfilled_first_tri;
    unfilled->stage.flush = unfilled_flush;
    unfilled->stage.reset_stipple_counter = unfilled_reset_stipple_counter;

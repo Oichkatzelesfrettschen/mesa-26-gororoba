@@ -9,6 +9,7 @@
 #include "genxml/genX_pack.h"
 #include "genxml/genX_rt_pack.h"
 
+#include "common/intel_common.h"
 #include "common/intel_compute_slm.h"
 
 #include "nir/nir_xfb_info.h"
@@ -16,13 +17,13 @@
 #define device_needs_protected(device) \
    ((device)->vk.enabled_features.protectedMemory)
 
-#define anv_gfx_pack(dest, cmd, name) \
+#define anv_gfx_pack(batch, dest, cmd, name) \
    for (struct cmd name = (struct cmd) { __anv_cmd_header(cmd) },       \
            *_dst = (struct cmd *)dest;                                  \
         __builtin_expect(_dst != NULL, 1);                              \
         ({                                                              \
            assert(sizeof(dest) >= 4 * __anv_cmd_length(cmd));           \
-           __anv_cmd_pack(cmd)(NULL, _dst, &name);                      \
+           __anv_cmd_pack(cmd)(batch, _dst, &name);                      \
            _dst = NULL;                                                 \
         }))
 
@@ -31,8 +32,10 @@ get_surface_count(const struct anv_device *device,
                   const struct anv_shader *shader)
 {
 #if GFX_VERx10 >= 125
+   if (device->physical->uses_efficient_64bit)
+      return 0;
    if (shader->vk.stage == MESA_SHADER_COMPUTE &&
-       !device->physical->instance->drirc.perf.cs_surface_prefetch)
+       !device->physical->drirc.perf.cs_surface_prefetch)
       return 0;
 #endif
    return shader->bind_map.surface_count;
@@ -51,7 +54,9 @@ get_sampler_count(const struct anv_device *device,
     */
    return 0;
 #else
-   if (!device->physical->instance->drirc.perf.sampler_prefetch)
+   if (device->physical->uses_efficient_64bit)
+      return 0;
+   if (!device->physical->drirc.perf.sampler_prefetch)
       return 0;
 
    return DIV_ROUND_UP(
@@ -65,7 +70,7 @@ get_scratch_address(struct anv_device *device, struct anv_shader *shader)
    return (struct anv_address) {
       .bo = anv_scratch_pool_alloc(device, &device->scratch_pool,
                                    shader->vk.stage,
-                                   shader->prog_data->total_scratch),
+                                   shader->bin->info.total_scratch),
       .offset = 0,
    };
 }
@@ -73,7 +78,22 @@ get_scratch_address(struct anv_device *device, struct anv_shader *shader)
 static UNUSED uint32_t
 get_scratch_space(const struct anv_shader *shader)
 {
-   return ffs(shader->prog_data->total_scratch / 2048);
+   return ffs(shader->bin->info.total_scratch / 2048);
+}
+
+static UNUSED uint32_t
+get_scratch_surface(struct anv_batch *batch,
+                    struct anv_device *device,
+                    struct anv_shader *shader,
+                    bool protected)
+{
+   /* We use relocated constant in efficient 64bit mode */
+   if (device->physical->uses_efficient_64bit)
+      return 0;
+
+   return anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
+                                      shader->bin->info.total_scratch,
+                                      protected);
 }
 
 /* Streamout (can be used by several shaders) */
@@ -88,8 +108,7 @@ emit_3dstate_streamout(struct anv_batch *batch,
    }
 
    const struct nir_xfb_info *xfb_info = shader->xfb_info;
-   const struct intel_vue_map *vue_map =
-      &brw_vue_prog_data_const(shader->prog_data)->vue_map;
+   const struct intel_vue_map *vue_map = &shader->bin->info.vue.vue_map;
 
    struct GENX(SO_DECL) so_decl[MAX_XFB_STREAMS][128];
    int next_offset[MAX_XFB_BUFFERS] = {0, 0, 0, 0};
@@ -223,12 +242,11 @@ emit_3dstate_streamout(struct anv_batch *batch,
 /* Stage specific packing */
 
 static uint32_t
-get_vs_input_elements(const struct brw_vs_prog_data *vs_prog_data)
+get_vs_input_elements(const struct intel_shader_info *info)
 {
-   /* Pull inputs_read out of the VS prog data */
-   const uint64_t inputs_read = vs_prog_data->inputs_read;
+   const uint64_t inputs_read = info->vs.inputs_read;
    const uint64_t double_inputs_read =
-      vs_prog_data->double_inputs_read & inputs_read;
+      info->vs.double_inputs_read & inputs_read;
    assert((inputs_read & ((1 << VERT_ATTRIB_GENERIC0) - 1)) == 0);
    const uint32_t elements = inputs_read >> VERT_ATTRIB_GENERIC0;
    const uint32_t elements_double = double_inputs_read >> VERT_ATTRIB_GENERIC0;
@@ -304,39 +322,15 @@ emit_ves_vf_instancing(struct anv_batch *batch,
                        struct anv_shader *shader,
                        const struct vk_vertex_input_state *vi)
 {
-   const struct brw_vs_prog_data *vs_prog_data =
-      get_shader_vs_prog_data(shader);
-   const uint64_t inputs_read = vs_prog_data->inputs_read;
+   const uint64_t inputs_read = shader->bin->info.vs.inputs_read;
    const uint64_t double_inputs_read =
-      vs_prog_data->double_inputs_read & inputs_read;
+      shader->bin->info.vs.double_inputs_read & inputs_read;
    assert((inputs_read & ((1 << VERT_ATTRIB_GENERIC0) - 1)) == 0);
    const uint32_t elements = inputs_read >> VERT_ATTRIB_GENERIC0;
    const uint32_t elements_double = double_inputs_read >> VERT_ATTRIB_GENERIC0;
 
-   for (uint32_t i = 0; i < shader->vs.input_elements; i++) {
-      /* The SKL docs for VERTEX_ELEMENT_STATE say:
-       *
-       *    "All elements must be valid from Element[0] to the last valid
-       *    element. (I.e. if Element[2] is valid then Element[1] and
-       *    Element[0] must also be valid)."
-       *
-       * The SKL docs for 3D_Vertex_Component_Control say:
-       *
-       *    "Don't store this component. (Not valid for Component 0, but can
-       *    be used for Component 1-3)."
-       *
-       * So we can't just leave a vertex element blank and hope for the best.
-       * We have to tell the VF hardware to put something in it; so we just
-       * store a bunch of zero.
-       *
-       * TODO: Compact vertex elements so we never end up with holes.
-       */
-      memcpy(&vertex_element_dws[i * 2],
-             device->physical->gfx_default.empty_vs_input,
-             sizeof(device->physical->gfx_default.empty_vs_input));
-   }
-
-   u_foreach_bit(a, vi->attributes_valid & elements) {
+   uint64_t slots_written = 0;
+   u_foreach_bit64(a, vi->attributes_valid & elements) {
       enum isl_format format = anv_get_vbo_format(
          device->physical, vi->attributes[a].format);
       assume(format < ISL_NUM_FORMATS);
@@ -360,6 +354,31 @@ emit_ves_vf_instancing(struct anv_batch *batch,
       GENX(VERTEX_ELEMENT_STATE_pack)(NULL,
                                       &vertex_element_dws[slot * 2],
                                       &element);
+
+      slots_written |= BITFIELD64_BIT(slot);
+   }
+
+   const uint64_t unwritten_slots =
+      BITFIELD64_MASK(shader->vs.input_elements) & ~slots_written;
+   u_foreach_bit(s, unwritten_slots) {
+      /* The SKL docs for VERTEX_ELEMENT_STATE say:
+       *
+       *    "All elements must be valid from Element[0] to the last valid
+       *    element. (I.e. if Element[2] is valid then Element[1] and
+       *    Element[0] must also be valid)."
+       *
+       * The SKL docs for 3D_Vertex_Component_Control say:
+       *
+       *    "Don't store this component. (Not valid for Component 0, but can
+       *    be used for Component 1-3)."
+       *
+       * So we can't just leave a vertex element blank and hope for the best.
+       * We have to tell the VF hardware to put something in it; so we just
+       * store a bunch of zero.
+       */
+      memcpy(&vertex_element_dws[s * 2],
+             device->physical->gfx_default.empty_vs_input,
+             sizeof(device->physical->gfx_default.empty_vs_input));
    }
 
    u_foreach_bit(a, vi->attributes_valid & elements) {
@@ -415,19 +434,17 @@ emit_vs_shader(struct anv_batch *batch,
                struct anv_shader *shader)
 {
    const struct intel_device_info *devinfo = device->info;
-   const struct brw_vs_prog_data *vs_prog_data =
-      get_shader_vs_prog_data(shader);
 
-   shader->vs.input_elements = get_vs_input_elements(vs_prog_data);
+   shader->vs.input_elements = get_vs_input_elements(&shader->bin->info);
 
    shader->vs.sgvs_count =
-      (vs_prog_data->uses_vertexid ||
-       vs_prog_data->uses_instanceid ||
-       vs_prog_data->uses_firstvertex ||
-       vs_prog_data->uses_baseinstance) + vs_prog_data->uses_drawid;
+      (shader->bin->info.vs.uses_vertexid ||
+       shader->bin->info.vs.uses_instanceid ||
+       shader->bin->info.vs.uses_firstvertex ||
+       shader->bin->info.vs.uses_baseinstance) + shader->bin->info.vs.uses_drawid;
 
    const bool needs_sgvs_elem = shader->vs.sgvs_count > 1 ||
-                                !vs_prog_data->uses_drawid;
+                                !shader->bin->info.vs.uses_drawid;
    const uint32_t id_slot = shader->vs.input_elements;
    const uint32_t drawid_slot = id_slot + needs_sgvs_elem;
    if (shader->vs.sgvs_count > 0) {
@@ -444,8 +461,8 @@ emit_vs_shader(struct anv_batch *batch,
           * This means, that if we have BaseInstance, we need BaseVertex as
           * well.  Just do all or nothing.
           */
-         uint32_t base_ctrl = (vs_prog_data->uses_firstvertex ||
-                               vs_prog_data->uses_baseinstance) ?
+         uint32_t base_ctrl = (shader->bin->info.vs.uses_firstvertex ||
+                               shader->bin->info.vs.uses_baseinstance) ?
                               VFCOMP_STORE_SRC : VFCOMP_STORE_0;
 #endif
 
@@ -475,7 +492,7 @@ emit_vs_shader(struct anv_batch *batch,
          }
       }
 
-      if (vs_prog_data->uses_drawid) {
+      if (shader->bin->info.vs.uses_drawid) {
          struct GENX(VERTEX_ELEMENT_STATE) element = {
             .VertexBufferIndex = ANV_DRAWID_VB_INDEX,
             .Valid = true,
@@ -503,10 +520,10 @@ emit_vs_shader(struct anv_batch *batch,
    }
 
    anv_shader_emit(batch, shader, vs.vf_sgvs, GENX(3DSTATE_VF_SGVS), sgvs) {
-      sgvs.VertexIDEnable              = vs_prog_data->uses_vertexid;
+      sgvs.VertexIDEnable              = shader->bin->info.vs.uses_vertexid;
       sgvs.VertexIDComponentNumber     = 2;
       sgvs.VertexIDElementOffset       = id_slot;
-      sgvs.InstanceIDEnable            = vs_prog_data->uses_instanceid;
+      sgvs.InstanceIDEnable            = shader->bin->info.vs.uses_instanceid;
       sgvs.InstanceIDComponentNumber   = 3;
       sgvs.InstanceIDElementOffset     = id_slot;
    }
@@ -514,31 +531,31 @@ emit_vs_shader(struct anv_batch *batch,
 #if GFX_VER >= 11
    anv_shader_emit(batch, shader, vs.vf_sgvs_2, GENX(3DSTATE_VF_SGVS_2), sgvs) {
       /* gl_BaseVertex */
-      sgvs.XP0Enable                   = vs_prog_data->uses_firstvertex;
+      sgvs.XP0Enable                   = shader->bin->info.vs.uses_firstvertex;
       sgvs.XP0SourceSelect             = XP0_PARAMETER;
       sgvs.XP0ComponentNumber          = 0;
       sgvs.XP0ElementOffset            = id_slot;
 
       /* gl_BaseInstance */
-      sgvs.XP1Enable                   = vs_prog_data->uses_baseinstance;
+      sgvs.XP1Enable                   = shader->bin->info.vs.uses_baseinstance;
       sgvs.XP1SourceSelect             = StartingInstanceLocation;
       sgvs.XP1ComponentNumber          = 1;
       sgvs.XP1ElementOffset            = id_slot;
 
       /* gl_DrawID */
-      sgvs.XP2Enable                   = vs_prog_data->uses_drawid;
+      sgvs.XP2Enable                   = shader->bin->info.vs.uses_drawid;
       sgvs.XP2ComponentNumber          = 0;
       sgvs.XP2ElementOffset            = drawid_slot;
    }
 #endif
 
-   if (device->physical->instance->drirc.perf.vf_comp_packing) {
+   if (device->physical->drirc.perf.vf_comp_packing) {
       anv_shader_emit(batch, shader, vs.vf_component_packing,
                       GENX(3DSTATE_VF_COMPONENT_PACKING), vfc) {
-         vfc.VertexElementEnablesDW[0] = vs_prog_data->vf_component_packing[0];
-         vfc.VertexElementEnablesDW[1] = vs_prog_data->vf_component_packing[1];
-         vfc.VertexElementEnablesDW[2] = vs_prog_data->vf_component_packing[2];
-         vfc.VertexElementEnablesDW[3] = vs_prog_data->vf_component_packing[3];
+         vfc.VertexElementEnablesDW[0] = shader->bin->info.vs.vf_component_packing[0];
+         vfc.VertexElementEnablesDW[1] = shader->bin->info.vs.vf_component_packing[1];
+         vfc.VertexElementEnablesDW[2] = shader->bin->info.vs.vf_component_packing[2];
+         vfc.VertexElementEnablesDW[3] = shader->bin->info.vs.vf_component_packing[3];
       }
    }
 
@@ -546,10 +563,10 @@ emit_vs_shader(struct anv_batch *batch,
    anv_shader_emit_tmp(batch, vs_dwords, GENX(3DSTATE_VS), vs) {
       vs.Enable               = true;
       vs.StatisticsEnable     = true;
-      vs.KernelStartPointer   = shader->kernel.offset;
+      vs.KernelStartPointer   = anv_shader_get_pointer(device, &shader->kernel);
 #if GFX_VER < 20
       vs.SIMD8DispatchEnable  =
-         vs_prog_data->base.dispatch_mode == DISPATCH_MODE_SIMD8;
+         shader->bin->info.vue.dispatch_mode == DISPATCH_MODE_SIMD8;
 #endif
 
 #if GFX_VER < 11
@@ -563,26 +580,25 @@ emit_vs_shader(struct anv_batch *batch,
       vs.SoftwareExceptionEnable    = false;
       vs.MaximumNumberofThreads     = devinfo->max_vs_threads - 1;
 
-      vs.VertexURBEntryReadLength      = vs_prog_data->base.urb_read_length;
+      vs.VertexURBEntryReadLength      = shader->bin->info.vue.urb_read_length;
       vs.VertexURBEntryReadOffset      = 0;
       vs.DispatchGRFStartRegisterForURBData =
-         vs_prog_data->base.base.dispatch_grf_start_reg;
+         shader->bin->info.dispatch_grf_start_reg;
 
       vs.UserClipDistanceClipTestEnableBitmask =
-         vs_prog_data->base.clip_distance_mask;
+         shader->bin->info.vue.clip_distance_mask;
       vs.UserClipDistanceCullTestEnableBitmask =
-         vs_prog_data->base.cull_distance_mask;
+         shader->bin->info.vue.cull_distance_mask;
 
 #if GFX_VER >= 30
-      vs.RegistersPerThread = ptl_register_blocks(vs_prog_data->base.base.grf_used);
+      vs.RegistersPerThread =
+         intel_register_blocks(devinfo, shader->bin->info.grf_used);
 #endif
    }
 
    anv_shader_emit_merge(batch, shader, vs.vs, vs_dwords, GENX(3DSTATE_VS), vs) {
 #if GFX_VERx10 >= 125
-      vs.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                          shader->prog_data->total_scratch,
-                                                          false);
+      vs.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, false);
 #else
       vs.PerThreadScratchSpace = get_scratch_space(shader);
       vs.ScratchSpaceBasePointer = get_scratch_address(device, shader);
@@ -592,9 +608,7 @@ emit_vs_shader(struct anv_batch *batch,
       anv_shader_emit_merge(batch, shader, vs.vs_protected,
                             vs_dwords, GENX(3DSTATE_VS), vs) {
 #if GFX_VERx10 >= 125
-         vs.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                             shader->prog_data->total_scratch,
-                                                             true);
+         vs.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, true);
 #else
          vs.PerThreadScratchSpace = get_scratch_space(shader);
          vs.ScratchSpaceBasePointer = get_scratch_address(device, shader);
@@ -609,14 +623,12 @@ emit_hs_shader(struct anv_batch *batch,
                struct anv_shader *shader)
 {
    const struct intel_device_info *devinfo = device->info;
-   const struct brw_tcs_prog_data *tcs_prog_data =
-      get_shader_tcs_prog_data(shader);
 
    uint32_t hs_dwords[GENX(3DSTATE_HS_length)];
    anv_shader_emit_tmp(batch, hs_dwords, GENX(3DSTATE_HS), hs) {
       hs.Enable = true;
       hs.StatisticsEnable = true;
-      hs.KernelStartPointer = shader->kernel.offset;
+      hs.KernelStartPointer = anv_shader_get_pointer(device, &shader->kernel);
       hs.SamplerCount = get_sampler_count(device, shader);
       hs.BindingTableEntryCount = get_surface_count(device, shader);
 
@@ -627,44 +639,43 @@ emit_hs_shader(struct anv_batch *batch,
        *    the number of instance count. The number of max threads must be
        *    more than 2 times the number of instance count.
        */
-      assert((devinfo->max_tcs_threads / 2) > tcs_prog_data->instances);
+      assert((devinfo->max_tcs_threads / 2) > shader->bin->info.tcs.instances);
 #endif
 
       hs.MaximumNumberofThreads = devinfo->max_tcs_threads - 1;
       hs.IncludeVertexHandles = true;
-      hs.InstanceCount = tcs_prog_data->instances - 1;
+      hs.InstanceCount = shader->bin->info.tcs.instances - 1;
 
       hs.VertexURBEntryReadLength = 0;
       hs.VertexURBEntryReadOffset = 0;
       hs.DispatchGRFStartRegisterForURBData =
-         tcs_prog_data->base.base.dispatch_grf_start_reg & 0x1f;
+         shader->bin->info.dispatch_grf_start_reg & 0x1f;
 #if GFX_VER >= 12
       hs.DispatchGRFStartRegisterForURBData5 =
-         tcs_prog_data->base.base.dispatch_grf_start_reg >> 5;
+         shader->bin->info.dispatch_grf_start_reg >> 5;
 #endif
 
 #if GFX_VER == 12
       /*  Patch Count threshold specifies the maximum number of patches that
        *  will be accumulated before a thread dispatch is forced.
        */
-      hs.PatchCountThreshold = tcs_prog_data->patch_count_threshold;
+      hs.PatchCountThreshold = shader->bin->info.tcs.patch_count_threshold;
 #endif
 
 #if GFX_VER < 20
-      hs.DispatchMode = tcs_prog_data->base.dispatch_mode;
+      hs.DispatchMode = shader->bin->info.vue.dispatch_mode;
 #endif
-      hs.IncludePrimitiveID = tcs_prog_data->include_primitive_id;
+      hs.IncludePrimitiveID = shader->bin->info.tcs.include_primitive_id;
 
 #if GFX_VER >= 30
-      hs.RegistersPerThread = ptl_register_blocks(tcs_prog_data->base.base.grf_used);
+      hs.RegistersPerThread =
+         intel_register_blocks(devinfo, shader->bin->info.grf_used);
 #endif
    };
 
    anv_shader_emit_merge(batch, shader, hs.hs, hs_dwords, GENX(3DSTATE_HS), hs) {
 #if GFX_VERx10 >= 125
-      hs.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                          shader->prog_data->total_scratch,
-                                                          false);
+      hs.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, false);
 #else
       hs.PerThreadScratchSpace = get_scratch_space(shader);
       hs.ScratchSpaceBasePointer = get_scratch_address(device, shader);
@@ -674,9 +685,7 @@ emit_hs_shader(struct anv_batch *batch,
       anv_shader_emit_merge(batch, shader, hs.hs_protected,
                             hs_dwords, GENX(3DSTATE_HS), hs) {
 #if GFX_VERx10 >= 125
-         hs.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                             shader->prog_data->total_scratch,
-                                                             false);
+         hs.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, true);
 #else
          hs.PerThreadScratchSpace = get_scratch_space(shader);
          hs.ScratchSpaceBasePointer = get_scratch_address(device, shader);
@@ -691,8 +700,6 @@ emit_ds_shader(struct anv_batch *batch,
                struct anv_shader *shader)
 {
    const struct intel_device_info *devinfo = device->info;
-   const struct brw_tes_prog_data *tes_prog_data =
-      get_shader_tes_prog_data(shader);
 
    anv_shader_emit(batch, shader, ds.te, GENX(3DSTATE_TE), te) {
       te.TEEnable = true;
@@ -724,37 +731,36 @@ emit_ds_shader(struct anv_batch *batch,
    anv_shader_emit_tmp(batch, ds_dwords, GENX(3DSTATE_DS), ds) {
       ds.Enable = true;
       ds.StatisticsEnable = true;
-      ds.KernelStartPointer = shader->kernel.offset;
+      ds.KernelStartPointer = anv_shader_get_pointer(device, &shader->kernel);
       ds.SamplerCount = get_sampler_count(device, shader);
       ds.BindingTableEntryCount = get_surface_count(device, shader);
       ds.MaximumNumberofThreads = devinfo->max_tes_threads - 1;
 
-      ds.PatchURBEntryReadLength = tes_prog_data->base.urb_read_length;
+      ds.PatchURBEntryReadLength = shader->bin->info.vue.urb_read_length;
       ds.PatchURBEntryReadOffset = 0;
       ds.DispatchGRFStartRegisterForURBData =
-         tes_prog_data->base.base.dispatch_grf_start_reg;
+         shader->bin->info.dispatch_grf_start_reg;
 
       ds.DispatchMode = DISPATCH_MODE_SIMD8_SINGLE_PATCH;
 
       ds.UserClipDistanceClipTestEnableBitmask =
-         tes_prog_data->base.clip_distance_mask;
+         shader->bin->info.vue.clip_distance_mask;
       ds.UserClipDistanceCullTestEnableBitmask =
-         tes_prog_data->base.cull_distance_mask;
+         shader->bin->info.vue.cull_distance_mask;
 
 #if GFX_VER >= 12
-      ds.PrimitiveIDNotRequired = !tes_prog_data->include_primitive_id;
+      ds.PrimitiveIDNotRequired = !shader->bin->info.tes.include_primitive_id;
 #endif
 
 #if GFX_VER >= 30
-      ds.RegistersPerThread = ptl_register_blocks(tes_prog_data->base.base.grf_used);
+      ds.RegistersPerThread =
+         intel_register_blocks(devinfo, shader->bin->info.grf_used);
 #endif
    }
 
    anv_shader_emit_merge(batch, shader, ds.ds, ds_dwords, GENX(3DSTATE_DS), ds) {
 #if GFX_VERx10 >= 125
-      ds.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                          shader->prog_data->total_scratch,
-                                                          false);
+      ds.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, false);
 #else
       ds.PerThreadScratchSpace = get_scratch_space(shader);
       ds.ScratchSpaceBasePointer = get_scratch_address(device, shader);
@@ -764,9 +770,7 @@ emit_ds_shader(struct anv_batch *batch,
       anv_shader_emit_merge(batch, shader, ds.ds_protected,
                             ds_dwords, GENX(3DSTATE_DS), ds) {
 #if GFX_VERx10 >= 125
-         ds.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                             shader->prog_data->total_scratch,
-                                                             true);
+         ds.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, true);
 #else
          ds.PerThreadScratchSpace = get_scratch_space(shader);
          ds.ScratchSpaceBasePointer = get_scratch_address(device, shader);
@@ -781,58 +785,55 @@ emit_gs_shader(struct anv_batch *batch,
                struct anv_shader *shader)
 {
    const struct intel_device_info *devinfo = device->info;
-   const struct brw_gs_prog_data *gs_prog_data =
-      get_shader_gs_prog_data(shader);
 
    uint32_t gs_dwords[GENX(3DSTATE_GS_length)];
    anv_shader_emit_tmp(batch, gs_dwords, GENX(3DSTATE_GS), gs) {
       gs.Enable                  = true;
       gs.StatisticsEnable        = true;
-      gs.KernelStartPointer      = shader->kernel.offset;
+      gs.KernelStartPointer      = anv_shader_get_pointer(device, &shader->kernel);
 #if GFX_VER < 20
-      gs.DispatchMode            = gs_prog_data->base.dispatch_mode;
+      gs.DispatchMode            = shader->bin->info.vue.dispatch_mode;
 #endif
 
       gs.SingleProgramFlow       = false;
       gs.VectorMaskEnable        = false;
       gs.SamplerCount            = get_sampler_count(device, shader);
       gs.BindingTableEntryCount  = get_surface_count(device, shader);
-      gs.IncludeVertexHandles    = gs_prog_data->base.include_vue_handles;
-      gs.IncludePrimitiveID      = gs_prog_data->include_primitive_id;
+      gs.IncludeVertexHandles    = shader->bin->info.vue.include_vue_handles;
+      gs.IncludePrimitiveID      = shader->bin->info.gs.include_primitive_id;
 
       gs.MaximumNumberofThreads  = devinfo->max_gs_threads - 1;
 
-      gs.OutputVertexSize        = gs_prog_data->output_vertex_size_hwords * 2 - 1;
-      gs.OutputTopology          = gs_prog_data->output_topology;
-      gs.ControlDataFormat       = gs_prog_data->control_data_format;
-      gs.ControlDataHeaderSize   = gs_prog_data->control_data_header_size_hwords;
-      gs.InstanceControl         = MAX2(gs_prog_data->invocations, 1) - 1;
+      gs.OutputVertexSize        = shader->bin->info.gs.output_vertex_size_hwords * 2 - 1;
+      gs.OutputTopology          = shader->bin->info.gs.output_topology;
+      gs.ControlDataFormat       = shader->bin->info.gs.control_data_format;
+      gs.ControlDataHeaderSize   = shader->bin->info.gs.control_data_header_size_hwords;
+      gs.InstanceControl         = MAX2(shader->bin->info.gs.invocations, 1) - 1;
 
-      gs.ExpectedVertexCount     = gs_prog_data->vertices_in;
-      gs.StaticOutput            = gs_prog_data->static_vertex_count >= 0;
-      gs.StaticOutputVertexCount = gs_prog_data->static_vertex_count >= 0 ?
-                                   gs_prog_data->static_vertex_count : 0;
+      gs.ExpectedVertexCount     = shader->bin->info.gs.vertices_in;
+      gs.StaticOutput            = shader->bin->info.gs.static_vertex_count >= 0;
+      gs.StaticOutputVertexCount = shader->bin->info.gs.static_vertex_count >= 0 ?
+                                   shader->bin->info.gs.static_vertex_count : 0;
 
       gs.VertexURBEntryReadOffset = 0;
-      gs.VertexURBEntryReadLength = gs_prog_data->base.urb_read_length;
+      gs.VertexURBEntryReadLength = shader->bin->info.vue.urb_read_length;
       gs.DispatchGRFStartRegisterForURBData =
-         gs_prog_data->base.base.dispatch_grf_start_reg;
+         shader->bin->info.dispatch_grf_start_reg;
 
       gs.UserClipDistanceClipTestEnableBitmask =
-         gs_prog_data->base.clip_distance_mask;
+         shader->bin->info.vue.clip_distance_mask;
       gs.UserClipDistanceCullTestEnableBitmask =
-         gs_prog_data->base.cull_distance_mask;
+         shader->bin->info.vue.cull_distance_mask;
 
 #if GFX_VER >= 30
-      gs.RegistersPerThread = ptl_register_blocks(gs_prog_data->base.base.grf_used);
+      gs.RegistersPerThread =
+         intel_register_blocks(devinfo, shader->bin->info.grf_used);
 #endif
    }
 
    anv_shader_emit_merge(batch, shader, gs.gs, gs_dwords, GENX(3DSTATE_GS), gs) {
 #if GFX_VERx10 >= 125
-      gs.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                          shader->prog_data->total_scratch,
-                                                          false);
+      gs.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, false);
 #else
       gs.PerThreadScratchSpace = get_scratch_space(shader);
       gs.ScratchSpaceBasePointer = get_scratch_address(device, shader);
@@ -842,9 +843,7 @@ emit_gs_shader(struct anv_batch *batch,
       anv_shader_emit_merge(batch, shader, gs.gs_protected,
                             gs_dwords, GENX(3DSTATE_GS), gs) {
 #if GFX_VERx10 >= 125
-         gs.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                             shader->prog_data->total_scratch,
-                                                             true);
+         gs.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, true);
 #else
          gs.PerThreadScratchSpace = get_scratch_space(shader);
          gs.ScratchSpaceBasePointer = get_scratch_address(device, shader);
@@ -860,10 +859,8 @@ emit_task_shader(struct anv_batch *batch,
                  struct anv_shader *shader)
 {
    const struct intel_device_info *devinfo = device->info;
-   const struct brw_task_prog_data *task_prog_data =
-      get_shader_task_prog_data(shader);
    const struct intel_cs_dispatch_info task_dispatch =
-      brw_cs_get_dispatch_info(devinfo, &task_prog_data->base, NULL);
+      brw_cs_get_dispatch_info(devinfo, &shader->bin->info, NULL);
 
    uint32_t task_control_dwords[GENX(3DSTATE_TASK_CONTROL_length)];
    anv_shader_emit_tmp(batch, task_control_dwords, GENX(3DSTATE_TASK_CONTROL), tc) {
@@ -874,21 +871,17 @@ emit_task_shader(struct anv_batch *batch,
 
    anv_shader_emit_merge(batch, shader, ts.control,
                          task_control_dwords, GENX(3DSTATE_TASK_CONTROL), tc) {
-      tc.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                          shader->prog_data->total_scratch,
-                                                          false);
+      tc.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, false);
    }
    if (device_needs_protected(device)) {
       anv_shader_emit_merge(batch, shader, ts.control_protected,
                             task_control_dwords, GENX(3DSTATE_TASK_CONTROL), tc) {
-         tc.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                             shader->prog_data->total_scratch,
-                                                             true);
+         tc.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, true);
       }
    }
 
    anv_shader_emit(batch, shader, ts.shader, GENX(3DSTATE_TASK_SHADER), task) {
-      task.KernelStartPointer                = shader->kernel.offset;
+      task.KernelStartPointer                = anv_shader_get_pointer(device, &shader->kernel);
       task.SIMDSize                          = task_dispatch.simd_size / 16;
       task.MessageSIMD                       = task.SIMDSize;
       task.NumberofThreadsinGPGPUThreadGroup = task_dispatch.threads;
@@ -896,22 +889,23 @@ emit_task_shader(struct anv_batch *batch,
       task.LocalXMaximum                     = task_dispatch.group_size - 1;
       task.EmitLocalIDX                      = true;
 
-      task.NumberofBarriers                  = task_prog_data->base.uses_barrier;
+      task.NumberofBarriers                  = shader->bin->info.wg.uses_barrier;
       task.SharedLocalMemorySize             =
-         intel_compute_slm_encode_size(GFX_VER, task_prog_data->base.base.total_shared);
+         intel_compute_slm_encode_size(GFX_VER, shader->bin->info.total_shared);
       task.PreferredSLMAllocationSize        =
          intel_compute_preferred_slm_calc_encode_size(devinfo,
-                                                      task_prog_data->base.base.total_shared,
+                                                      shader->bin->info.total_shared,
                                                       task_dispatch.group_size,
                                                       task_dispatch.simd_size);
 
       task.EmitInlineParameter = shader->bind_map.inline_dwords_count > 0;
       task.IndirectDataLength = align(shader->bind_map.push_ranges[0].length * 32, 64);
 
-      task.XP0Required = task_prog_data->uses_drawid;
+      task.XP0Required = shader->bin->info.task.uses_drawid;
 
 #if GFX_VER >= 30
-      task.RegistersPerThread = ptl_register_blocks(task_prog_data->base.base.grf_used);
+      task.RegistersPerThread =
+         intel_register_blocks(devinfo, shader->bin->info.grf_used);
 #endif
    }
 
@@ -932,10 +926,8 @@ emit_mesh_shader(struct anv_batch *batch,
                  struct anv_shader *shader)
 {
    const struct intel_device_info *devinfo = device->info;
-   const struct brw_mesh_prog_data *mesh_prog_data =
-      get_shader_mesh_prog_data(shader);
    const struct intel_cs_dispatch_info mesh_dispatch =
-      brw_cs_get_dispatch_info(devinfo, &mesh_prog_data->base, NULL);
+      brw_cs_get_dispatch_info(devinfo, &shader->bin->info, NULL);
 
    uint32_t mesh_control_dwords[GENX(3DSTATE_MESH_CONTROL_length)];
    anv_shader_emit_tmp(batch, mesh_control_dwords, GENX(3DSTATE_MESH_CONTROL), mc) {
@@ -943,32 +935,28 @@ emit_mesh_shader(struct anv_batch *batch,
       mc.StatisticsEnable = true;
       mc.MaximumNumberofThreadGroups = 511;
 #if GFX_VER >= 20
-      mc.VPandRTAIndexAutostripEnable = mesh_prog_data->autostrip_enable;
+      mc.VPandRTAIndexAutostripEnable = shader->bin->info.mesh.autostrip_enable;
 #endif
    }
 
    anv_shader_emit_merge(batch, shader, ms.control,
                          mesh_control_dwords, GENX(3DSTATE_MESH_CONTROL), mc) {
-      mc.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                          shader->prog_data->total_scratch,
-                                                          false);
+      mc.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, false);
    }
    if (device_needs_protected(device)) {
       anv_shader_emit_merge(batch, shader, ms.control_protected,
                             mesh_control_dwords, GENX(3DSTATE_MESH_CONTROL), mc) {
-         mc.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                             shader->prog_data->total_scratch,
-                                                             true);
+         mc.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, true);
       }
    }
 
    const unsigned output_topology =
-      mesh_prog_data->primitive_type == MESA_PRIM_POINTS ? OUTPUT_POINT :
-      mesh_prog_data->primitive_type == MESA_PRIM_LINES  ? OUTPUT_LINE :
+      shader->bin->info.mesh.primitive_type == MESA_PRIM_POINTS ? OUTPUT_POINT :
+      shader->bin->info.mesh.primitive_type == MESA_PRIM_LINES  ? OUTPUT_LINE :
                                                              OUTPUT_TRI;
 
    uint32_t index_format;
-   switch (mesh_prog_data->index_format) {
+   switch (shader->bin->info.mesh.index_format) {
    case BRW_INDEX_FORMAT_U32:
       index_format = INDEX_U32;
       break;
@@ -980,7 +968,7 @@ emit_mesh_shader(struct anv_batch *batch,
    }
 
    anv_shader_emit(batch, shader, ms.shader, GENX(3DSTATE_MESH_SHADER), mesh) {
-      mesh.KernelStartPointer                = shader->kernel.offset;
+      mesh.KernelStartPointer                = anv_shader_get_pointer(device, &shader->kernel);
       mesh.SIMDSize                          = mesh_dispatch.simd_size / 16;
       mesh.MessageSIMD                       = mesh.SIMDSize;
       mesh.NumberofThreadsinGPGPUThreadGroup = mesh_dispatch.threads;
@@ -988,29 +976,30 @@ emit_mesh_shader(struct anv_batch *batch,
       mesh.LocalXMaximum                     = mesh_dispatch.group_size - 1;
       mesh.EmitLocalIDX                      = true;
 
-      mesh.MaximumPrimitiveCount             = MAX2(mesh_prog_data->map.max_primitives, 1) - 1;
+      mesh.MaximumPrimitiveCount             = MAX2(shader->bin->info.mesh.map.max_primitives, 1) - 1;
       mesh.OutputTopology                    = output_topology;
-      mesh.PerVertexDataPitch                = mesh_prog_data->map.per_vertex_stride / 32;
-      mesh.PerPrimitiveDataPresent           = mesh_prog_data->map.per_primitive_stride > 0;
-      mesh.PerPrimitiveDataPitch             = mesh_prog_data->map.per_primitive_stride / 32;
+      mesh.PerVertexDataPitch                = shader->bin->info.mesh.map.per_vertex_stride / 32;
+      mesh.PerPrimitiveDataPresent           = shader->bin->info.mesh.map.per_primitive_stride > 0;
+      mesh.PerPrimitiveDataPitch             = shader->bin->info.mesh.map.per_primitive_stride / 32;
       mesh.IndexFormat                       = index_format;
 
-      mesh.NumberofBarriers                  = mesh_prog_data->base.uses_barrier;
+      mesh.NumberofBarriers                  = shader->bin->info.wg.uses_barrier;
       mesh.SharedLocalMemorySize             =
-         intel_compute_slm_encode_size(GFX_VER, mesh_prog_data->base.base.total_shared);
+         intel_compute_slm_encode_size(GFX_VER, shader->bin->info.total_shared);
       mesh.PreferredSLMAllocationSize        =
          intel_compute_preferred_slm_calc_encode_size(devinfo,
-                                                      mesh_prog_data->base.base.total_shared,
+                                                      shader->bin->info.total_shared,
                                                       mesh_dispatch.group_size,
                                                       mesh_dispatch.simd_size);
 
       mesh.EmitInlineParameter = shader->bind_map.inline_dwords_count > 0;
       mesh.IndirectDataLength = align(shader->bind_map.push_ranges[0].length * 32, 64);
 
-      mesh.XP0Required = mesh_prog_data->uses_drawid;
+      mesh.XP0Required = shader->bin->info.mesh.uses_drawid;
 
 #if GFX_VER >= 30
-      mesh.RegistersPerThread = ptl_register_blocks(mesh_prog_data->base.base.grf_used);
+      mesh.RegistersPerThread =
+         intel_register_blocks(devinfo, shader->bin->info.grf_used);
 #endif
    }
 
@@ -1022,9 +1011,9 @@ emit_mesh_shader(struct anv_batch *batch,
    }
 
    anv_shader_emit(batch, shader, ms.clip, GENX(3DSTATE_CLIP_MESH), clip_mesh) {
-      clip_mesh.PrimitiveHeaderEnable = mesh_prog_data->map.has_per_primitive_header;
-      clip_mesh.UserClipDistanceClipTestEnableBitmask = mesh_prog_data->clip_distance_mask;
-      clip_mesh.UserClipDistanceCullTestEnableBitmask = mesh_prog_data->cull_distance_mask;
+      clip_mesh.PrimitiveHeaderEnable = shader->bin->info.mesh.map.has_per_primitive_header;
+      clip_mesh.UserClipDistanceClipTestEnableBitmask = shader->bin->info.mesh.clip_distance_mask;
+      clip_mesh.UserClipDistanceCullTestEnableBitmask = shader->bin->info.mesh.cull_distance_mask;
    }
 
    /* Disable streamout */
@@ -1038,15 +1027,15 @@ emit_ps_shader(struct anv_batch *batch,
                struct anv_shader *shader)
 {
    const struct intel_device_info *devinfo = device->info;
-   const struct brw_fs_prog_data *fs_prog_data =
-      get_shader_fs_prog_data(shader);
+   const struct intel_shader_info *info = &shader->bin->info;
 
    uint32_t ps_dwords[GENX(3DSTATE_PS_length)];
    anv_shader_emit_tmp(batch, ps_dwords, GENX(3DSTATE_PS), ps) {
 #if GFX_VER == 12
-      assert(fs_prog_data->dispatch_multi == 0 ||
-             (fs_prog_data->dispatch_multi == 16 && fs_prog_data->max_polygons == 2));
-      ps.DualSIMD8DispatchEnable = fs_prog_data->dispatch_multi;
+      assert(shader->bin->info.fs.dispatch_multi == 0 ||
+             (shader->bin->info.fs.dispatch_multi == 16 &&
+              shader->bin->info.fs.max_polygons == 2));
+      ps.DualSIMD8DispatchEnable = shader->bin->info.fs.dispatch_multi;
       /* XXX - No major improvement observed from enabling
        *       overlapping subspans, but it could be helpful
        *       in theory when the requirements listed on the
@@ -1056,25 +1045,24 @@ emit_ps_shader(struct anv_batch *batch,
 #endif
 
       ps.SingleProgramFlow          = false;
-      ps.VectorMaskEnable           = fs_prog_data->uses_vmask;
+      ps.VectorMaskEnable           = info->fs.uses_vmask;
       ps.SamplerCount               = get_sampler_count(device, shader);
       ps.BindingTableEntryCount     = get_surface_count(device, shader);
 #if GFX_VER < 20
-      ps.PushConstantEnable         = fs_prog_data->base.push_sizes[0] > 0;
+      ps.PushConstantEnable         = shader->bin->info.push_layout.push_sizes[0] > 0;
 #endif
 
       ps.MaximumNumberofThreadsPerPSD = devinfo->max_threads_per_psd - 1;
 
 #if GFX_VER >= 30
-      ps.RegistersPerThread = ptl_register_blocks(fs_prog_data->base.grf_used);
+      ps.RegistersPerThread =
+         intel_register_blocks(devinfo, shader->bin->info.grf_used);
 #endif
    }
 
    anv_shader_emit_merge(batch, shader, ps.ps, ps_dwords, GENX(3DSTATE_PS), ps) {
 #if GFX_VERx10 >= 125
-      ps.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                          shader->prog_data->total_scratch,
-                                                          false);
+      ps.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, false);
 #else
       ps.PerThreadScratchSpace = get_scratch_space(shader);
       ps.ScratchSpaceBasePointer = get_scratch_address(device, shader);
@@ -1084,9 +1072,7 @@ emit_ps_shader(struct anv_batch *batch,
       anv_shader_emit_merge(batch, shader, ps.ps_protected,
                             ps_dwords, GENX(3DSTATE_PS), ps) {
 #if GFX_VERx10 >= 125
-         ps.ScratchSpaceBuffer = anv_shader_get_scratch_surf(batch, device, shader->vk.stage,
-                                                             shader->prog_data->total_scratch,
-                                                             true);
+         ps.ScratchSpaceBuffer = get_scratch_surface(batch, device, shader, true);
 #else
          ps.PerThreadScratchSpace = get_scratch_space(shader);
          ps.ScratchSpaceBasePointer = get_scratch_address(device, shader);
@@ -1097,29 +1083,29 @@ emit_ps_shader(struct anv_batch *batch,
    anv_shader_emit(batch, shader, ps.ps_extra, GENX(3DSTATE_PS_EXTRA), ps) {
       ps.PixelShaderValid              = true;
 #if GFX_VER < 20
-      ps.AttributeEnable               = fs_prog_data->num_varying_inputs > 0;
+      ps.AttributeEnable               = info->fs.num_varying_inputs > 0;
 #endif
-      ps.oMaskPresenttoRenderTarget    = fs_prog_data->uses_omask;
-      ps.PixelShaderComputedDepthMode  = fs_prog_data->computed_depth_mode;
-      ps.PixelShaderUsesSourceDepth    = fs_prog_data->uses_src_depth;
-      ps.PixelShaderUsesSourceW        = fs_prog_data->uses_src_w;
+      ps.oMaskPresenttoRenderTarget    = info->fs.uses_omask;
+      ps.PixelShaderComputedDepthMode  = info->fs.computed_depth_mode;
+      ps.PixelShaderUsesSourceDepth    = info->fs.uses_src_depth;
+      ps.PixelShaderUsesSourceW        = info->fs.uses_src_w;
 
-      ps.PixelShaderComputesStencil    = fs_prog_data->computed_stencil;
+      ps.PixelShaderComputesStencil    = info->fs.computed_stencil;
 #if GFX_VER >= 20
-      assert(!fs_prog_data->pulls_bary);
+      assert(!info->fs.pulls_bary);
 #else
-      ps.PixelShaderPullsBary          = fs_prog_data->pulls_bary;
+      ps.PixelShaderPullsBary          = info->fs.pulls_bary;
 #endif
 
 #if GFX_VER >= 11
       ps.PixelShaderRequiresSubpixelSampleOffsets =
-         fs_prog_data->uses_sample_offsets;
+         info->fs.uses_sample_offsets;
       ps.PixelShaderRequiresNonPerspectiveBaryPlaneCoefficients =
-         fs_prog_data->uses_npc_bary_coefficients;
+         info->fs.uses_npc_bary_coefficients;
       ps.PixelShaderRequiresPerspectiveBaryPlaneCoefficients =
-         fs_prog_data->uses_pc_bary_coefficients;
+         info->fs.uses_pc_bary_coefficients;
       ps.PixelShaderRequiresSourceDepthandorWPlaneCoefficients =
-         fs_prog_data->uses_depth_w_coefficients;
+         info->fs.uses_depth_w_coefficients;
 #endif
    }
 
@@ -1129,9 +1115,9 @@ emit_ps_shader(struct anv_batch *batch,
       wm.LineAntialiasingRegionWidth         = _10pixels;
       wm.PointRasterizationRule              = RASTRULE_UPPER_LEFT;
 
-      if (fs_prog_data->early_fragment_tests) {
+      if (info->fs.early_fragment_tests) {
          wm.EarlyDepthStencilControl         = EDSC_PREPS;
-      } else if (fs_prog_data->has_side_effects) {
+      } else if (info->fs.has_side_effects) {
          wm.EarlyDepthStencilControl         = EDSC_PSEXEC;
       } else {
          wm.EarlyDepthStencilControl         = EDSC_NORMAL;
@@ -1145,122 +1131,201 @@ emit_cs_shader(struct anv_batch *batch,
                struct anv_shader *shader)
 {
    const struct intel_device_info *devinfo = device->info;
-   const struct brw_cs_prog_data *cs_prog_data =
-      get_shader_cs_prog_data(shader);
+   const intel_shader_bin *bin = shader->bin;
    const struct intel_cs_dispatch_info dispatch =
-      brw_cs_get_dispatch_info(devinfo, cs_prog_data, NULL);
+      brw_cs_get_dispatch_info(devinfo, &bin->info, NULL);
+   UNUSED const enum intel_compute_walk_order walk_order =
+      anv_compute_walk_order(device->physical->drirc.perf.force_preferred_walk_order,
+                             bin->info.cs.walk_order);
 
-#if GFX_VERx10 >= 125
-   struct GENX(COMPUTE_WALKER_BODY) walker =  {
-      /* HSD 14016252163: Use of Morton walk order (and batching using a batch
-       * size of 4) is expected to increase sampler cache hit rates by
-       * increasing sample address locality within a subslice.
-       */
-#if GFX_VER >= 30
-      .DispatchWalkOrder        = cs_prog_data->uses_sampler ?
-                                  MortonWalk : LinearWalk,
-      .ThreadGroupBatchSize     = cs_prog_data->uses_sampler ?
-                                  TG_BATCH_4 : TG_BATCH_1,
-#endif
-      .SIMDSize                       = dispatch.simd_size / 16,
-      .MessageSIMD                    = dispatch.simd_size / 16,
-      .GenerateLocalID                = cs_prog_data->generate_local_id != 0,
-      .EmitLocal                      = cs_prog_data->generate_local_id,
-      .WalkOrder                      = cs_prog_data->walk_order,
-      .TileLayout                     = cs_prog_data->walk_order == INTEL_WALK_ORDER_YXZ ?
-                                        TileY32bpe : Linear,
-      .LocalXMaximum                  = cs_prog_data->local_size[0] - 1,
-      .LocalYMaximum                  = cs_prog_data->local_size[1] - 1,
-      .LocalZMaximum                  = cs_prog_data->local_size[2] - 1,
-      .PostSync                       = {
-         .MOCS                        = anv_mocs(device, NULL, 0),
-      },
-      .InterfaceDescriptor            = {
-         .KernelStartPointer                = shader->kernel.offset,
-         .SamplerCount                      = get_sampler_count(device, shader),
-         .BindingTableEntryCount            = MIN2(get_surface_count(device, shader), 31),
-         .NumberofThreadsinGPGPUThreadGroup = dispatch.threads,
-         .SharedLocalMemorySize             = intel_compute_slm_encode_size(
-            GFX_VER, cs_prog_data->base.total_shared),
-         .PreferredSLMAllocationSize        = intel_compute_preferred_slm_calc_encode_size(
-            devinfo, cs_prog_data->base.total_shared,
-            dispatch.group_size, dispatch.simd_size),
-         .NumberOfBarriers                  = cs_prog_data->uses_barrier,
-#if GFX_VER >= 30
-         .RegistersPerThread                = ptl_register_blocks(cs_prog_data->base.grf_used),
-#endif
-      },
-      .EmitInlineParameter            = shader->bind_map.inline_dwords_count > 0,
-   };
+   if (GFX_VERx10 >= 350 && device->physical->uses_efficient_64bit) {
+#if GFX_VERx10 >= 350
+      uint8_t pixel_async_compute_thread_limit;
+      uint8_t z_pass_async_compute_thread_limit;
+      uint8_t np_z_async_throttle_settings;
+      const bool slm_or_barrier_enabled =
+         bin->info.total_shared != 0 || bin->info.wg.uses_barrier;
 
-   assert(ARRAY_SIZE(shader->cs.gfx125.compute_walker_body) >=
-          GENX(COMPUTE_WALKER_BODY_length));
-   GENX(COMPUTE_WALKER_BODY_pack)(NULL,
-                                  shader->cs.gfx125.compute_walker_body,
-                                  &walker);
-#else
-   const uint32_t vfe_curbe_allocation =
-      align(cs_prog_data->push.per_thread.regs * dispatch.threads +
-            cs_prog_data->push.cross_thread.regs, 2);
+      intel_compute_engine_async_threads_limit(device->info, dispatch.threads,
+                                               slm_or_barrier_enabled,
+                                               bin->info.cs.uses_fence,
+                                               &pixel_async_compute_thread_limit,
+                                               &z_pass_async_compute_thread_limit,
+                                               &np_z_async_throttle_settings);
 
-   anv_shader_emit(batch, shader, cs.gfx9.vfe, GENX(MEDIA_VFE_STATE), vfe) {
-      vfe.StackSize              = 0;
-      vfe.MaximumNumberofThreads =
-         devinfo->max_cs_threads * devinfo->subslice_total - 1;
-      vfe.NumberofURBEntries     = 2;
-#if GFX_VER < 11
-      vfe.ResetGatewayTimer      = true;
-#endif
-      vfe.URBEntryAllocationSize = 2;
-      vfe.CURBEAllocationSize    = vfe_curbe_allocation;
-
-      if (cs_prog_data->base.total_scratch) {
-         /* Broadwell's Per Thread Scratch Space is in the range [0, 11]
-          * where 0 = 1k, 1 = 2k, 2 = 4k, ..., 11 = 2M.
+      struct GENX(COMPUTE_WALKER_BODY_2) walker =  {
+         .MaximumNumberofThreads = devinfo->max_cs_threads * devinfo->subslice_total,
+         .StackIDControl         = genX(compute_walker2_get_stack_id_control_value)(device),
+         .SIMDSize               = dispatch.simd_size / 16,
+         .MessageSIMD            = dispatch.simd_size / 16,
+         .GenerateLocalID        = bin->info.cs.generate_local_id != 0,
+         .EmitLocal              = bin->info.cs.generate_local_id,
+         .EmitInlineParameter    = true,
+         .WalkOrder              = walk_order,
+         .TileLayout             = walk_order == INTEL_WALK_ORDER_YXZ ?
+                                   TL_TileY32bpe : TL_Linear,
+         /* Y order spreads the workgroups of a matrix multiply over the L3
+          * banks.
           */
-         vfe.PerThreadScratchSpace = ffs(cs_prog_data->base.total_scratch) - 11;
-         vfe.ScratchSpaceBasePointer = get_scratch_address(device, shader);
+         .DispatchWalkOrder      = bin->info.cs.uses_sampler ?
+                                   DWO_Morton2x2XYWalk :
+                                   bin->info.wg.uses_systolic ?
+                                   DWO_Yorderwalk : DWO_LinearWalk,
+         .ThreadGroupBatchSize   = bin->info.cs.uses_sampler ?
+                                   TGBS_TG_BATCH_4 : TGBS_TG_BATCH_1,
+         .OverDispatchControl    = bin->info.ray_queries ?
+                                   device->physical->drirc.perf.cs_ray_query_overdispatch :
+                                   device->physical->drirc.perf.cs_overdispatch,
+         .ExecutionMask          = dispatch.right_mask,
+         .LocalXMaximum          = bin->info.wg.local_size[0] - 1,
+         .LocalYMaximum          = bin->info.wg.local_size[1] - 1,
+         .LocalZMaximum          = bin->info.wg.local_size[2] - 1,
+         .Post_sync_opn0.MOCS    = anv_mocs(device, NULL, 0),
+         .Post_sync_opn1.MOCS    = anv_mocs(device, NULL, 0),
+         .Post_sync_opn2.MOCS    = anv_mocs(device, NULL, 0),
+         .Post_sync_opn3.MOCS    = anv_mocs(device, NULL, 0),
+         .InterfaceDescriptor    = (struct GENX(INTERFACE_DESCRIPTOR_DATA_2)) {
+            .KernelStartPointer                 = anv_shader_get_pointer(device, &shader->kernel),
+            .RegistersPerThread                 =
+               intel_register_blocks(devinfo, bin->info.grf_used),
+            .NumberofThreadsinGPGPUThreadGroup  = dispatch.threads,
+            .ThreadGroupDispatchSize            = intel_compute_threads_group_dispatch_size_walker_2(dispatch.threads),
+            .SharedLocalMemorySize              = intel_compute_slm_encode_size(
+               GFX_VER, bin->info.total_shared),
+            .PreferredSLMAllocationSize         = intel_compute_preferred_slm_calc_encode_size(
+               devinfo, bin->info.total_shared,
+               dispatch.group_size, dispatch.simd_size),
+            .NumberOfBarriers                   = bin->info.wg.uses_barrier,
+            .PSAsyncThreadLimit                 = pixel_async_compute_thread_limit,
+            .ZPassAsyncComputeThreadLimit       = z_pass_async_compute_thread_limit,
+            .NP_ZAsyncThrottlesettings          = np_z_async_throttle_settings,
+         },
+      };
+
+      assert(ARRAY_SIZE(shader->cs.gfx350.compute_walker_body_2) >=
+             GENX(COMPUTE_WALKER_BODY_2_length));
+      GENX(COMPUTE_WALKER_BODY_2_pack)(batch,
+                                       shader->cs.gfx350.compute_walker_body_2,
+                                       &walker);
+#endif /* GFX_VERx10 >= 350 */
+   } else {
+#if GFX_VERx10 >= 125
+      struct GENX(COMPUTE_WALKER_BODY) walker =  {
+         /* HSD 14016252163: Use of Morton walk order (and batching using a batch
+          * size of 4) is expected to increase sampler cache hit rates by
+          * increasing sample address locality within a subslice.
+          */
+#if GFX_VER >= 30
+         /* Y order spreads the workgroups of a matrix multiply over the L3
+          * banks.
+          */
+         .DispatchWalkOrder              = bin->info.cs.uses_sampler ?
+                                           MortonWalk :
+                                           bin->info.wg.uses_systolic ?
+                                           Yorderwalk : LinearWalk,
+         .ThreadGroupBatchSize           = bin->info.cs.uses_sampler ?
+                                           TG_BATCH_4 : TG_BATCH_1,
+#endif
+         .SIMDSize                       = dispatch.simd_size / 16,
+         .MessageSIMD                    = dispatch.simd_size / 16,
+         .GenerateLocalID                = bin->info.cs.generate_local_id != 0,
+         .EmitLocal                      = bin->info.cs.generate_local_id,
+         .WalkOrder                      = walk_order,
+         .TileLayout                     = walk_order == INTEL_WALK_ORDER_YXZ ?
+                                           TileY32bpe : Linear,
+         .LocalXMaximum                  = bin->info.wg.local_size[0] - 1,
+         .LocalYMaximum                  = bin->info.wg.local_size[1] - 1,
+         .LocalZMaximum                  = bin->info.wg.local_size[2] - 1,
+         .PostSync                       = {
+            .MOCS                        = anv_mocs(device, NULL, 0),
+         },
+         .InterfaceDescriptor            = {
+            .KernelStartPointer                = anv_shader_get_pointer(device, &shader->kernel),
+            .SamplerCount                      = get_sampler_count(device, shader),
+            .BindingTableEntryCount            = MIN2(get_surface_count(device, shader), 31),
+            .NumberofThreadsinGPGPUThreadGroup = dispatch.threads,
+            .SharedLocalMemorySize             = intel_compute_slm_encode_size(
+               GFX_VER, bin->info.total_shared),
+            .PreferredSLMAllocationSize        = intel_compute_preferred_slm_calc_encode_size(
+               devinfo, bin->info.total_shared,
+               dispatch.group_size, dispatch.simd_size),
+            .NumberOfBarriers                  = bin->info.wg.uses_barrier,
+#if GFX_VER >= 30
+            .RegistersPerThread                =
+               intel_register_blocks(devinfo, bin->info.grf_used),
+#endif
+         },
+         .EmitInlineParameter            = shader->bind_map.inline_dwords_count > 0,
+      };
+
+      assert(ARRAY_SIZE(shader->cs.gfx125.compute_walker_body) >=
+             GENX(COMPUTE_WALKER_BODY_length));
+      GENX(COMPUTE_WALKER_BODY_pack)(batch,
+                                     shader->cs.gfx125.compute_walker_body,
+                                     &walker);
+#else
+      const uint32_t vfe_curbe_allocation =
+         align(bin->info.cs.push.per_thread.regs * dispatch.threads +
+               bin->info.cs.push.cross_thread.regs, 2);
+
+      anv_shader_emit(batch, shader, cs.gfx9.vfe, GENX(MEDIA_VFE_STATE), vfe) {
+         vfe.StackSize              = 0;
+         vfe.MaximumNumberofThreads = devinfo->max_cs_threads * devinfo->subslice_total - 1;
+         vfe.NumberofURBEntries     = 2;
+#if GFX_VER < 11
+         vfe.ResetGatewayTimer      = true;
+#endif
+         vfe.URBEntryAllocationSize = 2;
+         vfe.CURBEAllocationSize    = vfe_curbe_allocation;
+
+         if (bin->info.total_scratch) {
+            /* Broadwell's Per Thread Scratch Space is in the range [0, 11]
+             * where 0 = 1k, 1 = 2k, 2 = 4k, ..., 11 = 2M.
+             */
+            vfe.PerThreadScratchSpace = ffs(bin->info.total_scratch) - 11;
+            vfe.ScratchSpaceBasePointer = get_scratch_address(device, shader);
+         }
       }
-   }
 
-   struct GENX(INTERFACE_DESCRIPTOR_DATA) desc = {
-      .KernelStartPointer     =
-         shader->kernel.offset +
-         brw_cs_prog_data_prog_offset(cs_prog_data, dispatch.simd_size),
+      struct GENX(INTERFACE_DESCRIPTOR_DATA) desc = {
+         .KernelStartPointer     =
+            anv_shader_get_pointer(device, &shader->kernel) +
+            intel_shader_info_cs_prog_offset(&bin->info, dispatch.simd_size),
 
-      .SamplerCount           = get_sampler_count(device, shader),
-      .BindingTableEntryCount = MIN2(get_surface_count(device, shader), 31),
-      .BarrierEnable          = cs_prog_data->uses_barrier,
-      .SharedLocalMemorySize  =
-         intel_compute_slm_encode_size(GFX_VER, cs_prog_data->base.total_shared),
+         .SamplerCount           = get_sampler_count(device, shader),
+         .BindingTableEntryCount = MIN2(get_surface_count(device, shader), 31),
+         .BarrierEnable          = bin->info.wg.uses_barrier,
+         .SharedLocalMemorySize  = intel_compute_slm_encode_size(
+            GFX_VER, bin->info.total_shared),
 
-      .ConstantURBEntryReadOffset = 0,
-      .ConstantURBEntryReadLength = cs_prog_data->push.per_thread.regs,
-      .CrossThreadConstantDataReadLength =
-         cs_prog_data->push.cross_thread.regs,
+         .ConstantURBEntryReadOffset = 0,
+         .ConstantURBEntryReadLength = bin->info.cs.push.per_thread.regs,
+         .CrossThreadConstantDataReadLength =
+            bin->info.cs.push.cross_thread.regs,
 #if GFX_VER >= 12
-      /* TODO: Check if we are missing workarounds and enable mid-thread
-       * preemption.
-       *
-       * We still have issues with mid-thread preemption (it was already
-       * disabled by the kernel on gfx11, due to missing workarounds). It's
-       * possible that we are just missing some workarounds, and could enable
-       * it later, but for now let's disable it to fix a GPU in compute in Car
-       * Chase (and possibly more).
-       */
-      .ThreadPreemptionDisable = true,
+         /* TODO: Check if we are missing workarounds and enable mid-thread
+          * preemption.
+          *
+          * We still have issues with mid-thread preemption (it was already
+          * disabled by the kernel on gfx11, due to missing workarounds). It's
+          * possible that we are just missing some workarounds, and could enable
+          * it later, but for now let's disable it to fix a GPU in compute in Car
+          * Chase (and possibly more).
+          */
+         .ThreadPreemptionDisable = true,
 #endif
 #if GFX_VERx10 >= 125
-      .ThreadGroupDispatchSize =
+         .ThreadGroupDispatchSize =
          intel_compute_threads_group_dispatch_size(dispatch.threads),
 #endif
 
-      .NumberofThreadsinGPGPUThreadGroup = dispatch.threads,
-   };
-   GENX(INTERFACE_DESCRIPTOR_DATA_pack)(batch,
-                                        shader->cs.gfx9.idd,
-                                        &desc);
+         .NumberofThreadsinGPGPUThreadGroup = dispatch.threads,
+      };
+      GENX(INTERFACE_DESCRIPTOR_DATA_pack)(batch,
+                                           shader->cs.gfx9.idd,
+                                           &desc);
 #endif
+   }
 }
 
 void
@@ -1276,35 +1341,57 @@ genX(write_cs_descriptor)(struct anv_dgc_cs_descriptor *desc,
                                 push_range->start : 0),
    };
 
-   const struct brw_cs_prog_data *prog_data =
-      brw_cs_prog_data_const(shader->prog_data);
    const struct intel_cs_dispatch_info dispatch =
-      brw_cs_get_dispatch_info(device->info, prog_data, NULL);
+      brw_cs_get_dispatch_info(device->info, &shader->bin->info, NULL);
 
    desc->right_mask = dispatch.right_mask;
    desc->threads = dispatch.threads;
    desc->simd_size = dispatch.simd_size;
 
 #if GFX_VERx10 >= 125
-   GENX(COMPUTE_WALKER_pack)(NULL, desc->gfx125.compute_walker,
-                             &(struct GENX(COMPUTE_WALKER)) {
-                                GENX(COMPUTE_WALKER_header),
-                                .body = {
-                                   .PostSync.MOCS = anv_mocs(device, NULL, 0),
-                                },
-                             });
+   struct anv_batch batch = {
+      .devinfo = device->info,
+      .relocs = &shader->relocs,
+   };
 
-   assert(sizeof(desc->gfx125.compute_walker) >
-          sizeof(shader->cs.gfx125.compute_walker_body));
-   for (uint32_t i = 0; i < ARRAY_SIZE(shader->cs.gfx125.compute_walker_body); i++)
-      desc->gfx125.compute_walker[1 + i] |= shader->cs.gfx125.compute_walker_body[i];
-   desc->gfx125.inline_dwords_count = bind_map->inline_dwords_count;
-   assert(sizeof(desc->gfx125.inline_dwords) ==
-          sizeof(bind_map->inline_dwords));
-   memcpy(desc->gfx125.inline_dwords,
-          bind_map->inline_dwords,
-          sizeof(bind_map->inline_dwords));
+   if (GFX_VERx10 >= 350 && device->physical->uses_efficient_64bit) {
+#if GFX_VERx10 >= 350
+      GENX(COMPUTE_WALKER_2_pack)(&batch, desc->gfx350.compute_walker_2,
+                                  &(struct GENX(COMPUTE_WALKER_2)) {
+                                     GENX(COMPUTE_WALKER_2_header),
+                                     .body = {
+                                        .Post_sync_opn0.MOCS = anv_mocs(device, NULL, 0),
+                                        .Post_sync_opn1.MOCS = anv_mocs(device, NULL, 0),
+                                        .Post_sync_opn2.MOCS = anv_mocs(device, NULL, 0),
+                                        .Post_sync_opn3.MOCS = anv_mocs(device, NULL, 0),
+                                     },
+                                  });
 
+      assert(sizeof(desc->gfx350.compute_walker_2) >
+             sizeof(shader->cs.gfx350.compute_walker_body_2));
+      for (uint32_t i = 0; i < ARRAY_SIZE(shader->cs.gfx350.compute_walker_body_2); i++)
+         desc->gfx350.compute_walker_2[1 + i] |= shader->cs.gfx350.compute_walker_body_2[i];
+      assert(sizeof(desc->gfx350.inline_dwords) >= bind_map->inline_dwords_count);
+      memcpy(desc->gfx350.inline_dwords, bind_map->inline_dwords,
+             bind_map->inline_dwords_count);
+#endif
+   } else {
+      GENX(COMPUTE_WALKER_pack)(&batch, desc->gfx125.compute_walker,
+                                &(struct GENX(COMPUTE_WALKER)) {
+                                   GENX(COMPUTE_WALKER_header),
+                                   .body = {
+                                      .PostSync.MOCS = anv_mocs(device, NULL, 0),
+                                   },
+                                });
+
+      assert(sizeof(desc->gfx125.compute_walker) >
+             sizeof(shader->cs.gfx125.compute_walker_body));
+      for (uint32_t i = 0; i < ARRAY_SIZE(shader->cs.gfx125.compute_walker_body); i++)
+         desc->gfx125.compute_walker[1 + i] |= shader->cs.gfx125.compute_walker_body[i];
+      assert(sizeof(desc->gfx125.inline_dwords) >= bind_map->inline_dwords_count);
+      memcpy(desc->gfx125.inline_dwords, bind_map->inline_dwords,
+             bind_map->inline_dwords_count);
+   }
 #else
    assert(sizeof(desc->gfx9.media_vfe_state) ==
           shader->cs.gfx9.vfe.len * 4);
@@ -1319,11 +1406,11 @@ genX(write_cs_descriptor)(struct anv_dgc_cs_descriptor *desc,
           sizeof(desc->gfx9.interface_descriptor_data));
 
    desc->gfx9.n_threads = dispatch.threads;
-   desc->gfx9.cross_thread_push_size = prog_data->push.cross_thread.size;
-   desc->gfx9.per_thread_push_size = prog_data->push.per_thread.size;
+   desc->gfx9.cross_thread_push_size = shader->bin->info.cs.push.cross_thread.size;
+   desc->gfx9.per_thread_push_size = shader->bin->info.cs.push.per_thread.size;
    desc->gfx9.subgroup_id_offset =
-      offsetof(struct anv_push_constants, cs.subgroup_id) -
-      (32 * push_range->start + prog_data->push.cross_thread.size);
+      offsetof(struct anv_push_constants, subgroup_id) -
+      (32 * push_range->start + shader->bin->info.cs.push.cross_thread.size);
 
    GENX(GPGPU_WALKER_pack)(NULL, desc->gfx9.gpgpu_walker,
                            &(struct GENX(GPGPU_WALKER)) {
@@ -1335,6 +1422,10 @@ genX(write_cs_descriptor)(struct anv_dgc_cs_descriptor *desc,
 void
 genX(init_instructions)(struct anv_physical_device *device)
 {
+   struct anv_batch batch = {
+      .devinfo = &device->info,
+   };
+
    struct GENX(VERTEX_ELEMENT_STATE) empty_ve = {
       .Valid = true,
       .Component0Control = VFCOMP_STORE_0,
@@ -1345,26 +1436,26 @@ genX(init_instructions)(struct anv_physical_device *device)
    GENX(VERTEX_ELEMENT_STATE_pack)(
       NULL, device->gfx_default.empty_vs_input, &empty_ve);
 
-   anv_gfx_pack(device->gfx_default.vs, GENX(3DSTATE_VS), vs);
-   anv_gfx_pack(device->gfx_default.hs, GENX(3DSTATE_HS), hs);
-   anv_gfx_pack(device->gfx_default.ds, GENX(3DSTATE_DS), ds);
-   anv_gfx_pack(device->gfx_default.gs, GENX(3DSTATE_GS), gs);
-   anv_gfx_pack(device->gfx_default.te, GENX(3DSTATE_TE), te);
-   anv_gfx_pack(device->gfx_default.so, GENX(3DSTATE_STREAMOUT), so);
-   anv_gfx_pack(device->gfx_default.wm, GENX(3DSTATE_WM), wm) {
+   anv_gfx_pack(&batch, device->gfx_default.vs, GENX(3DSTATE_VS), vs);
+   anv_gfx_pack(&batch, device->gfx_default.hs, GENX(3DSTATE_HS), hs);
+   anv_gfx_pack(&batch, device->gfx_default.ds, GENX(3DSTATE_DS), ds);
+   anv_gfx_pack(&batch, device->gfx_default.gs, GENX(3DSTATE_GS), gs);
+   anv_gfx_pack(&batch, device->gfx_default.te, GENX(3DSTATE_TE), te);
+   anv_gfx_pack(&batch, device->gfx_default.so, GENX(3DSTATE_STREAMOUT), so);
+   anv_gfx_pack(&batch, device->gfx_default.wm, GENX(3DSTATE_WM), wm) {
       wm.StatisticsEnable = true;
    }
-   anv_gfx_pack(device->gfx_default.ps, GENX(3DSTATE_PS), ps);
-   anv_gfx_pack(device->gfx_default.ps_extra, GENX(3DSTATE_PS_EXTRA), pse);
-   anv_gfx_pack(device->gfx_default.ps_extra_dep, GENX(3DSTATE_PS_EXTRA), pse) {
+   anv_gfx_pack(&batch, device->gfx_default.ps, GENX(3DSTATE_PS), ps);
+   anv_gfx_pack(&batch, device->gfx_default.ps_extra, GENX(3DSTATE_PS_EXTRA), pse);
+   anv_gfx_pack(&batch, device->gfx_default.ps_extra_dep, GENX(3DSTATE_PS_EXTRA), pse) {
 #if GFX_VERx10 >= 125
       pse.EnablePSDependencyOnCPsizeChange = true;
 #endif
    }
 
 #if GFX_VERx10 >= 125
-   anv_gfx_pack(device->gfx_default.task_control, GENX(3DSTATE_TASK_CONTROL), ts);
-   anv_gfx_pack(device->gfx_default.mesh_control, GENX(3DSTATE_MESH_CONTROL), ms);
+   anv_gfx_pack(&batch, device->gfx_default.task_control, GENX(3DSTATE_TASK_CONTROL), ts);
+   anv_gfx_pack(&batch, device->gfx_default.mesh_control, GENX(3DSTATE_MESH_CONTROL), ms);
 #endif
 }
 
@@ -1424,12 +1515,46 @@ genX(write_rt_shader_group)(struct anv_device *device,
                             void *output)
 {
 #if GFX_VERx10 >= 125
+
+#if GFX_VERx10 >= 350
+   if (device->physical->uses_efficient_64bit) {
+      uint64_t handle[BRW_RT_SBT_HANDLE_SIZE / sizeof(uint64_t)] = {0};
+
+      for (unsigned i = 0; i < shader_count; i++) {
+         const struct anv_shader *shader =
+            container_of(shaders[i], const struct anv_shader, vk);
+         const mesa_shader_stage stage = shader->vk.stage;
+
+         if (type == VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR &&
+             stage == MESA_SHADER_ANY_HIT)
+            continue; /* Fused into the intersection shader. */
+
+         const unsigned slot = stage == MESA_SHADER_INTERSECTION ||
+                               stage == MESA_SHADER_ANY_HIT;
+         handle[slot] = anv_rt_pack_ksp64(device,
+            shader->replay_kernel.alloc_size ? shader->replay_kernel : shader->kernel,
+            &shader->bin->info);
+      }
+
+      if (type == VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR &&
+          handle[1] == 0) {
+         const struct anv_shader_internal *null_ahs = device->rt_null_ahs;
+
+         handle[1] = anv_rt_pack_ksp64(device, null_ahs->kernel,
+                                       &null_ahs->bin->info);
+      }
+
+      memcpy(output, handle, sizeof(handle));
+      return;
+   }
+#endif
+
    switch (type) {
    case VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR: {
       assert(shader_count == 1);
       struct anv_shader *shader = container_of(shaders[0], struct anv_shader, vk);
       struct GENX(RT_GENERAL_SBT_HANDLE) sh = {};
-      sh.General = anv_shader_get_bsr(shader, 32);
+      sh.General = anv_shader_get_bsr(device->info, shader, 32);
       GENX(RT_GENERAL_SBT_HANDLE_pack)(NULL, output, &sh);
       break;
    }
@@ -1441,14 +1566,15 @@ genX(write_rt_shader_group)(struct anv_device *device,
       for (uint32_t i = 0; i < shader_count; i++) {
          struct anv_shader *shader = container_of(shaders[i], struct anv_shader, vk);
          if (shader->vk.stage == MESA_SHADER_CLOSEST_HIT) {
-            sh.ClosestHit = anv_shader_get_bsr(shader, 32);
+            sh.ClosestHit = anv_shader_get_bsr(device->info, shader, 32);
          } else if (shader->vk.stage == MESA_SHADER_ANY_HIT) {
-            sh.AnyHit = anv_shader_get_bsr(shader, 24);
+            sh.AnyHit = anv_shader_get_bsr(device->info, shader, 24);
             anyhit_seen = true;
          }
       }
       if (!anyhit_seen)
-         sh.AnyHit = anv_shader_internal_get_bsr(device->rt_null_ahs, 24);
+         sh.AnyHit = anv_shader_internal_get_bsr(device->info,
+                                                 device->rt_null_ahs, 24);
       GENX(RT_TRIANGLES_SBT_HANDLE_pack)(NULL, output, &sh);
       break;
    }
@@ -1463,9 +1589,9 @@ genX(write_rt_shader_group)(struct anv_device *device,
           * this shader groupe type.
           */
          if (shader->vk.stage == MESA_SHADER_CLOSEST_HIT)
-            sh.ClosestHit = anv_shader_get_bsr(shader, 32);
+            sh.ClosestHit = anv_shader_get_bsr(device->info, shader, 32);
          else if (shader->vk.stage == MESA_SHADER_INTERSECTION)
-            sh.Intersection = anv_shader_get_bsr(shader, 24);
+            sh.Intersection = anv_shader_get_bsr(device->info, shader, 24);
          else
             assert(shader->vk.stage == MESA_SHADER_ANY_HIT);
       }

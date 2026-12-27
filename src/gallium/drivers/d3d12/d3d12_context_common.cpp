@@ -56,7 +56,6 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_upload_mgr.h"
-#include "util/u_pstipple.h"
 #include "util/u_sample_positions.h"
 #include "util/u_dl.h"
 #include <dxguids/dxguids.h>
@@ -90,6 +89,7 @@ d3d12_context_destroy(struct pipe_context *pctx)
 #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
    if ((screen->max_feature_level >= D3D_FEATURE_LEVEL_11_0) && !(ctx->flags & PIPE_CONTEXT_MEDIA_ONLY)) {
       util_blitter_destroy(ctx->blitter); // Must be called before d3d12_destroy_batch
+      d3d12_unbind_context_resources(ctx);
    }
 #endif // HAVE_GALLIUM_D3D12_GRAPHICS
 
@@ -106,12 +106,14 @@ d3d12_context_destroy(struct pipe_context *pctx)
    mtx_lock(&screen->submit_mutex);
    list_del(&ctx->context_list_entry);
    if (ctx->id != D3D12_CONTEXT_NO_ID) {
-      unsigned context_bit = 1u << ctx->id;
+      uint16_t context_bit = (uint16_t)(1u << ctx->id);
       set_foreach(ctx->local_state_bos, entry) {
          struct d3d12_bo *bo = (struct d3d12_bo *)entry->key;
          if (bo->local_context_state_mask & context_bit) {
             d3d12_destroy_context_state_table_entry(&bo->local_context_states[ctx->id]);
-            bo->local_context_state_mask &= ~context_bit;
+            d3d12_atomic_bitmask_clear(&bo->local_context_state_mask, context_bit);
+            if (bo->local_needs_resolve_state & context_bit)
+               d3d12_atomic_bitmask_clear(&bo->local_needs_resolve_state, context_bit);
          }
       }
       _mesa_set_clear(ctx->local_state_bos, nullptr);
@@ -143,10 +145,7 @@ d3d12_context_destroy(struct pipe_context *pctx)
       d3d12_tcs_variant_cache_destroy(ctx);
       d3d12_gfx_pipeline_state_cache_destroy(ctx);
       util_primconvert_destroy(ctx->primconvert);
-      pipe_resource_reference(&ctx->pstipple.texture, nullptr);
-      pipe_sampler_view_reference(&ctx->pstipple.sampler_view, nullptr);
       util_dynarray_fini(&ctx->recently_destroyed_bos);
-      FREE(ctx->pstipple.sampler_cso);
       if (pctx->stream_uploader)
          u_upload_destroy(pctx->stream_uploader);
       if (pctx->const_uploader)
@@ -250,11 +249,17 @@ d3d12_replace_buffer_storage(struct pipe_context *pctx,
    struct pipe_resource *pdst,
    struct pipe_resource *psrc,
    unsigned minimum_num_rebinds,
-   uint32_t rebind_mask,
+   uint64_t rebind_mask,
    uint32_t delete_buffer_id)
 {
    struct d3d12_resource *dst = d3d12_resource(pdst);
    struct d3d12_resource *src = d3d12_resource(psrc);
+
+   if (d3d12_buffer_maps_directly(pdst)) {
+      /* TC maps src concurrently on the app thread (including after this runs),
+       * so copying its range races/misses writes; full range is free under TC. */
+      util_range_add(pdst, &dst->valid_buffer_range, 0, pdst->width0);
+   }
 
    struct d3d12_bo *old_bo = dst->bo;
    d3d12_bo_reference(src->bo);
@@ -262,9 +267,14 @@ d3d12_replace_buffer_storage(struct pipe_context *pctx,
    p_atomic_inc(&dst->generation_id);
 #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
    struct d3d12_context *ctx = d3d12_context(pctx);
-   if ((d3d12_screen(pctx->screen)->max_feature_level >= D3D_FEATURE_LEVEL_11_0)
-      && !(ctx->flags & PIPE_CONTEXT_MEDIA_ONLY))
+   struct d3d12_screen *screen = d3d12_screen(pctx->screen);
+   unsigned new_counter = (unsigned)p_atomic_inc_return(&screen->dirty_buf_counter);
+   if ((screen->max_feature_level >= D3D_FEATURE_LEVEL_11_0) &&
+       !(ctx->flags & PIPE_CONTEXT_MEDIA_ONLY)) {
       d3d12_rebind_buffer(ctx, dst);
+      if (new_counter == ctx->last_dirty_buf_counter + 1)
+         ctx->last_dirty_buf_counter = new_counter;
+   }
 #endif // HAVE_GALLIUM_D3D12_GRAPHICS
    d3d12_bo_unreference(old_bo);
 }
@@ -283,7 +293,7 @@ d3d12_memory_barrier(struct pipe_context *pctx, unsigned flags)
    if (flags & PIPE_BARRIER_STREAMOUT_BUFFER)
       ctx->state_dirty |= D3D12_DIRTY_STREAM_OUTPUT;
 
-   for (unsigned i = 0; i < D3D12_GFX_SHADER_STAGES; ++i) {
+   for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
       if (flags & PIPE_BARRIER_CONSTANT_BUFFER)
          ctx->shader_dirty[i] |= D3D12_SHADER_DIRTY_CONSTBUF;
       if (flags & PIPE_BARRIER_TEXTURE)
@@ -639,9 +649,10 @@ d3d12_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
                      PIPE_USAGE_DEFAULT,
                      0, false);
 
-      ctx->has_flat_varyings = false;
       ctx->missing_dual_src_outputs = false;
       ctx->manual_depth_range = false;
+      ctx->initial_api_prim = MESA_PRIM_COUNT;
+      ctx->last_dirty_buf_counter = p_atomic_read(&screen->dirty_buf_counter);
       
       d3d12_compute_pipeline_state_cache_init(ctx);
       d3d12_root_signature_cache_init(ctx);
@@ -665,11 +676,13 @@ d3d12_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
       ctx->queries_disabled = false;
 
       struct primconvert_config cfg = {};
+      /* Omit MESA_PRIM_TRIANGLE_STRIP so primconvert expands strips to
+       * triangles, avoiding D3D12 strip-cut parity/GS-ordering mismatches.
+       */
       cfg.primtypes_mask = 1 << MESA_PRIM_POINTS |
                            1 << MESA_PRIM_LINES |
                            1 << MESA_PRIM_LINE_STRIP |
-                           1 << MESA_PRIM_TRIANGLES |
-                           1 << MESA_PRIM_TRIANGLE_STRIP;
+                           1 << MESA_PRIM_TRIANGLES;
       cfg.restart_primtypes_mask = cfg.primtypes_mask;
       cfg.fixed_prim_restart = true;
       ctx->primconvert = util_primconvert_create_config(&ctx->base, &cfg);
@@ -695,11 +708,6 @@ d3d12_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
       if (!ctx->blitter)
          return NULL;
 
-      if (!d3d12_init_polygon_stipple(&ctx->base)) {
-         debug_printf("D3D12: failed to initialize polygon stipple resources\n");
-         FREE(ctx);
-         return NULL;
-      }
 #ifdef _WIN32
          if (!(d3d12_debug & D3D12_DEBUG_EXPERIMENTAL) ||
             (d3d12_debug & D3D12_DEBUG_DISASS))

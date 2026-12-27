@@ -27,15 +27,19 @@
 #define MAX_DYNAMIC_BUFFERS                                                    \
    (MAX_DYNAMIC_UNIFORM_BUFFERS + MAX_DYNAMIC_STORAGE_BUFFERS)
 
-#if PAN_ARCH < 9
-
 /* On Bifrost, this is a software limit. We pick the minimum required by
- * Vulkan, because Bifrost GPUs don't have unified descriptor tables,
- * which forces us to aggregate all descriptors from all sets and dispatch
- * them to per-type descriptor tables emitted at draw/dispatch time. The
- * more sets we support the more copies we are likely to have to do at
- * draw time. */
-#define MAX_SETS 4
+ * Vulkan 1.4 (7). Bifrost GPUs don't have unified descriptor tables, which
+ * forces us to aggregate all descriptors from all sets and dispatch them to
+ * per-type descriptor tables emitted at draw/dispatch time. The more sets we
+ * support the more copies we are likely to have to do at draw time.
+ * Benchmarking with gfxbench showed that the difference in performance for 4
+ * (minimum for Vulkan Core) versus 7 sets was insignificant.
+ *
+ * Valhall has native support for descriptor sets, and allows a maximum
+ * of 16 sets, but we reserve 9 for our internal use, so we have 7 left. */
+#define MAX_SETS 7
+
+#if PAN_ARCH < 9
 
 /* MALI_RENDERER_STATE::sampler_count is 16-bit. */
 #define MAX_PER_SET_SAMPLERS UINT16_MAX
@@ -55,10 +59,6 @@
 #define MAX_PER_SET_STORAGE_IMAGES (1 << 8)
 
 #else
-
-/* Valhall has native support for descriptor sets, and allows a maximum
- * of 16 sets, but we reserve 9 for our internal use, so we have 7 left. */
-#define MAX_SETS 7
 
 /* Hardware limit is 2^24 each of buffer, texture, and sampler descriptors. We
  * use the same hardware descriptors for multiple kinds of vulkan descriptors,
@@ -132,80 +132,18 @@ panvk_get_desc_stride(const struct panvk_descriptor_set_binding_layout *layout)
 static inline uint32_t
 panvk_get_iub_desc_count(uint32_t size)
 {
-   /* Each inline uniform block contains an internal buffer descriptor, in
-    * addition to as many descriptors as needed to contain the requested size
-    * in bytes. */
-   return DIV_ROUND_UP(size, PANVK_DESCRIPTOR_SIZE) + 1;
+   /* Each inline uniform block contains as many descriptors as needed to
+    * contain the requested size in bytes. On bifrost, there's an extra
+    * buffer descriptor. */
+   return DIV_ROUND_UP(size, PANVK_DESCRIPTOR_SIZE) + (PAN_ARCH < 9 ? 1 : 0);
 }
 
 static inline uint32_t
 panvk_get_iub_size(uint32_t desc_count)
 {
-   assert(desc_count >= 1);
-   return (desc_count - 1) * PANVK_DESCRIPTOR_SIZE;
-}
-
-struct panvk_subdesc_info {
-   VkDescriptorType type;
-   uint8_t plane;
-};
-
-#define IMPLICIT_SUBDESC_TYPE (VkDescriptorType)-1
-#define NO_SUBDESC (struct panvk_subdesc_info){ \
-   .type = IMPLICIT_SUBDESC_TYPE, \
-}
-#define TEX_SUBDESC(__plane) (struct panvk_subdesc_info){ \
-   .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, \
-   .plane = __plane, \
-}
-#define SAMPLER_SUBDESC(__plane) (struct panvk_subdesc_info){ \
-   .type = VK_DESCRIPTOR_TYPE_SAMPLER, \
-   .plane = __plane, \
-}
-
-static inline struct panvk_subdesc_info
-get_tex_subdesc_info(VkDescriptorType type, uint8_t plane)
-{
-   return (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-      ? TEX_SUBDESC(plane) : NO_SUBDESC;
-}
-
-static inline struct panvk_subdesc_info
-get_sampler_subdesc_info(VkDescriptorType type, uint8_t plane)
-{
-   return (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-      ? SAMPLER_SUBDESC(plane) : NO_SUBDESC;
-}
-
-static inline uint32_t
-get_subdesc_idx(const struct panvk_descriptor_set_binding_layout *layout,
-                struct panvk_subdesc_info subdesc)
-{
-   assert((subdesc.type == IMPLICIT_SUBDESC_TYPE) ||
-          (layout->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
-           (subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLER ||
-            subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)));
-
-   uint32_t subdesc_idx = 0;
-
-   /* In case of combined image-sampler, we put the texture first. */
-   if (subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLER)
-      subdesc_idx += layout->textures_per_desc +
-                     MIN2(subdesc.plane, layout->samplers_per_desc - 1);
-   else if (subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
-      subdesc_idx += MIN2(subdesc.plane, layout->textures_per_desc - 1);
-
-   return subdesc_idx;
-}
-
-static inline uint32_t
-panvk_get_desc_index(const struct panvk_descriptor_set_binding_layout *layout,
-                     uint32_t elem, struct panvk_subdesc_info subdesc)
-{
-   assert(!vk_descriptor_type_is_dynamic(layout->type));
-
-   return layout->desc_idx + elem * panvk_get_desc_stride(layout) +
-      get_subdesc_idx(layout, subdesc);
+   /* Bifrost needs an adjustment for the extra buffer descriptor. */
+   assert(desc_count >= (PAN_ARCH < 9 ? 1 : 0));
+   return (desc_count - (PAN_ARCH < 9 ? 1 : 0)) * PANVK_DESCRIPTOR_SIZE;
 }
 
 #endif /* PANVK_VX_DESCRIPTOR_SET_LAYOUT_H */

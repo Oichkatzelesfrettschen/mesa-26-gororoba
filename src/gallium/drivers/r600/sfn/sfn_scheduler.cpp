@@ -140,6 +140,15 @@ struct ArrayChanHash
 
 using ArrayCheckSet = std::unordered_set<std::pair<int, int>, ArrayChanHash>;
 
+static bool
+instr_precedes(const Instr *lhs, const Instr *rhs)
+{
+   if (lhs->block_id() != rhs->block_id())
+      return lhs->block_id() < rhs->block_id();
+
+   return lhs->index() < rhs->index();
+}
+
 static int
 vec_channel_fit_score(const AluInstr *instr, unsigned free_vec_mask)
 {
@@ -256,7 +265,7 @@ prioritize_vec_ready_for_group(std::list<AluInstr *>& ready, unsigned free_vec_m
       if (lhs_kc != rhs_kc)
          return lhs_kc < rhs_kc;
 
-      return lhs < rhs;
+      return instr_precedes(lhs, rhs);
    });
 }
 
@@ -478,7 +487,7 @@ BlockScheduler::BlockScheduler(r600_chip_class chip_class,
    m_current_block(nullptr),
    m_chip_class(chip_class)
 {
-   m_nop_after_rel_dest = chip_family == CHIP_RV770;
+   m_nop_after_rel_dest = m_chip_class >= ISA_CC_R700;
 
    m_nop_befor_rel_src = m_chip_class == ISA_CC_R600 &&
                          chip_family != CHIP_RV670 &&
@@ -790,15 +799,6 @@ BlockScheduler::report_pv_chain_stats()
            << pv_ratio << "%), "
            << m_pv_total_substitutions << " substitutions, "
            << "max chain=" << m_pv_max_chain << "\n";
-}
-
-static bool
-instr_precedes(const Instr *lhs, const Instr *rhs)
-{
-   if (lhs->block_id() != rhs->block_id())
-      return lhs->block_id() < rhs->block_id();
-
-   return lhs->index() < rhs->index();
 }
 
 static Instr *
@@ -1166,10 +1166,11 @@ BlockScheduler::finalize_schedule_alu_group(Shader::ShaderBlocks& out_blocks,
    group.update_readport_reserver();
 
    /* A partial group can commit one slot and then reject a later vector
-    * candidate for a local group constraint. A CF_ALU boundary after the
-    * committed group resets per-clause readport accounting before the
-    * remaining candidates are retried. */
-   if (m_current_block->local_group_constraint_failed() &&
+    * candidate because the read ports are used up. A CF_ALU boundary after the
+    * committed group resets the accounting before the remaining candidates are
+    * retried. After a slot or co-issue conflict the next group of the same
+    * clause takes the candidate, so the clause goes on. */
+   if (m_current_block->group_readport_exhausted() &&
        !m_current_block->lds_group_active() &&
        expected_ar_uses == 0) {
       start_new_block(out_blocks, Block::alu);
@@ -1455,6 +1456,8 @@ BlockScheduler::try_schedule_vec_candidate(AluGroup& group,
       if (!m_current_block->lds_group_active() &&
           m_current_block->expected_ar_uses() == 0) {
          m_current_block->mark_local_group_constraint_failed();
+         if (group.rejected_for_readport())
+            m_current_block->mark_group_readport_exhausted();
       }
       sfn_log << SfnLog::schedule << " failed (local group constraint)\n";
       ++it;

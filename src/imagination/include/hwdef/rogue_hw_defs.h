@@ -111,6 +111,10 @@
 
 #define ROGUE_NUM_TEXSTATE_DWORDS 4U
 
+#define ROGUE_MAX_REG_OFFSET 255U
+
+#define ROGUE_MAX_REG_BURST_LEN 1024U
+
 /* 12 dwords reserved for shared register management. The first dword is the
  * number of shared register blocks to reload. Should be a multiple of 4 dwords,
  * size in bytes.

@@ -22,14 +22,12 @@ REQUIRED_OPTIONS = {
     "sysconfdir": "/etc",
     "gallium-drivers": ["r300", "zink"],
     "vulkan-drivers": ["ati_r300"],
-    "vulkan-layers": ["anti-lag", "device-select"],
+    "vulkan-layers": ["device-select"],
     "tools": ["nir", "glsl", "dlclose-skip", "drm-shim"],
     "dri-drivers-path": "/usr/lib/dri",
     "gbm-backends-path": "/usr/lib/gbm",
     "build-tests": True,
     "werror": True,
-    "llvm": "disabled",
-    "draw-use-llvm": False,
     "glx": "dri",
     "egl": "enabled",
     "gbm": "enabled",
@@ -48,9 +46,7 @@ REQUIRED_ARTIFACTS = (
     "usr/lib/dri/zink_dri.so",
     "usr/lib/dri/r300_drv_video.so",
     "usr/lib/libvulkan_r3v.so",
-    "usr/lib/libVkLayer_MESA_anti_lag.so",
     "usr/lib/libVkLayer_MESA_device_select.so",
-    "usr/share/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json",
     "usr/share/vulkan/implicit_layer.d/VkLayer_MESA_device_select.json",
     "usr/share/glvnd/egl_vendor.d/50_mesa.json",
     "usr/lib/pkgconfig/dri.pc",
@@ -115,6 +111,16 @@ def check_configuration(builddir: Path) -> tuple[dict[str, object], dict[str, ob
             raise ValueError(
                 f"package {option} disagrees with its profile dependency closure"
             )
+    # r300_parse_chipset() gives PCI 1002:5974 no vertex unit, so the CPU runs its
+    # vertex shaders. The release package compiles them with LLVM, and the debug
+    # packages keep the C interpreter.
+    release = expected_buildtype == "release"
+    for option, expected in (
+        ("llvm", "enabled" if release else "disabled"),
+        ("draw-use-llvm", release),
+    ):
+        if options.get(option) != expected:
+            raise ValueError(f"package {option} disagrees with its profile")
     optimization = "0" if expected_buildtype == "debug" else "2"
     if options.get("optimization") != optimization:
         raise ValueError("package optimization disagrees with its profile")

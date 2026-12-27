@@ -3,10 +3,10 @@
 
 use crate::ir::*;
 use crate::legalize::LegalizeBuilder;
-use crate::sm120_instr_latencies::SM120Latency;
 use crate::sm70_encode::*;
 use crate::sm75_instr_latencies::SM75Latency;
 use crate::sm80_instr_latencies::SM80Latency;
+use crate::sm120_instr_latencies::SM120Latency;
 pub struct ShaderModel70 {
     sm: u8,
 }
@@ -143,9 +143,23 @@ impl ShaderModel for ShaderModel70 {
             | Op::Vote(_)
             | Op::Copy(_)
             | Op::Pin(_)
-            | Op::Unpin(_) => true,
+            | Op::Unpin(_)
+            | Op::Ldcg(_) => true,
+            Op::F2FP(_) => self.sm() >= 86,
             Op::Ldc(op) => op.offset.is_zero(),
-            // UCLEA  USHL  USHR
+            Op::FAdd(_)
+            | Op::FFma(_)
+            | Op::FMnMx(_)
+            | Op::FMul(_)
+            | Op::F2F(_)
+            | Op::F2I(_)
+            | Op::I2F(_)
+            | Op::FRnd(_)
+            | Op::FSet(_)
+            | Op::FSetP(_)
+            | Op::IAbs(_)
+            | Op::IMnMx(_) => self.is_blackwell_b() && !op.is_fp64(),
+            // UCLEA
             _ => false,
         }
     }
@@ -173,6 +187,17 @@ impl ShaderModel for ShaderModel70 {
                     6
                 } else {
                     5
+                }
+            }
+            Op::Nanosleep(_) => 5,
+            Op::TtuOpen(_) => 6,
+            Op::TtuMacroFuse(_) => 4,
+            Op::TtuSt(_) | Op::TtuGo(_) => 1,
+            Op::TtuLd(op) => {
+                if op.close {
+                    2
+                } else {
+                    1
                 }
             }
             Op::CCtl(_op) => {

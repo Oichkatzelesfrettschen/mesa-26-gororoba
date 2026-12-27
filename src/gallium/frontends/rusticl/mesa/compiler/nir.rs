@@ -301,12 +301,6 @@ impl NirShader {
         nir_pass!(self, nir_opt_dead_cf);
     }
 
-    pub fn inline(&mut self, libclc: &NirShader) {
-        nir_pass!(self, nir_lower_returns);
-        nir_pass!(self, nir_link_shader_functions, libclc.nir.as_ptr());
-        nir_pass!(self, nir_inline_functions);
-    }
-
     pub fn fully_linked(&self) -> bool {
         unsafe { nir_shader_fully_linked(self.nir.as_ptr()) }
     }
@@ -500,6 +494,14 @@ impl NirShader {
             let var = nir_variable_create(self.nir.as_ptr(), mode, glsl_type, name.as_ptr());
             (*var).data.location = loc.try_into().unwrap();
         }
+    }
+
+    pub fn source_hash(&self) -> &[u8] {
+        &unsafe { self.nir.as_ref() }.info.source_blake3
+    }
+
+    pub fn has_function(&self, name: &CStr) -> bool {
+        unsafe { !nir_shader_get_function_for_name(self.nir.as_ptr(), name.as_ptr()).is_null() }
     }
 }
 

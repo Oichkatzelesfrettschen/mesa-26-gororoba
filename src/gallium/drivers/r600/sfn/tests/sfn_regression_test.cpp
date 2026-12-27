@@ -1,5 +1,6 @@
 #include "sfn_test_shaders.h"
 
+#include "../sfn_instr_alugroup.h"
 #include "../sfn_optimizer.h"
 #include "../sfn_ra.h"
 #include "../sfn_scheduler.h"
@@ -62,4 +63,117 @@ BLOCK_END)";
    auto sh = from_string(shader_input);
    split_address_loads(*sh);
    schedule(sh);
+}
+
+static int
+count_alu_clauses(Shader& sh)
+{
+   int clauses = 0;
+   for (const auto& block : sh.func())
+      clauses += block->type() == Block::alu;
+   return clauses;
+}
+
+/* AMD Evergreen Family Instruction Set Architecture, section 4.3 and table 4.1:
+ * a group holds up to five instructions and two literal slots, so a literal in
+ * a vector slot leaves the T slot usable.
+ */
+TEST_F(TestShaderFromNir, LiteralInVectorSlotKeepsTransSlot)
+{
+   const char *shader_input =
+      R"(FS
+CHIPCLASS EVERGREEN
+PROP MAX_COLOR_EXPORTS:2
+PROP COLOR_EXPORTS:2
+PROP COLOR_EXPORT_MASK:255
+PROP WRITE_ALL_COLORS:0
+OUTPUT LOC:0 FRAG_RESULT:4 MASK:15
+OUTPUT LOC:1 FRAG_RESULT:5 MASK:15
+SHADER
+BLOCK_START
+ALU MUL_IEEE S1.x@group{s} : KC0[0].x L[0x40400000] {W}
+ALU MUL_IEEE S1.y@group{s} : KC0[0].y L[0x40400000] {W}
+ALU MUL_IEEE S1.z@group{s} : KC0[0].x L[0x40a00000] {W}
+ALU MUL_IEEE S1.w@group{s} : KC0[0].y L[0x40a00000] {W}
+ALU ADD S2.x@group{s} : KC0[0].x KC0[0].y {WL}
+EXPORT PIXEL 1 S2.xxxx
+EXPORT_DONE PIXEL 0 S1.xyzw
+BLOCK_END)";
+
+   auto sh = schedule(from_string(shader_input));
+
+   std::vector<AluGroup *> groups;
+   for (const auto& block : sh->func()) {
+      for (const auto& instr : *block) {
+         if (auto group = instr->as_alu_group())
+            groups.push_back(group);
+      }
+   }
+   ASSERT_EQ(groups.size(), 1u);
+
+   /* The scheduler may give the T slot to a multiplication or to the ADD. */
+   int multiplications = 0;
+   int additions = 0;
+   int vector_literals = 0;
+   for (int slot = 0; slot < 5; ++slot) {
+      auto alu = (*groups[0])[slot];
+      ASSERT_TRUE(alu);
+      EXPECT_TRUE(alu->has_alu_flag(alu_write));
+      if (slot < 4)
+         EXPECT_EQ(alu->dest()->chan(), slot);
+      multiplications += alu->opcode() == op2_mul_ieee;
+      additions += alu->opcode() == op2_add;
+      vector_literals += slot < 4 && alu->src(1).as_literal();
+   }
+   EXPECT_EQ(multiplications, 4);
+   EXPECT_EQ(additions, 1);
+   EXPECT_GE(vector_literals, 3);
+}
+
+/* Used-up read ports end the clause after a partly filled group. */
+TEST_F(TestShaderFromNir, ReadportExhaustionEndsClause)
+{
+   const char *shader_input =
+      R"(FS
+CHIPCLASS EVERGREEN
+PROP MAX_COLOR_EXPORTS:1
+PROP COLOR_EXPORTS:1
+PROP COLOR_EXPORT_MASK:15
+PROP WRITE_ALL_COLORS:0
+OUTPUT LOC:0 FRAG_RESULT:2 MASK:15
+SHADER
+BLOCK_START
+ALU ADD S1.x@group{s} : KC0[0].x KC0[1].x {W}
+ALU ADD S1.y@group{s} : KC0[2].x KC0[3].x {W}
+ALU ADD S1.z@group{s} : KC0[4].x KC0[5].x {W}
+ALU ADD S1.w@group{s} : KC0[6].x KC0[7].x {WL}
+EXPORT_DONE PIXEL 0 S1.xyzw
+BLOCK_END)";
+
+   auto sh = schedule(from_string(shader_input));
+   EXPECT_GT(count_alu_clauses(*sh), 1);
+}
+
+/* A slot conflict leaves the clause open for the next group. */
+TEST_F(TestShaderFromNir, SlotConflictKeepsClause)
+{
+   const char *shader_input =
+      R"(FS
+CHIPCLASS CAYMAN
+PROP MAX_COLOR_EXPORTS:1
+PROP COLOR_EXPORTS:1
+PROP COLOR_EXPORT_MASK:15
+PROP WRITE_ALL_COLORS:0
+OUTPUT LOC:0 FRAG_RESULT:2 MASK:15
+SHADER
+BLOCK_START
+ALU MOV S1.x@chan{s} : KC0[0].x {W}
+ALU MOV S2.x@chan{s} : KC0[0].y {W}
+ALU ADD S3.x@group{s} : S1.x@chan{s} S2.x@chan{s} {W}
+ALU MUL S3.y@group{s} : S1.x@chan{s} S2.x@chan{s} {WL}
+EXPORT_DONE PIXEL 0 S3.xyxy
+BLOCK_END)";
+
+   auto sh = schedule(from_string(shader_input));
+   EXPECT_EQ(count_alu_clauses(*sh), 1);
 }

@@ -109,7 +109,8 @@ lower_int_to_float_signed_div_overflows(nir_builder *b, nir_def *x, nir_def *y)
 /* Truncating integer quotient evaluated in floating point.  Signed and
  * unsigned division both truncate toward zero in the no-integer float model.
  * nir_lower_int_to_float runs after nir_opt_algebraic, so fdiv is hand-lowered
- * here when the target lowers it (frcp + fmul instead of fdiv).
+ * here when the target lowers it (frcp + fmul instead of fdiv), and fsub and
+ * fsign are avoided because nothing lowers them past this point.
  */
 static nir_def *
 lower_int_to_float_trunc_quotient(nir_builder *b, nir_def *x, nir_def *y,
@@ -117,9 +118,26 @@ lower_int_to_float_trunc_quotient(nir_builder *b, nir_def *x, nir_def *y,
 {
    y = nir_bcsel(b, invalid_divisor, lower_int_to_float_one(b, y), y);
 
+   nir_def *q;
    if (b->shader->options->lower_fdiv)
-      return nir_ftrunc(b, nir_fmul(b, x, nir_frcp(b, y)));
-   return nir_ftrunc(b, nir_fdiv(b, x, y));
+      q = nir_ftrunc(b, nir_fmul(b, x, nir_frcp(b, y)));
+   else
+      q = nir_ftrunc(b, nir_fdiv(b, x, y));
+
+   /* The quotient is not computed exactly, and hardware reciprocals tend to
+    * round down, so an exact quotient can land just under the integer and
+    * truncate to one less: 12 / 12 == 0.  Recover the remainder, which is
+    * exact for operands this scheme can represent at all, and step the
+    * quotient away from zero if it came out short.
+    */
+   nir_def *rem = nir_fadd(b, x, nir_fneg(b, nir_fmul(b, q, y)));
+   nir_def *is_short = nir_fge(b, nir_fabs(b, rem), nir_fabs(b, y));
+   nir_def *negative = nir_flt_imm(b, nir_fmul(b, x, y), 0.0);
+   nir_def *step = nir_bcsel(b, negative,
+                             nir_imm_floatN_t(b, -1.0, q->bit_size),
+                             nir_imm_floatN_t(b, 1.0, q->bit_size));
+
+   return nir_bcsel(b, is_short, nir_fadd(b, q, step), q);
 }
 
 static nir_def *
@@ -257,7 +275,7 @@ lower_alu_instr(nir_builder *b, nir_alu_instr *alu)
                  lower_int_to_float_signed_div_overflows(b, x, y));
       nir_def *q = lower_int_to_float_trunc_quotient(b, x, y, invalid);
       rep = lower_int_to_float_valid_or_zero(
-         b, nir_fsub(b, x, nir_fmul(b, y, q)), invalid);
+         b, nir_fadd(b, x, nir_fneg(b, nir_fmul(b, y, q))), invalid);
       break;
    }
 
@@ -271,7 +289,7 @@ lower_alu_instr(nir_builder *b, nir_alu_instr *alu)
       nir_def *invalid = lower_int_to_float_is_zero(b, y);
       nir_def *q = lower_int_to_float_trunc_quotient(b, x, y, invalid);
       rep = lower_int_to_float_valid_or_zero(
-         b, nir_fsub(b, x, nir_fmul(b, y, q)), invalid);
+         b, nir_fadd(b, x, nir_fneg(b, nir_fmul(b, y, q))), invalid);
       break;
    }
 
@@ -289,7 +307,7 @@ lower_alu_instr(nir_builder *b, nir_alu_instr *alu)
          nir_ior(b, lower_int_to_float_is_zero(b, y),
                  lower_int_to_float_signed_div_overflows(b, x, y));
       nir_def *q = lower_int_to_float_trunc_quotient(b, x, y, invalid);
-      nir_def *r = nir_fsub(b, x, nir_fmul(b, y, q));
+      nir_def *r = nir_fadd(b, x, nir_fneg(b, nir_fmul(b, y, q)));
       nir_def *zero = lower_int_to_float_zero(b, r);
       rep = nir_fadd(b, r,
                      nir_bcsel(b, nir_flt(b, nir_fmul(b, r, y), zero), y, zero));

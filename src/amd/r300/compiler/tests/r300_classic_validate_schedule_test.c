@@ -16,6 +16,7 @@
 #include "r300_screen.h"
 #include "radeon_code.h"
 #include "radeon_compiler.h"
+#include "radeon_compiler_util.h"
 #include "radeon_program.h"
 #include "radeon_program_constants.h"
 #include "radeon_program_pair.h"
@@ -427,6 +428,8 @@ fill_presub_hazard_missing_nop(struct radeon_compiler *c, struct rc_instruction 
    reader.RGB.Src[1].Used = 1;
    reader.RGB.Src[1].File = RC_FILE_TEMPORARY;
    reader.RGB.Src[1].Index = 6;
+   reader.RGB.Arg[0].Source = RC_PAIR_PRESUB_SRC;
+   reader.RGB.Arg[0].Swizzle = rc_init_swizzle(RC_SWIZZLE_XYZW, 3);
    append_pair(c, w, &reader);
 }
 
@@ -454,6 +457,36 @@ fill_presub_hazard_nop_present(struct radeon_compiler *c, struct rc_instruction 
    reader.RGB.Src[1].Used = 1;
    reader.RGB.Src[1].File = RC_FILE_TEMPORARY;
    reader.RGB.Src[1].Index = 6;
+   reader.RGB.Arg[0].Source = RC_PAIR_PRESUB_SRC;
+   reader.RGB.Arg[0].Swizzle = rc_init_swizzle(RC_SWIZZLE_XYZW, 3);
+   append_pair(c, w, &reader);
+}
+
+/* The writer fills only the temporary's w while the reader's presubtract
+ * consumes xyz of the same index: disjoint components need no bubble. */
+static void
+fill_presub_disjoint_components(struct radeon_compiler *c, struct rc_instruction *tail)
+{
+   struct rc_pair_instruction writer;
+   memset(&writer, 0, sizeof(writer));
+   writer.Alpha.Opcode = RC_OPCODE_MAD;
+   writer.Alpha.WriteMask = RC_MASK_W;
+   writer.Alpha.DestIndex = 4;
+   writer.Nop = 0;
+   struct rc_instruction *w = append_pair(c, tail, &writer);
+
+   struct rc_pair_instruction reader;
+   memset(&reader, 0, sizeof(reader));
+   reader.RGB.Opcode = RC_OPCODE_MAD;
+   reader.RGB.WriteMask = RC_MASK_XYZ;
+   reader.RGB.DestIndex = 5;
+   reader.RGB.Src[RC_PAIR_PRESUB_SRC].Used = 1;
+   reader.RGB.Src[RC_PAIR_PRESUB_SRC].Index = RC_PRESUB_INV;
+   reader.RGB.Src[0].Used = 1;
+   reader.RGB.Src[0].File = RC_FILE_TEMPORARY;
+   reader.RGB.Src[0].Index = 4;
+   reader.RGB.Arg[0].Source = RC_PAIR_PRESUB_SRC;
+   reader.RGB.Arg[0].Swizzle = rc_init_swizzle(RC_SWIZZLE_XYZW, 3);
    append_pair(c, w, &reader);
 }
 
@@ -476,6 +509,8 @@ main(void)
    synth_case("presub_hazard_missing_nop", fill_presub_hazard_missing_nop, false,
              "presubtract");
    synth_case("presub_hazard_nop_present", fill_presub_hazard_nop_present, true,
+             NULL);
+   synth_case("presub_disjoint_components", fill_presub_disjoint_components, true,
              NULL);
 
    glsl_type_singleton_decref();

@@ -533,6 +533,9 @@ P1 (host-model rungs that move classified rows without a new gate):
   (`docs/hardware/r3v-wsi-denominator.md`); swapchain allocation,
   acquire, and present are open.
 
+Mechanisms outside this queue, with their dependencies and falsifiers, stand in
+[r3v-expansion-candidates.md](r3v-expansion-candidates.md).
+
 A refuted rung stays refuted: the image usage family plus OPTIMAL-tiling
 color feature moved zero cases and its branch is discarded.
 

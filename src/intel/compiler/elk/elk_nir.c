@@ -661,8 +661,7 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
       progress = false;
       OPT(nir_shrink_vec_array_vars, nir_var_function_temp);
       OPT(nir_opt_deref);
-      if (OPT(nir_opt_memcpy))
-         OPT(nir_split_var_copies);
+      OPT(nir_opt_memcpy);
       OPT(nir_lower_vars_to_ssa);
       if (!nir->info.var_copies_lowered) {
          /* Only run this pass if nir_lower_var_copies was not called
@@ -989,6 +988,9 @@ elk_preprocess_nir(const struct elk_compiler *compiler, nir_shader *nir,
    if (compiler->precise_trig)
       OPT(elk_nir_apply_trig_workarounds);
 
+   if (compiler->limit_trig_input_range)
+      OPT(elk_nir_limit_trig_input_range_workaround);
+
    /* This workaround existing for performance reasons. Since it requires not
     * setting RENDER_SURFACE_STATE::SurfaceArray when the array length is 1,
     * we're loosing the HW robustness feature in that case.
@@ -1015,7 +1017,6 @@ elk_preprocess_nir(const struct elk_compiler *compiler, nir_shader *nir,
 
    OPT(nir_lower_global_vars_to_local);
 
-   OPT(nir_split_var_copies);
    OPT(nir_split_struct_vars, nir_var_function_temp);
 
    elk_nir_optimize(nir, is_scalar, devinfo);
@@ -1214,7 +1215,6 @@ elk_nir_link_shaders(const struct elk_compiler *compiler,
       NIR_PASS(_, producer, nir_lower_io_vars_to_temporaries,
                  nir_shader_get_entrypoint(producer), nir_var_shader_out);
       NIR_PASS(_, producer, nir_lower_global_vars_to_local);
-      NIR_PASS(_, producer, nir_split_var_copies);
       NIR_PASS(_, producer, nir_lower_var_copies);
    }
 }
@@ -1739,9 +1739,6 @@ elk_nir_apply_key(nir_shader *nir,
       .lower_subgroup_masks = true,
    };
    OPT(nir_lower_subgroups, &subgroups_options);
-
-   if (key->limit_trig_input_range)
-      OPT(elk_nir_limit_trig_input_range_workaround);
 
    if (progress) {
       const bool is_scalar = compiler->scalar_stage[nir->info.stage];

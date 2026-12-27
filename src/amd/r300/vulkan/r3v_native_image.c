@@ -383,9 +383,9 @@ r3v_GetImageMemoryRequirements2(VkDevice _device,
    r3v_GetImageMemoryRequirements(_device, pInfo->image,
                                   &pMemoryRequirements->memoryRequirements);
 
-   vk_foreach_struct(ext, pMemoryRequirements->pNext) {
-      if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
-         VkMemoryDedicatedRequirements *dedicated = (void *)ext;
+   vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {
+      if (stype == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         VkMemoryDedicatedRequirements *dedicated = ext;
          const VkBool32 render_family =
             image != NULL && !image->transfer_family && !image->depth_family;
          dedicated->prefersDedicatedAllocation = render_family;

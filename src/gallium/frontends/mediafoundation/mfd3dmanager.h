@@ -50,6 +50,7 @@
 #include "macros.h"
 
 #include "stats_buffer_manager.h"
+#include "d3d12_suballoc_mediabuffer_manager.h"
 
 // Use the Windows SDK dxcore include (e.g directx/dxcore uses DirectX-Headers)
 #include <dxcore.h>
@@ -104,7 +105,6 @@ IMFDXGISchedulerClient : public IUnknown
 
 using namespace Microsoft::WRL;
 using Microsoft::WRL::ComPtr;
-using namespace std;
 
 typedef union
 {
@@ -145,6 +145,7 @@ class CMFD3DManager
    HRESULT xReopenDeviceManager( bool bNewDevice );
    HRESULT GetDeviceInfo();
    void UpdateGPUFeatureFlags();
+   void ReleaseAllocators();
 
    ComPtr<IMFDXGIDeviceManager> m_spDeviceManager;
    ComPtr<ID3D11Device5> m_spDevice11;
@@ -157,13 +158,14 @@ class CMFD3DManager
    ComPtr<stats_buffer_manager> m_spBitsUsedStatsBufferPool;
    ComPtr<stats_buffer_manager> m_spQPMapStatsBufferPool;
    ComPtr<stats_buffer_manager> m_spReconstructedPictureBufferPool;
+   ComPtr<CD3D12BitstreamMFBufferManager> m_spD3D12BitstreamMFBufferManager;
 
    UINT32 m_uiResetToken = 0;
    HANDLE m_hDevice = NULL;
    struct vl_screen *m_pVlScreen = nullptr;
    struct sw_winsys *m_pWinsys = nullptr;
    struct pipe_context *m_pPipeContext = nullptr;
-   struct d3d12_interop_device_info1 m_ScreenInteropInfo = {};
+   struct d3d12_interop_device_info2 m_ScreenInteropInfo = {};
 
    struct mft_context_queue_priority_manager m_ContextPriorityMgr = {};
 

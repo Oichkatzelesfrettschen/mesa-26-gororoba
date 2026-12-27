@@ -20,6 +20,7 @@ brw_inst_kind_size(brw_inst_kind kind)
    STATIC_ASSERT(sizeof(brw_send_inst) >= sizeof(brw_load_payload_inst));
    STATIC_ASSERT(sizeof(brw_send_inst) >= sizeof(brw_urb_inst));
    STATIC_ASSERT(sizeof(brw_send_inst) >= sizeof(brw_fb_write_inst));
+   STATIC_ASSERT(sizeof(brw_send_inst) >= sizeof(brw_scratch_inst));
 
    /* To allow transforming from other non-BASE kinds to a SEND, make
     * it so that enough space is always allocated.
@@ -38,6 +39,7 @@ brw_inst_kind_align(brw_inst_kind kind)
    STATIC_ASSERT(alignof(brw_send_inst) >= alignof(brw_load_payload_inst));
    STATIC_ASSERT(alignof(brw_send_inst) >= alignof(brw_urb_inst));
    STATIC_ASSERT(alignof(brw_send_inst) >= alignof(brw_fb_write_inst));
+   STATIC_ASSERT(alignof(brw_send_inst) >= alignof(brw_scratch_inst));
 
    /* See brw_inst_kind_size(). */
 
@@ -174,6 +176,9 @@ brw_transform_inst(brw_shader &s, brw_inst *inst, enum opcode new_opcode,
          new_src[i] = inst->src[i];
       inst->src = new_src;
    }
+   /* Initialize newer srcs */
+   for (unsigned i = inst->sources; i < new_num_sources; i++)
+      inst->src[i] = brw_reg();
 
    if (new_kind != kind)
       memset(((char *)inst) + sizeof(brw_inst), 0, new_inst_size - sizeof(brw_inst));
@@ -193,6 +198,8 @@ brw_inst_kind_for_opcode(enum opcode opcode)
    case BRW_OPCODE_SENDS:
    case BRW_OPCODE_SENDC:
    case BRW_OPCODE_SENDSC:
+   case BRW_OPCODE_SENDG:
+   case BRW_OPCODE_SENDGC:
    case SHADER_OPCODE_SEND:
    case SHADER_OPCODE_SEND_GATHER:
    case SHADER_OPCODE_BARRIER:
@@ -258,6 +265,9 @@ bool
 brw_inst::is_control_source(unsigned arg) const
 {
    switch (opcode) {
+   case FS_OPCODE_FB_WRITE_LOGICAL:
+      return arg == FB_WRITE_LOGICAL_SRC_BINDING;
+
    case FS_OPCODE_UNIFORM_PULL_CONSTANT_LOAD:
       return arg == 0;
 
@@ -505,7 +515,8 @@ brw_inst::components_read(unsigned i) const
 
    case FS_OPCODE_FB_WRITE_LOGICAL:
       /* First/second FB write color. */
-      if (i < 2)
+      if (i == FB_WRITE_LOGICAL_SRC_COLOR0 ||
+          i == FB_WRITE_LOGICAL_SRC_COLOR1)
          return as_fb_write()->components;
       else
          return 1;
@@ -609,22 +620,15 @@ brw_inst::size_read(const struct intel_device_info *devinfo, int arg) const
       break;
 
    case BRW_OPCODE_DPAS: {
-      /* This is a little bit sketchy. There's no way to get at devinfo from
-       * here, so the regular reg_unit() cannot be used. However, on
-       * reg_unit() == 1 platforms, DPAS exec_size must be 8, and on known
-       * reg_unit() == 2 platforms, DPAS exec_size must be 16. This is not a
-       * coincidence, so this isn't so bad.
-       */
-      const unsigned reg_unit = this->exec_size / 8;
       const unsigned type_size = brw_type_size_bytes(src[arg].type);
       const brw_dpas_inst *dpas = as_dpas();
 
       switch (arg) {
       case 0:
          assert(type_size == 4 || type_size == 2);
-         return dpas->rcount * reg_unit * 8 * type_size;
+         return dpas->rcount * reg_unit(devinfo) * 8 * type_size;
       case 1:
-         return dpas->sdepth * reg_unit * REG_SIZE;
+         return dpas->sdepth * reg_unit(devinfo) * REG_SIZE;
       case 2:
          /* This is simpler than the formula described in the Bspec, but it
           * covers all of the cases that we support. Each inner sdepth
@@ -751,6 +755,12 @@ brw_inst::has_sampler_residency() const
    return tex && tex->residency;
 }
 
+bool
+brw_inst::has_packed_sampler_residency(const brw_shader *shader) const
+{
+   return has_sampler_residency() && !shader->key->use_efficient_64bit;
+}
+
 /* \sa inst_is_raw_move in brw_eu_validate. */
 bool
 brw_inst::is_raw_move() const
@@ -799,6 +809,7 @@ brw_inst::is_commutative() const
    case SHADER_OPCODE_MULH:
       return true;
 
+   case BRW_OPCODE_MAC:
    case BRW_OPCODE_MUL:
       /* Integer multiplication of dword and word sources is not actually
        * commutative. The DW source must be first.
@@ -834,6 +845,7 @@ brw_inst::is_math() const
            opcode == SHADER_OPCODE_LOG2 ||
            opcode == SHADER_OPCODE_SIN ||
            opcode == SHADER_OPCODE_COS ||
+           opcode == SHADER_OPCODE_TANH ||
            opcode == SHADER_OPCODE_INT_QUOTIENT ||
            opcode == SHADER_OPCODE_INT_REMAINDER ||
            opcode == SHADER_OPCODE_POW);
@@ -939,6 +951,7 @@ brw_inst::can_do_saturate() const
    case BRW_OPCODE_SHL:
    case BRW_OPCODE_SHR:
    case SHADER_OPCODE_COS:
+   case SHADER_OPCODE_TANH:
    case SHADER_OPCODE_EXP2:
    case SHADER_OPCODE_LOG2:
    case SHADER_OPCODE_POW:

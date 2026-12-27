@@ -8,8 +8,11 @@
 
 #include <vulkan/vulkan.h>
 
-#include "gfxstream/guest/GfxStreamGralloc.h"
+#include <utility>
+#include <vector>
+
 #include "HostVisibleMemoryVirtualization.h"
+#include "gfxstream/guest/GfxStreamGralloc.h"
 
 // Structure similar to
 // https://github.com/mesa3d/mesa/blob/master/src/intel/vulkan/anv_android.c
@@ -21,8 +24,9 @@ uint64_t getAndroidHardwareBufferUsageFromVkUsage(const VkImageCreateFlags vk_cr
                                                   const VkImageUsageFlags vk_usage);
 
 VkResult getAndroidHardwareBufferPropertiesANDROID(
-    gfxstream::Gralloc* grallocHelper, const AHardwareBuffer* buffer,
-    VkAndroidHardwareBufferPropertiesANDROID* pProperties);
+    gfxstream::Gralloc* grallocHelper,
+    const std::vector<std::pair<VkFormat, VkFormatProperties>>* yuvFormatProperties,
+    const AHardwareBuffer* buffer, VkAndroidHardwareBufferPropertiesANDROID* pProperties);
 
 VkResult getMemoryAndroidHardwareBufferANDROID(gfxstream::Gralloc* grallocHelper,
                                                struct AHardwareBuffer** pBuffer);

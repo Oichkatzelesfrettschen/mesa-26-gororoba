@@ -46,11 +46,48 @@
 #include "pan_shader.h"
 
 #include "util/bitscan.h"
+#include "vk_android.h"
 #include "vk_format.h"
 #include "vk_meta.h"
 #include "vk_pipeline_layout.h"
 #include "vk_render_pass.h"
 #include "poly/geometry.h"
+
+static bool
+render_needs_zs_crc_ext(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+   struct pan_fb_desc_info info = {
+      .fb = &render->fb.layout,
+      .store = &render->fb.store,
+   };
+   struct pan_fb_desc_info info_spill = {
+      .fb = &render->fb.layout,
+      .store = &render->fb.spill.store,
+   };
+
+   return GENX(pan_fb_needs_zs_crc_ext)(&info) ||
+          GENX(pan_fb_needs_zs_crc_ext)(&info_spill);
+}
+
+static bool
+render_get_crc_info(struct panvk_cmd_buffer *cmdbuf,
+                    struct pan_fb_crc_rt_info *crc_info)
+{
+   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+   struct pan_fb_desc_info fbd_info = {
+      .fb = &render->fb.layout,
+      .store = &render->fb.store,
+   };
+   return GENX(pan_fb_get_crc_rt_info)(&fbd_info, crc_info);
+}
+
+static bool
+render_needs_crc_patch(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct pan_fb_crc_rt_info crc_info;
+   return render_get_crc_info(cmdbuf, &crc_info);
+}
 
 #if PAN_ARCH < 14
 static enum cs_reg_perm
@@ -133,10 +170,9 @@ get_fn_set_fbds_provoking_vertex_idx(bool has_zs_ext, uint32_t rt_count)
 static uint32_t
 calc_fn_set_fbds_provoking_vertex_idx(struct panvk_cmd_buffer *cmdbuf)
 {
-   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
-   const bool has_zs_ext = pan_fb_has_zs(fb);
-
-   return get_fn_set_fbds_provoking_vertex_idx(has_zs_ext, fb->rt_count);
+   const bool has_zs_ext = render_needs_zs_crc_ext(cmdbuf);
+   return get_fn_set_fbds_provoking_vertex_idx(
+      has_zs_ext, cmdbuf->state.gfx.render.fb.layout.rt_count);
 }
 
 VkResult
@@ -153,7 +189,8 @@ panvk_per_arch(device_draw_context_init)(struct panvk_device *dev)
    VkResult result = panvk_priv_bo_create(
       dev, fns_bo_size,
       panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_WB_MMAP),
-      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &dev->draw_ctx->fns_bo);
+      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "Provoking vertex functions",
+      &dev->draw_ctx->fns_bo);
    if (result != VK_SUCCESS)
       goto free_draw_ctx;
 
@@ -320,9 +357,11 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
             emit_vs_attrib(cmdbuf, i, vb_offset,
                            (struct mali_attribute_packed *)(&descs[i]));
          } else {
-            /* Write a NullDescriptor and rely on OOB behavior */
-            pan_cast_and_pack(&descs[i], NULL_DESCRIPTOR, cfg)
-               ;
+            /* Write a specialized AttributeDescriptor and rely on OOB behavior */
+            pan_cast_and_pack(&descs[i], ATTRIBUTE, cfg) {
+               cfg.table = 17; /* Invalid table, ensuring OOB access */
+               cfg.format = (MALI_R16F << 12) | MALI_RGB_COMPONENT_ORDER_RGBA;
+            }
          }
       }
 
@@ -420,12 +459,141 @@ prepare_vs_desc(struct panvk_cmd_buffer *cmdbuf,
    return VK_SUCCESS;
 }
 
+static VkResult
+prepare_poly_shader_driver_set(struct panvk_cmd_buffer *cmdbuf,
+                               const struct panvk_shader *shader,
+                               struct panvk_shader_desc_state *shader_desc_state)
+{
+   const struct panvk_shader_desc_info *desc_info = &shader->desc_info;
+   uint32_t desc_count = desc_info->dyn_bufs.count + 1;
+
+   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
+   struct panvk_opaque_desc *descs = driver_set.cpu;
+
+   if (desc_count && !driver_set.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   /* Dummy sampler always comes first */
+   pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
+      cfg.clamp_integer_array_indices = false;
+   }
+
+   const struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.gfx.desc_state;
+
+   panvk_per_arch(cmd_fill_dyn_bufs)(
+      desc_state, desc_info, (struct mali_buffer_packed *)(&descs[1]));
+
+   shader_desc_state->driver_set.dev_addr = driver_set.gpu;
+   shader_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
+   gfx_state_set_dirty(cmdbuf, DESC_STATE);
+   return VK_SUCCESS;
+}
+
+static VkResult
+prepare_poly_shader_desc(struct panvk_cmd_buffer *cmdbuf,
+                    const struct panvk_shader *shader,
+                    struct panvk_shader_desc_state *shader_desc_state)
+{
+   if (!shader) {
+      memset(shader_desc_state, 0, sizeof(*shader_desc_state));
+      return VK_SUCCESS;
+   }
+
+   VkResult result = prepare_poly_shader_driver_set(cmdbuf, shader,
+                                                    shader_desc_state);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const struct panvk_shader_desc_info *desc_info = &shader->desc_info;
+   const struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.gfx.desc_state;
+
+   result = panvk_per_arch(cmd_prepare_shader_res_table)(
+      cmdbuf, desc_state, desc_info, shader_desc_state, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+prepare_gs_desc(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!gfx_state_dirty(cmdbuf, GS) &&
+       !gfx_state_dirty(cmdbuf, DESC_STATE))
+      return VK_SUCCESS;
+
+   return prepare_poly_shader_desc(cmdbuf, cmdbuf->state.gfx.gs.shader,
+                                   &cmdbuf->state.gfx.gs.desc);
+}
+
+static VkResult
+prepare_tcs_desc(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!gfx_state_dirty(cmdbuf, TCS) &&
+       !gfx_state_dirty(cmdbuf, DESC_STATE))
+      return VK_SUCCESS;
+
+   return prepare_poly_shader_desc(cmdbuf, cmdbuf->state.gfx.tcs.shader,
+                                   &cmdbuf->state.gfx.tcs.desc);
+}
+
+static VkResult
+prepare_tes_desc(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!gfx_state_dirty(cmdbuf, TES) &&
+       !gfx_state_dirty(cmdbuf, DESC_STATE))
+      return VK_SUCCESS;
+
+   return prepare_poly_shader_desc(cmdbuf, cmdbuf->state.gfx.tes.shader,
+                                   &cmdbuf->state.gfx.tes.desc);
+}
+
+static bool
+hw_vs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (hw_vs_user_dirty(cmdbuf))
+      return true;
+
+   if (!cmdbuf->state.gfx.gs.shader && !cmdbuf->state.gfx.tes.shader)
+      return vs_desc_dirty(cmdbuf);
+
+   return gfx_state_dirty(cmdbuf, DESC_STATE);
+}
+
+static bool
+hw_vs_push_uniforms_dirty(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (hw_vs_user_dirty(cmdbuf))
+      return true;
+
+   if (cmdbuf->state.gfx.gs.shader)
+      return gfx_state_dirty(cmdbuf, GS_PUSH_UNIFORMS);
+   else if (cmdbuf->state.gfx.tes.shader)
+      return gfx_state_dirty(cmdbuf, TES_PUSH_UNIFORMS);
+   else
+      return gfx_state_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+}
+
+static struct panvk_shader_desc_state *
+get_hw_vs_desc_state(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (cmdbuf->state.gfx.gs.shader) {
+      return &cmdbuf->state.gfx.gs.desc;
+   } else if (cmdbuf->state.gfx.tes.shader) {
+      return &cmdbuf->state.gfx.tes.desc;
+   } else {
+      return &cmdbuf->state.gfx.vs.desc;
+   }
+}
+
 static void
 emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
                    struct mali_attribute_packed *descs)
 {
-   const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
 
@@ -513,7 +681,7 @@ static bool
 fs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
 {
    return fs_user_dirty(cmdbuf) ||
-          gfx_state_dirty(cmdbuf, VS) ||
+          hw_vs_user_dirty(cmdbuf) || /* Used by get_varying_slots() */
           gfx_state_dirty(cmdbuf, DESC_STATE);
 }
 
@@ -550,31 +718,156 @@ static VkResult
 prepare_descs(struct panvk_cmd_buffer *cmdbuf,
               const struct panvk_draw_info *draw)
 {
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-   const struct panvk_shader *fs = get_fs(cmdbuf);
    struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.gfx.desc_state;
    VkResult result;
 
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) ||
-       gfx_state_dirty(cmdbuf, VS) ||
-       fs_user_dirty(cmdbuf)) {
-      uint32_t used_set_mask = vs->desc_info.used_set_mask;
-      used_set_mask |= fs ? fs->desc_info.used_set_mask : 0;
-
-      result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
-                                                      used_set_mask);
-      if (result != VK_SUCCESS)
-         return result;
-   }
+   desc_state->push_set.consumed = true;
 
    result = prepare_vs_desc(cmdbuf, draw);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = prepare_tes_desc(cmdbuf);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = prepare_tcs_desc(cmdbuf);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = prepare_gs_desc(cmdbuf);
    if (result != VK_SUCCESS)
       return result;
 
    result = prepare_fs_desc(cmdbuf);
    if (result != VK_SUCCESS)
       return result;
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+             const struct panvk_draw_info *draw)
+{
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   memset(&cmdbuf->state.gfx.poly, 0, sizeof(cmdbuf->state.gfx.poly));
+   if (!gs)
+      return VK_SUCCESS;
+
+   /* NOTE: that there are no dirty checks here.  The geometry buffers are
+    * also used written by the compute shaders we'll launch so we need fresh
+    * buffers every time.  That's just the cost of geometry shaders.
+    */
+
+   const struct panvk_shader_variant *vs =
+      panvk_sw_vs_variant(cmdbuf->state.gfx.vs.shader);
+
+   /* We use 1x1x1 workgroups, and require workgroup merging on all libpoly
+    * shaders, validated after shader compilation.
+    */
+   const uint32_t wg_size[3] = {1, 1, 1};
+
+   struct poly_vertex_params *vp = &cmdbuf->state.gfx.poly.vp;
+   poly_vertex_params_init(vp, vs->info.outputs_written, wg_size);
+
+   if (draw->index.index_size) {
+      uint32_t range_el = draw->index.buffer_size / draw->index.index_size;
+      vp->index_size_B = draw->index.index_size;
+      vp->index_buffer = poly_index_buffer(draw->index.buffer_dev_addr,
+                                           range_el, draw->index.offset,
+                                           draw->index.index_size,
+                                           PAN_SHADER_OOB_ADDRESS);
+      vp->index_buffer_range_el = range_el;
+   }
+
+   if (!draw->indirect.buffer_dev_addr) {
+      poly_vertex_params_set_draw(vp, draw->vertex.count, draw->instance.count);
+
+      const uint32_t vb_size =
+         poly_tcs_in_size(draw->vertex.count * draw->instance.count,
+                          vs->info.outputs_written);
+      struct pan_ptr vb =
+         panvk_cmd_alloc_dev_mem(cmdbuf, desc, vb_size, 16);
+      if (vb_size && !vb.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      /* Allocate if there are any outputs, or use the null sink to trap
+       * reads if there aren't. Those reads are undefined but should not
+       * fault. Affects:
+       *
+       *    dEQP-VK.pipeline.monolithic.no_position.explicit_declarations.basic.single_view.v0_g1
+       */
+      vp->output_buffer = vb_size ? vb.gpu
+                                  : PAN_SHADER_OOB_ADDRESS;
+   }
+
+   struct pan_ptr vp_mem =
+      panvk_cmd_upload_dev_mem(cmdbuf, desc, vp, sizeof(*vp), 8);
+   if (!vp_mem.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   cmdbuf->state.gfx.poly.vp_addr = vp_mem.gpu;
+
+   const struct poly_gs_info *gsi = &gs->gs_info;
+   const struct panvk_shader *tes = cmdbuf->state.gfx.tes.shader;
+   const bool indirect_draw = draw->indirect.buffer_dev_addr ||
+                              draw->index.restart_enable || tes;
+
+   if (indirect_draw || gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      VkResult result = panvk_per_arch(cmd_init_poly_heap)(cmdbuf);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmdbuf->vk, result);
+         return result;
+      }
+   }
+
+   enum mesa_prim prim = draw->prim;
+   if (draw->index.restart_enable)
+      prim = u_decomposed_prim(prim);
+
+   struct poly_geometry_params *gp = &cmdbuf->state.gfx.poly.gp;
+   poly_geometry_params_init(gp, prim, wg_size);
+
+   if (indirect_draw) {
+      if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+         /* Nothing for us to do here */
+      } else {
+         gp->draw.index_count =
+            poly_gs_rast_vertices(gsi->shape, gsi->max_indices, 1, 0);
+      }
+   } else {
+      poly_geometry_params_set_draw(gp, prim, gsi->shape, gsi->max_indices,
+                                    draw->vertex.count, draw->instance.count);
+
+      if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+         struct pan_ptr gs_index_buffer = panvk_cmd_alloc_dev_mem(
+            cmdbuf, desc, gp->draw.index_count * poly_gs_index_size(gsi->shape),
+            poly_gs_index_size(gsi->shape));
+         if (!gs_index_buffer.gpu)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+         gp->output_index_buffer = gs_index_buffer.gpu;
+      }
+   }
+   if (gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+      struct pan_ptr gs_index_buffer = panvk_cmd_upload_dev_mem(
+         cmdbuf, desc, gsi->topology,
+         gsi->max_indices * poly_gs_index_size(gsi->shape),
+         poly_gs_index_size(gsi->shape));
+      if (!gs_index_buffer.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      gp->output_index_buffer = gs_index_buffer.gpu;
+   }
+
+   struct pan_ptr gp_mem =
+      panvk_cmd_upload_dev_mem(cmdbuf, desc, gp, sizeof(*gp), 8);
+   if (!gp_mem.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   cmdbuf->state.gfx.poly.gp_addr = gp_mem.gpu;
 
    return VK_SUCCESS;
 }
@@ -714,10 +1007,6 @@ static VkResult
 update_tls(struct panvk_cmd_buffer *cmdbuf)
 {
    struct panvk_tls_state *state = &cmdbuf->state.tls;
-   const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
-   const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(get_fs(cmdbuf));
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
 
@@ -742,8 +1031,23 @@ update_tls(struct panvk_cmd_buffer *cmdbuf)
       }
    }
 
-   state->info.tls.size =
-      MAX3(vs->info.tls_size, fs ? fs->info.tls_size : 0, state->info.tls.size);
+   panvk_shader_foreach_variant_const(cmdbuf->state.gfx.vs.shader, vs)
+      state->info.tls.size = MAX2(state->info.tls.size, vs->info.tls_size);
+
+   panvk_shader_foreach_variant_const(cmdbuf->state.gfx.tcs.shader, tcs)
+      state->info.tls.size = MAX2(state->info.tls.size, tcs->info.tls_size);
+
+   panvk_shader_foreach_variant_const(cmdbuf->state.gfx.tes.shader, tes)
+      state->info.tls.size = MAX2(state->info.tls.size, tes->info.tls_size);
+
+   panvk_shader_foreach_variant_const(cmdbuf->state.gfx.gs.shader, gs)
+      state->info.tls.size = MAX2(state->info.tls.size, gs->info.tls_size);
+
+   const struct panvk_shader_variant *fs =
+      panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
+   if (fs)
+      state->info.tls.size = MAX2(state->info.tls.size, fs->info.tls_size);
+
    return VK_SUCCESS;
 }
 
@@ -981,7 +1285,7 @@ prepare_tiler_primitive_size(struct panvk_cmd_buffer *cmdbuf,
    float primitive_size;
 
    if (!dyn_gfx_state_dirty(cmdbuf, RS_LINE_WIDTH) &&
-       !gfx_state_dirty(cmdbuf, VS) &&
+       !hw_vs_user_dirty(cmdbuf) &&
        !gfx_state_dirty(cmdbuf, IDVS))
       return;
 
@@ -997,8 +1301,7 @@ prepare_tiler_primitive_size(struct panvk_cmd_buffer *cmdbuf,
     */
 #if PAN_ARCH < 13
    case MESA_PRIM_POINTS: {
-      const struct panvk_shader_variant *vs =
-         panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
 
       if (vs->info.vs.writes_point_size)
          return;
@@ -1034,10 +1337,8 @@ calc_enabled_layer_count(struct panvk_cmd_buffer *cmdbuf)
 static uint32_t
 calc_fbd_size(struct panvk_cmd_buffer *cmdbuf)
 {
-   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
-   const bool has_zs_ext = pan_fb_has_zs(fb);
-
-   return get_fbd_size(has_zs_ext, fb->rt_count);
+   const bool has_zs_ext = render_needs_zs_crc_ext(cmdbuf);
+   return get_fbd_size(has_zs_ext, cmdbuf->state.gfx.render.fb.layout.rt_count);
 }
 
 static uint32_t
@@ -1121,6 +1422,60 @@ cs_render_desc_ringbuf_move_ptr(struct cs_builder *b, uint32_t size,
 }
 
 static bool get_first_provoking_vertex(struct panvk_cmd_buffer *cmdbuf);
+
+/* Write layer count information to the subqueue ctx so that it can be read by
+ * secondary cmdbufs */
+static void
+prepare_layer_count_inherited_ctx(struct panvk_cmd_buffer *cmdbuf)
+{
+   /* If multiview is enabled, then the view mask is included in
+    * VkCommandBufferInheritanceRenderingInfo, so the layer count will be
+    * known at record-time in the secondary cmdbuf */
+   if (cmdbuf->state.gfx.render.view_mask)
+      return;
+
+   struct cs_builder *b =
+      panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
+
+   uint32_t layer_count = cmdbuf->state.gfx.render.layer_count;
+
+#if PAN_ARCH >= 14
+   struct cs_index layer_count_reg = cs_scratch_reg32(b, 0);
+   cs_move32_to(b, layer_count_reg, layer_count);
+   cs_store32(b, layer_count_reg, cs_subqueue_ctx_reg(b),
+              offsetof(struct panvk_cs_subqueue_context, render.layer_count));
+#else
+   uint32_t td_count = DIV_ROUND_UP(layer_count, MAX_LAYERS_PER_TILER_DESC);
+   uint32_t last_td_layers =
+      layer_count - (td_count - 1) * MAX_LAYERS_PER_TILER_DESC;
+   uint32_t last_td_view_mask = BITFIELD_RANGE(0, last_td_layers);
+
+   /* For RUN_FULLSCREEN, HW expects 0 for all flags. Only scissor_array_enable
+    * and the layer selection fields can be set to other values. */
+   struct mali_primitive_flags_packed last_td_tiler_flags = {0};
+   pan_pack(&last_td_tiler_flags, PRIMITIVE_FLAGS, cfg) {
+      /* These default to non-zero */
+      cfg.low_depth_cull = false;
+      cfg.high_depth_cull = false;
+      cfg.view_mask = last_td_view_mask;
+   }
+
+   /* The two fields are adjacent, so we can issue a single * write */
+   STATIC_ASSERT(
+      offsetof(struct panvk_cs_subqueue_context, render.last_td_fullscreen_tiler_flags) ==
+      offsetof(struct panvk_cs_subqueue_context, render.td_count) + 4);
+
+   struct cs_index values = cs_scratch_reg64(b, 0);
+   struct cs_index td_count_reg = cs_extract32(b, values, 0);
+   struct cs_index last_td_tiler_flags_reg = cs_extract32(b, values, 1);
+
+   cs_move32_to(b, td_count_reg, td_count);
+   cs_move32_to(b, last_td_tiler_flags_reg, last_td_tiler_flags.opaque[0]);
+
+   cs_store64(b, values, cs_subqueue_ctx_reg(b),
+              offsetof(struct panvk_cs_subqueue_context, render.td_count));
+#endif
+}
 
 static VkResult
 get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
@@ -1325,6 +1680,8 @@ get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
       }
    }
 
+   prepare_layer_count_inherited_ctx(cmdbuf);
+
    /* Flush all stores to tiler_ctx_addr. */
    cs_flush_stores(b);
 
@@ -1356,13 +1713,12 @@ get_tiler_context(struct panvk_cmd_buffer *cmdbuf, uint32_t layer)
 #if PAN_ARCH >= 14
 static void
 init_layer_fragment_state(const struct pan_fb_desc_info *info,
-                          const struct pan_ptr fbd)
+                          const struct pan_ptr fbd, const bool has_zs_crc_ext)
 {
    const struct pan_fb_layout *fb = info->fb;
    const struct pan_fb_load *load = info->load;
    const struct pan_fb_store *store = info->store;
    const struct pan_fb_clean_tile ct = GENX(pan_fb_get_clean_tile)(info);
-   const bool has_zs_crc_ext = pan_fb_has_zs(fb);
 
    struct panvk_fb_layer_state fbd_data = {0};
    fbd_data.tiler = info->tiler_ctx->valhall.desc;
@@ -1379,11 +1735,14 @@ init_layer_fragment_state(const struct pan_fb_desc_info *info,
    /* Layer offset is unused on v14+. */
    assert(info->tiler_ctx->valhall.layer_offset == 0);
 
+   struct pan_fb_crc_rt_info crc_info;
+   const bool has_crc = GENX(pan_fb_get_crc_rt_info)(info, &crc_info);
    pan_pack(&fbd_data.flags0, FRAGMENT_FLAGS_0, cfg) {
+      const bool force_clean_tile = ct.rts || ct.zs || ct.s || has_crc;
       cfg.pre_frame_0 = pan_fix_frame_shader_mode(info->frame_shaders.modes[0],
-                                                  ct.rts || ct.zs || ct.s);
+                                                  force_clean_tile);
       cfg.pre_frame_1 = pan_fix_frame_shader_mode(info->frame_shaders.modes[1],
-                                                  ct.rts || ct.zs || ct.s);
+                                                  force_clean_tile);
       cfg.post_frame = info->frame_shaders.modes[2];
 
       /* Enabling prepass without pipelineing is generally not good for
@@ -1411,6 +1770,13 @@ init_layer_fragment_state(const struct pan_fb_desc_info *info,
       } else {
          cfg.z_internal_format = MALI_Z_INTERNAL_FORMAT_D24;
          assert(!store || !store->zs.store);
+      }
+
+      if (has_crc) {
+         cfg.crc_read_enable = true;
+         cfg.crc_write_enable = true;
+         cfg.empty_tile_write_enable = true;
+         cfg.empty_tile_read_enable = fb->rt_count == 1;
       }
    }
 
@@ -1440,6 +1806,150 @@ init_layer_fragment_state(const struct pan_fb_desc_info *info,
    memcpy(fbd.cpu, &fbd_data, sizeof(fbd_data));
 }
 #endif /* PAN_ARCH >= 14 */
+
+#if PAN_ARCH == 10
+static void
+patch_crc_valid(struct cs_builder *b, const struct pan_fb_crc_rt_info *crc_info,
+                uint32_t crc_fbd_flags, uint32_t crc_rtd_flags,
+                struct cs_index fbd_ptr_reg, uint64_t fb_size,
+                uint32_t fbd_stride, uint32_t enabled_layer_count)
+{
+   if (crc_info->rt == -1 || !crc_info->header_addr)
+      return;
+
+   /* Patch FBD with CRC state immediately before use. Invalid state uses
+    * write-only initialization; valid state enables TE. */
+   struct cs_index header_addr_reg = cs_scratch_reg64(b, 2);
+   struct cs_index fbd_flags = cs_scratch_reg32(b, 4);
+   struct cs_index rtd_flags = cs_scratch_reg32(b, 5);
+   struct cs_index valid = cs_scratch_reg32(b, 6);
+
+   const int flags_offset = 12 * sizeof(uint32_t);
+   const int crc_rt_flags_offset = fb_size + pan_size(ZS_CRC_EXTENSION) +
+                                   crc_info->rt * pan_size(RENDER_TARGET) +
+                                   sizeof(uint32_t);
+
+   const uint32_t valid_fbd_flags = crc_fbd_flags;
+   const uint32_t invalid_fbd_flags = (valid_fbd_flags & BITFIELD_MASK(28)) |
+                                      BITFIELD_BIT(29) | /* ETE write */
+                                      BITFIELD_BIT(31);  /* CRC write */
+
+   const uint32_t valid_rtd_flags = crc_rtd_flags;
+   const uint32_t invalid_rtd_flags =
+      valid_rtd_flags | BITFIELD_BIT(31); /* Clean-tile write */
+
+   cs_move64_to(b, header_addr_reg, crc_info->header_addr);
+   cs_load32_to(b, valid, header_addr_reg, PAN_CRC_VALID_OFFSET);
+
+   /* Invalid: initialize CRC and ETE by setting write only. */
+   cs_move32_to(b, fbd_flags, invalid_fbd_flags);
+   cs_move32_to(b, rtd_flags, invalid_rtd_flags);
+   /* Valid: enable both read and write. */
+   cs_if(b, MALI_CS_CONDITION_NEQUAL, valid) {
+      cs_move32_to(b, fbd_flags, valid_fbd_flags);
+      cs_move32_to(b, rtd_flags, valid_rtd_flags);
+   }
+
+   for (uint32_t i = 0; i < enabled_layer_count; i++) {
+      /* Store new CRC/ETE read/write flags to the FBD. */
+      cs_store32(b, fbd_flags, fbd_ptr_reg, flags_offset);
+      cs_store32(b, rtd_flags, fbd_ptr_reg, crc_rt_flags_offset);
+
+      if (i + 1 < enabled_layer_count)
+         cs_add_imm64(b, fbd_ptr_reg, fbd_ptr_reg, fbd_stride);
+   }
+}
+
+static void
+mark_crc_valid_after_fragment(struct cs_builder *b,
+                              struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct pan_fb_crc_rt_info crc_info;
+   if (!pan_fb_is_fully_covered(&cmdbuf->state.gfx.render.fb.layout) ||
+       !render_get_crc_info(cmdbuf, &crc_info))
+      return;
+
+   struct cs_index state_addr_reg = cs_scratch_reg64(b, 0);
+   struct cs_index valid = cs_scratch_reg32(b, 3);
+   cs_move64_to(b, state_addr_reg, crc_info.header_addr);
+   cs_load32_to(b, valid, state_addr_reg, PAN_CRC_VALID_OFFSET);
+
+   cs_if(b, MALI_CS_CONDITION_EQUAL, valid) {
+      cs_wait_slots(b, dev->csf.sb.all_iters_mask);
+
+      struct cs_index counter_reg = cs_scratch_reg32(b, 4);
+      cs_load32_to(b, counter_reg, cs_subqueue_ctx_reg(b),
+                   TILER_OOM_CTX_FIELD_OFFSET(counter));
+
+      cs_if(b, MALI_CS_CONDITION_EQUAL, counter_reg) {
+         cs_move32_to(b, valid, 1);
+         cs_store32(b, valid, state_addr_reg, PAN_CRC_VALID_OFFSET);
+      }
+
+      cs_flush_stores(b);
+   }
+}
+#endif /* PAN_ARCH == 10 */
+
+#if PAN_ARCH >= 11
+static void
+patch_crc_init(struct cs_builder *b, struct pan_fb_desc_info *fbd_info,
+               struct cs_index fbd_ptr_reg, uint64_t fb_size,
+               uint32_t fbd_stride, uint32_t enabled_layer_count)
+{
+   struct pan_fb_crc_rt_info crc_info;
+   if (!GENX(pan_fb_get_crc_rt_info)(fbd_info, &crc_info))
+      return;
+
+   struct cs_index header_addr = cs_scratch_reg64(b, 2);
+   struct cs_index crc_init = cs_scratch_reg32(b, 4);
+   struct cs_index mask = cs_scratch_reg32(b, 5);
+   struct cs_index clear_color_lo = cs_scratch_reg32(b, 6);
+
+   const int crc_clear_color_lo_offset = fb_size + 2 * sizeof(uint32_t);
+
+   cs_move64_to(b, header_addr, crc_info.header_addr);
+   cs_load32_to(b, crc_init, header_addr, PAN_CRC_INIT_OFFSET);
+
+   cs_move32_to(b, mask, PAN_CRC_INIT_MASK);
+   cs_and32(b, crc_init, crc_init, mask);
+   cs_not32(b, mask, mask);
+
+   /* CRC reads and writes stay enabled; changing crc_init invalidates
+    * previously generated CRC values.
+    */
+   for (uint32_t i = 0; i < enabled_layer_count; i++) {
+      cs_load32_to(b, clear_color_lo, fbd_ptr_reg, crc_clear_color_lo_offset);
+      cs_and32(b, clear_color_lo, clear_color_lo, mask);
+      cs_or32(b, clear_color_lo, clear_color_lo, crc_init);
+      cs_store32(b, clear_color_lo, fbd_ptr_reg, crc_clear_color_lo_offset);
+
+      if (i + 1 < enabled_layer_count)
+         cs_add_imm64(b, fbd_ptr_reg, fbd_ptr_reg, fbd_stride);
+   }
+}
+#endif /* PAN_ARCH >= 11 */
+
+static void
+invalidate_unselected_crc_rts(struct cs_builder *b,
+                              const struct pan_fb_desc_info *info)
+{
+   struct pan_fb_crc_rt_info crc_info;
+   bool has_crc_rt = GENX(pan_fb_get_crc_rt_info)(info, &crc_info);
+
+   for (uint32_t i = 0; i < info->fb->rt_count; i++) {
+      const struct pan_fb_store_target *rt = &info->store->rts[i];
+
+      if (!rt->store || !rt->crc_header_addr)
+         continue;
+
+      if (has_crc_rt && crc_info.rt == i)
+         continue;
+
+      panvk_per_arch(cmd_invalidate_crc)(b, rt->crc_header_addr);
+   }
+}
 
 static VkResult
 get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
@@ -1478,10 +1988,9 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
    bool simul_use =
       cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
 
-   /* The only bit we patch in FBDs is the tiler pointer. If tiler is not
-    * involved (clear job) or if the update can happen in place (not
-    * simultaneous use of the command buffer), we can avoid the
-    * copy.
+   /* The only bit we patch in FBDs is the tiler pointer and CRC. If tiler
+    * is not involved (clear job) with no CRC, or if the update can happen in
+    * place (not simultaneous use of the command buffer), we can avoid the copy.
     *
     * According to VUID-VkSubmitInfo2KHR-commandBuffer-06192 and
     * VUID-VkSubmitInfo2KHR-commandBuffer-06010, suspend/resume operations
@@ -1499,7 +2008,17 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
     *   pCommandBufferInfos.
     * "
     */
-   bool copy_fbds = simul_use && cmdbuf->state.gfx.render.tiler;
+#if PAN_ARCH == 10
+   struct pan_fb_crc_rt_info crc_info;
+   const bool has_crc_patch = render_get_crc_info(cmdbuf, &crc_info);
+   uint32_t crc_fbd_flags = 0;
+   uint32_t crc_rtd_flags = 0;
+#elif PAN_ARCH >= 11
+   const bool has_crc_patch = render_needs_crc_patch(cmdbuf);
+#endif
+   const bool copy_fbds =
+      simul_use && (cmdbuf->state.gfx.render.tiler || has_crc_patch);
+   const bool has_zs_crc_ext = render_needs_zs_crc_ext(cmdbuf);
    struct pan_ptr fbds = cmdbuf->state.gfx.render.fbds;
    uint32_t fbd_flags = 0;
 
@@ -1512,6 +2031,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
       .fb = &render->fb.layout,
       .load = &render->fb.load,
       .store = &render->fb.store,
+      .force_zs_crc_ext = has_zs_crc_ext,
       .sample_pos_array_pointer = dev->sample_positions->addr.dev +
          pan_sample_positions_offset(pan_sample_pattern(sample_count)),
       .provoking_vertex_first = get_first_provoking_vertex(cmdbuf),
@@ -1525,7 +2045,6 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
    if (result != VK_SUCCESS)
       return result;
 
-   const bool has_zs_ext = pan_fb_has_zs(&render->fb.layout);
 #if PAN_ARCH >= 14
    const unsigned fb_sz = ALIGN_POT(sizeof(struct panvk_fb_layer_state), 64);
 #else
@@ -1542,18 +2061,30 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
 #if PAN_ARCH <= 13
          .fbd = fbd.cpu,
 #endif
-         .zs_crc = has_zs_ext ? fbd.cpu + fb_sz : NULL,
-         .rts = has_zs_ext ? fbd.cpu + fb_sz + pan_size(ZS_CRC_EXTENSION)
-                           : fbd.cpu + fb_sz,
+         .zs_crc = has_zs_crc_ext ? fbd.cpu + fb_sz : NULL,
+         .rts = has_zs_crc_ext ? fbd.cpu + fb_sz + pan_size(ZS_CRC_EXTENSION)
+                               : fbd.cpu + fb_sz,
       };
       uint32_t new_fbd_flags = GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
 #if PAN_ARCH >= 14
-      init_layer_fragment_state(&fbd_info, fbd);
+      init_layer_fragment_state(&fbd_info, fbd, has_zs_crc_ext);
 #endif
 
       /* Make sure all FBDs have the same flags. */
       assert(i == 0 || new_fbd_flags == fbd_flags);
       fbd_flags = new_fbd_flags;
+#if PAN_ARCH == 10
+      if (has_crc_patch) {
+         uint32_t fbd_word = fb_descs.fbd->opaque[12];
+         uint32_t rtd_word = fb_descs.rts[crc_info.rt].opaque[1];
+
+         assert(i == 0 || fbd_word == crc_fbd_flags);
+         assert(i == 0 || rtd_word == crc_rtd_flags);
+
+         crc_fbd_flags = fbd_word;
+         crc_rtd_flags = rtd_word;
+      }
+#endif
    }
 
 #if PAN_ARCH >= 14
@@ -1562,6 +2093,8 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
 #endif
 
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_FRAGMENT);
+   invalidate_unselected_crc_rts(b, &fbd_info);
+
    for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
       struct pan_ptr ir_fbds =
          panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
@@ -1570,7 +2103,20 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
       uint32_t ir_view_mask_temp = cmdbuf->state.gfx.render.view_mask;
+      const struct pan_fb_store *ir_store = ir_pass == PANVK_IR_LAST_PASS
+                                               ? &render->fb.store
+                                               : &render->fb.spill.store;
+#if PAN_ARCH == 10
+      /* IR processes only part of the original render and cannot maintain
+       * the full-frame CRC table, so disable CRC and ETE in copied FBDs.
+       */
+      struct pan_fb_store ir_store_without_crc = *ir_store;
 
+      for (uint32_t rt = 0; rt < fbd_info.fb->rt_count; rt++)
+         ir_store_without_crc.rts[rt].crc_header_addr = 0;
+
+      ir_store = &ir_store_without_crc;
+#endif
       for (uint32_t i = 0; i < enabled_layer_count; i++) {
          uint32_t layer_idx = multiview ? u_bit_scan(&ir_view_mask_temp) : i;
 
@@ -1579,9 +2125,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
          fbd_info.load = ir_pass == PANVK_IR_FIRST_PASS
                             ? &render->fb.load
                             : &render->fb.spill.load;
-         fbd_info.store = ir_pass == PANVK_IR_LAST_PASS
-                             ? &render->fb.store
-                             : &render->fb.spill.store;
+         fbd_info.store = ir_store;
 
          VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
             cmdbuf, fbd_info.fb, fbd_info.load,
@@ -1595,14 +2139,14 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
 #if PAN_ARCH <= 13
             .fbd = fbd.cpu,
 #endif
-            .zs_crc = has_zs_ext ? fbd.cpu + fb_sz : NULL,
-            .rts = has_zs_ext ? fbd.cpu + fb_sz + pan_size(ZS_CRC_EXTENSION)
-                              : fbd.cpu + fb_sz,
+            .zs_crc = has_zs_crc_ext ? fbd.cpu + fb_sz : NULL,
+            .rts = has_zs_crc_ext ? fbd.cpu + fb_sz + pan_size(ZS_CRC_EXTENSION)
+                                  : fbd.cpu + fb_sz,
          };
          ASSERTED uint32_t new_fbd_flags =
             GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
 #if PAN_ARCH >= 14
-         init_layer_fragment_state(&fbd_info, fbd);
+         init_layer_fragment_state(&fbd_info, fbd, has_zs_crc_ext);
 #endif
 
          /* Make sure all FBDs have the same flags. */
@@ -1614,8 +2158,13 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
       cmdbuf->state.gfx.render.ir.fbds[ir_pass] = ir_fbds.gpu;
    }
 
+   /* Incremental-rendering loop might set fbd_info.load/store to spill nodes.
+    * Set it back to the regular nodes here for CRC patching later. */
+   fbd_info.load = &render->fb.load;
+   fbd_info.store = &render->fb.store;
+
    /* Wait for IR info push to complete */
-   cs_wait_slot(b, SB_ID(LS));
+   cs_wait_ls(b);
 
    if (copy_fbds) {
       struct cs_index cur_tiler = cs_reg64(b, PANVK_CS_REG_TILER_DESC_PTR);
@@ -1651,9 +2200,28 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
             cs_load_to(b, cs_scratch_reg_tuple(b, 0, 16), src_fbd_ptr,
                        BITFIELD_MASK(16), fbd_off);
 
-            /* Patch the Tiler pointer. */
-            if (fbd_off == 0)
+            /* Point the copied layer state at its copied tiler, DBD, and RTDs. */
+            if (fbd_off == 0) {
+               const unsigned dbd_reg =
+                  offsetof(struct panvk_fb_layer_state, dbd_pointer) /
+                  sizeof(uint32_t);
+               const unsigned rtd_reg =
+                  offsetof(struct panvk_fb_layer_state, rtd_pointer) /
+                  sizeof(uint32_t);
+
                cs_add_imm64(b, cs_scratch_reg64(b, 0), cur_tiler, 0);
+
+               if (has_zs_crc_ext) {
+                  cs_add_imm64(b, cs_scratch_reg64(b, dbd_reg), dst_fbd_ptr,
+                               fb_sz);
+               } else {
+                  cs_move64_to(b, cs_scratch_reg64(b, dbd_reg), 0);
+               }
+
+               cs_add_imm64(
+                  b, cs_scratch_reg64(b, rtd_reg), dst_fbd_ptr,
+                  fb_sz + (has_zs_crc_ext ? pan_size(ZS_CRC_EXTENSION) : 0));
+            }
 
             cs_store(b, cs_scratch_reg_tuple(b, 0, 16), dst_fbd_ptr,
                      BITFIELD_MASK(16), fbd_off);
@@ -1691,6 +2259,20 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
          /* Finish stores to pass_dst_fbd_ptr. */
          cs_flush_stores(b);
 
+         if (has_crc_patch) {
+            struct cs_index fbd_ptr_reg = cs_scratch_reg64(b, 0);
+            cs_move_reg64(b, fbd_ptr_reg, dst_fbd_ptr);
+#if PAN_ARCH == 10
+            /* Patch CRC read/write flags based on valid state. */
+            patch_crc_valid(b, &crc_info, crc_fbd_flags, crc_rtd_flags,
+                            fbd_ptr_reg, fb_sz, fbd_sz, 1);
+#elif PAN_ARCH >= 11
+            /* Patch CRC init for the copied descriptor. */
+            patch_crc_init(b, &fbd_info, fbd_ptr_reg, fb_sz, fbd_sz, 1);
+#endif
+            cs_flush_stores(b);
+         }
+
          cs_add_imm64(b, src_fbd_ptr, src_fbd_ptr, fbd_sz);
          cs_update_frag_ctx(b)
             cs_add_imm64(b, dst_fbd_ptr, dst_fbd_ptr, fbd_sz);
@@ -1720,6 +2302,19 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
                       -(full_td_count * pan_size(TILER_CONTEXT)));
       }
    } else {
+      if (has_crc_patch) {
+         struct cs_index fbd_ptr_reg = cs_scratch_reg64(b, 0);
+         cs_move64_to(b, fbd_ptr_reg, fbds.gpu);
+#if PAN_ARCH == 10
+         patch_crc_valid(b, &crc_info, crc_fbd_flags, crc_rtd_flags,
+                         fbd_ptr_reg, fb_sz, fbd_sz, enabled_layer_count);
+#elif PAN_ARCH >= 11
+         patch_crc_init(b, &fbd_info, fbd_ptr_reg, fb_sz, fbd_sz,
+                        enabled_layer_count);
+#endif
+         cs_flush_stores(b);
+      }
+
       cs_update_frag_ctx(b) {
          cs_move64_to(b, cs_sr_reg64(b, FRAGMENT, FBD_POINTER),
                       fbds.gpu | fbd_flags);
@@ -1741,7 +2336,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
          uint32_t fn_idx = calc_fn_set_fbds_provoking_vertex_idx(cmdbuf);
          uint32_t fn_stride =
             dev->draw_ctx->fn_set_fbds_provoking_vertex_stride;
-         uint32_t fn_addr =
+         uint64_t fn_addr =
             dev->draw_ctx->fns_bo->addr.dev + fn_idx * fn_stride;
          cs_move64_to(b, addr_reg, fn_addr);
          cs_move32_to(b, length_reg, fn_stride);
@@ -1821,40 +2416,45 @@ get_render_ctx(struct panvk_cmd_buffer *cmdbuf)
 }
 
 static void
-prepare_vs(struct panvk_cmd_buffer *cmdbuf,
-           const struct panvk_shader_variant *vs)
+prepare_hw_vs(struct panvk_cmd_buffer *cmdbuf,
+              const struct panvk_shader_variant *hw_vs)
 {
-   struct panvk_shader_desc_state *vs_desc_state = &cmdbuf->state.gfx.vs.desc;
+   struct panvk_shader_desc_state *desc_state = get_hw_vs_desc_state(cmdbuf);
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
 
    cs_update_vt_ctx(b) {
-      if (vs_desc_dirty(cmdbuf))
+      if (hw_vs_desc_dirty(cmdbuf))
          cs_move64_to(b, cs_sr_reg64(b, IDVS, VERTEX_SRT),
-                      vs_desc_state->res_table);
+                      desc_state->res_table);
+
+      if (hw_vs_push_uniforms_dirty(cmdbuf))
+         cs_move64_to(b, cs_sr_reg64(b, IDVS, VERTEX_FAU),
+                      cmdbuf->state.gfx.hw_vs.push_uniforms |
+                         ((uint64_t)hw_vs->fau.total_count << 56));
 
 #if PAN_ARCH >= 12
-      if (gfx_state_dirty(cmdbuf, VS) ||
+      if (hw_vs_user_dirty(cmdbuf) ||
           gfx_state_dirty(cmdbuf, IDVS)) {
          const uint64_t spd_addr =
             cmdbuf->state.gfx.idvs.prim == MESA_PRIM_POINTS
-            ? panvk_priv_mem_dev_addr(vs->spds.all_points)
-            : panvk_priv_mem_dev_addr(vs->spds.all_triangles);
+            ? panvk_priv_mem_dev_addr(hw_vs->spds.all_points)
+            : panvk_priv_mem_dev_addr(hw_vs->spds.all_triangles);
          cs_move64_to(b, cs_sr_reg64(b, IDVS, VERTEX_SPD), spd_addr);
       }
 #else
-      if (gfx_state_dirty(cmdbuf, VS) ||
+      if (hw_vs_user_dirty(cmdbuf) ||
           gfx_state_dirty(cmdbuf, IDVS)) {
          const uint64_t pos_spd_addr =
             cmdbuf->state.gfx.idvs.prim == MESA_PRIM_POINTS
-            ? panvk_priv_mem_dev_addr(vs->spds.pos_points)
-            : panvk_priv_mem_dev_addr(vs->spds.pos_triangles);
+            ? panvk_priv_mem_dev_addr(hw_vs->spds.pos_points)
+            : panvk_priv_mem_dev_addr(hw_vs->spds.pos_triangles);
          cs_move64_to(b, cs_sr_reg64(b, IDVS, VERTEX_POS_SPD), pos_spd_addr);
       }
 
-      if (gfx_state_dirty(cmdbuf, VS))
+      if (hw_vs_user_dirty(cmdbuf))
          cs_move64_to(b, cs_sr_reg64(b, IDVS, VERTEX_VARY_SPD),
-                      panvk_priv_mem_dev_addr(vs->spds.var));
+                      panvk_priv_mem_dev_addr(hw_vs->spds.var));
 #endif
    }
 }
@@ -1868,6 +2468,15 @@ prepare_fs(struct panvk_cmd_buffer *cmdbuf,
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
 
    cs_update_vt_ctx(b) {
+      if (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS)) {
+         uint64_t fau_ptr = 0;
+         if (fs) {
+            fau_ptr = cmdbuf->state.gfx.fs.push_uniforms |
+                      ((uint64_t)fs->fau.total_count << 56);
+         }
+         cs_move64_to(b, cs_sr_reg64(b, IDVS, FRAGMENT_FAU), fau_ptr);
+      }
+
       if (fs_desc_dirty(cmdbuf))
          cs_move64_to(b, cs_sr_reg64(b, IDVS, FRAGMENT_SRT),
                       fs ? fs_desc_state->res_table : 0);
@@ -1880,56 +2489,37 @@ prepare_fs(struct panvk_cmd_buffer *cmdbuf,
 static VkResult
 prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
                       const struct panvk_draw_info *draw,
-                      const struct panvk_shader_variant *vs,
+                      const struct panvk_shader_variant *hw_vs,
                       const struct panvk_shader_variant *fs)
 {
-   struct cs_builder *b =
-      panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    VkResult result;
 
    uint32_t vs_repeat_count = 1;
-   if (draw->indirect.buffer_dev_addr) {
-      /* For indirect draws, VS_PUSH_UNIFORMS are always dirty so it's safe to
-       * look at the draw info here.
-       */
-      assert(gfx_state_dirty(cmdbuf, VS_PUSH_UNIFORMS));
-      if (shader_uses_sysval(vs, graphics, vs.first_vertex) ||
-          shader_uses_sysval(vs, graphics, vs.base_instance))
-         vs_repeat_count = draw->indirect.draw_count;
-   }
+   if (hw_vs_push_uniforms_dirty(cmdbuf)) {
+      if (draw->indirect.buffer_dev_addr) {
+         /* For indirect draws, VS_PUSH_UNIFORMS are always dirty so it's safe to
+          * look at the draw info here.
+          */
+         assert(gfx_state_dirty(cmdbuf, VS_PUSH_UNIFORMS));
+         if (shader_uses_sysval(hw_vs, graphics, vs.first_vertex) ||
+             shader_uses_sysval(hw_vs, graphics, vs.base_instance))
+            vs_repeat_count = draw->indirect.draw_count;
+      }
 
-   if (gfx_state_dirty(cmdbuf, VS_PUSH_UNIFORMS)) {
       struct pan_ptr push_uniforms;
       result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
-         cmdbuf, vs, &push_uniforms, vs_repeat_count);
-      if (result != VK_SUCCESS)
-         return result;
-      cmdbuf->state.gfx.vs.push_uniforms = push_uniforms.gpu;
-
-      cs_update_vt_ctx(b) {
-         cs_move64_to(b, cs_sr_reg64(b, IDVS, VERTEX_FAU),
-                      cmdbuf->state.gfx.vs.push_uniforms |
-                         ((uint64_t)vs->fau.total_count << 56));
-      }
+         cmdbuf, hw_vs, &push_uniforms, vs_repeat_count);
+      cmdbuf->state.gfx.hw_vs.push_uniforms = push_uniforms.gpu;
    }
 
-   if (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS)) {
-      uint64_t fau_ptr = 0;
-
-      if (fs) {
-         struct pan_ptr push_uniforms;
-         result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
-            cmdbuf, fs, &push_uniforms, 1);
-         if (result != VK_SUCCESS)
-            return result;
-         cmdbuf->state.gfx.fs.push_uniforms = push_uniforms.gpu;
-
-         fau_ptr = cmdbuf->state.gfx.fs.push_uniforms |
-                   ((uint64_t)fs->fau.total_count << 56);
-      }
-
-      cs_update_vt_ctx(b)
-         cs_move64_to(b, cs_sr_reg64(b, IDVS, FRAGMENT_FAU), fau_ptr);
+   if (fs &&
+       (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS))) {
+      struct pan_ptr push_uniforms;
+      result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+         cmdbuf, fs, &push_uniforms, 1);
+      if (result != VK_SUCCESS)
+         return result;
+      cmdbuf->state.gfx.fs.push_uniforms = push_uniforms.gpu;
    }
 
    return VK_SUCCESS;
@@ -2428,8 +3018,7 @@ static void
 set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
                      const struct panvk_draw_info *draw)
 {
-   const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
    const struct vk_dynamic_graphics_state *dyns =
@@ -2447,7 +3036,7 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
    bool writes_prim_id = vs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID;
    bool fs_reads_prim_id = fs ? fs->info.fs.reads_primitive_id : false;
 
-   bool dirty = gfx_state_dirty(cmdbuf, VS) || fs_user_dirty(cmdbuf) ||
+   bool dirty = hw_vs_user_dirty(cmdbuf) || fs_user_dirty(cmdbuf) ||
                 gfx_state_dirty(cmdbuf, IDVS) ||
                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE);
@@ -2511,14 +3100,13 @@ static VkResult
 prepare_draw(struct panvk_cmd_buffer *cmdbuf,
              const struct panvk_draw_info *draw)
 {
-   const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *hw_vs = get_hw_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
-   ASSERTED bool idvs = vs->info.vs.idvs;
+   ASSERTED bool idvs = hw_vs->info.vs.idvs;
    VkResult result;
 
-   assert(vs);
+   assert(hw_vs);
 
    /* FIXME: support non-IDVS. */
    assert(idvs);
@@ -2540,10 +3128,6 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
          VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
       set_provoking_vertex_mode(cmdbuf, first_provoking_vertex);
    }
-
-   result = update_tls(cmdbuf);
-   if (result != VK_SUCCESS)
-      return result;
 
    if (!cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable) {
       ASSERTED const struct pan_fb_layout *fb =
@@ -2580,17 +3164,11 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
 
-   result = prepare_blend(cmdbuf);
+   result = prepare_push_uniforms(cmdbuf, draw, hw_vs, fs);
    if (result != VK_SUCCESS)
       return result;
 
-   panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, draw, fs);
-
-   result = prepare_push_uniforms(cmdbuf, draw, vs, fs);
-   if (result != VK_SUCCESS)
-      return result;
-
-   prepare_vs(cmdbuf, vs);
+   prepare_hw_vs(cmdbuf, hw_vs);
    prepare_fs(cmdbuf, fs);
 
    cs_update_vt_ctx(b) {
@@ -2599,7 +3177,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
       set_tiler_idvs_flags(b, cmdbuf, draw);
 
       cs_move32_to(b, cs_sr_reg32(b, IDVS, VARY_SIZE),
-                   vs->info.varyings.formats.generic_size_B);
+                   hw_vs->info.varyings.formats.generic_size_B);
 
       struct pan_earlyzs_state earlyzs = {0};
 
@@ -2712,6 +3290,7 @@ update_prims_generated_query(struct panvk_cmd_buffer *cmdbuf,
       cs_load32_to(b, value, addr, 0);
       cs_add_imm32(b, value, value, prims_generated);
       cs_store32(b, value, addr, 0);
+      cs_flush_stores(b);
    }
 }
 
@@ -2751,6 +3330,229 @@ launch_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
    compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
 }
 
+static struct panvk_draw_info
+unroll_restart(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+
+   assert(draw.index.index_size);
+   if (!draw.indirect.buffer_dev_addr) {
+      /* If it's not indirect yet, make it indirect */
+      const VkDrawIndexedIndirectCommand cmd = {
+         .indexCount = draw.vertex.count,
+         .instanceCount = draw.instance.count,
+         .firstIndex = draw.index.offset,
+         .vertexOffset = draw.vertex.base,
+         .firstInstance = draw.instance.base,
+      };
+
+      draw.indirect.buffer_dev_addr =
+         panvk_cmd_upload_dev_mem(cmdbuf, desc, &cmd, sizeof(cmd), 4).gpu;
+      draw.indirect.draw_count = 1;
+      draw.indirect.stride = 0;
+   }
+
+   struct pan_ptr indirect = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 4);
+   if (!indirect.gpu)
+      return (struct panvk_draw_info) { .vertex.count = 0 };
+
+   const struct vk_dynamic_graphics_state *dyns =
+      &cmdbuf->vk.dynamic_graphics_state;
+
+   struct panlib_unroll_restart_args unroll = {
+      .out_draw = indirect.gpu,
+      .heap = panvk_priv_mem_dev_addr(dev->poly_heap.state),
+      .in_draw = draw.indirect.buffer_dev_addr,
+      .index_buffer = draw.index.buffer_dev_addr,
+      .index_buffer_range_el =
+         draw.index.buffer_size / draw.index.index_size,
+      .index_size_log2 = util_logbase2(draw.index.index_size),
+      .restart_index = u_uintN_max(draw.index.index_size * 8),
+      .flatshade_first =
+         dyns->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+   };
+
+   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   panlib_unroll_restart_struct(&ctx, panlib_1d(1),
+                                PANLIB_BARRIER_CSF_WAIT, unroll,
+                                poly_compact_prim(draw.prim));
+
+   return (struct panvk_draw_info) {
+      .index.index_size = draw.index.index_size,
+      .index.buffer_dev_addr = dev->poly_heap.buffer->addr.dev,
+      .index.buffer_size = dev->poly_heap.buffer->bo->size,
+      .indirect.buffer_dev_addr = indirect.gpu,
+      .indirect.draw_count = 1,
+      .prim = u_decomposed_prim(draw.prim),
+   };
+}
+
+static struct panvk_draw_info
+launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_shader_variant *vs =
+      panvk_sw_vs_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   const struct poly_gs_info *gsi = &gs->gs_info;
+
+   assert(!cmdbuf->state.gfx.tes.shader);
+   const struct panvk_shader_variant *tes = NULL;
+
+   const struct poly_geometry_params *gp = &cmdbuf->state.gfx.poly.gp;
+   const struct panvk_shader_variant *main = panvk_main_gs_variant(gs);
+   /* count and pre are only needed for xfb/queries */
+   UNUSED const struct panvk_shader_variant *count = panvk_count_gs_variant(gs);
+   UNUSED const struct panvk_shader_variant *pre = panvk_pre_gs_variant(gs);
+
+   bool is_indirect = draw.indirect.buffer_dev_addr != 0;
+   bool is_multiview = cmdbuf->state.gfx.render.view_mask != 0;
+   bool is_multidraw = is_indirect &&
+                       (draw.indirect.draw_count != 1 ||
+                        draw.indirect.count_buffer_dev_addr != 0);
+
+   assert(!is_multiview); /* TODO: multiview */
+   assert(!is_multidraw); /* TODO: multidraw */
+
+   /* libpoly CS dispatches are sequential, so we use PANVK_CSF_BARRIER_WAIT for
+    * every dispatch except the last */
+   unsigned dispatches_left = 0;
+   if (is_indirect)
+      dispatches_left++;
+   if (vs->bin_size)
+      dispatches_left++;
+   if (main->bin_size)
+      dispatches_left++;
+
+   if (is_indirect) {
+      dispatches_left--;
+      struct panlib_gs_setup_indirect_args setup = {
+         .vp = cmdbuf->state.gfx.poly.vp_addr,
+         .gp = cmdbuf->state.gfx.poly.gp_addr,
+         .heap = panvk_priv_mem_dev_addr(dev->poly_heap.state),
+         .draw = draw.indirect.buffer_dev_addr,
+         .vs_outputs = tes ? tes->info.outputs_written
+                           : vs->info.outputs_written,
+         .prim = draw.prim,
+         .is_prefix_summing = gsi->prefix_sum,
+         .max_indices = gsi->max_indices,
+         .shape = gsi->shape,
+      };
+
+      if (draw.index.index_size) {
+         setup.index_buffer = draw.index.buffer_dev_addr;
+         setup.index_size_B = draw.index.index_size;
+         setup.index_buffer_range_el =
+            draw.index.buffer_size / draw.index.index_size;
+      }
+
+      enum panlib_barrier barrier = dispatches_left > 0 ?
+         PANLIB_BARRIER_CSF_WAIT : PANLIB_BARRIER_CSF_SYNC;
+      struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+      panlib_gs_setup_indirect_struct(&ctx, panlib_1d(1), barrier, setup);
+   }
+
+   if (vs->bin_size) {
+      dispatches_left--;
+      const struct poly_vertex_params *vp = &cmdbuf->state.gfx.poly.vp;
+      struct panvk_dispatch_info vs_disp;
+      if (is_indirect) {
+         vs_disp = (struct panvk_dispatch_info) {
+            .indirect.buffer_dev_addr = cmdbuf->state.gfx.poly.vp_addr +
+               offsetof(struct poly_vertex_params, grid),
+            .barrier = dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
+                                           : PANVK_CSF_BARRIER_SYNC,
+         };
+      } else {
+         assert(vp->grid[2] == 1);
+         vs_disp = (struct panvk_dispatch_info) {
+            .direct.wg_count = {
+               .x = vp->grid[0],
+               .y = vp->grid[1],
+               .z = vp->grid[2],
+            },
+            .barrier = dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
+                                           : PANVK_CSF_BARRIER_SYNC,
+         };
+      }
+      launch_gfx_cs(cmdbuf, vs, &cmdbuf->state.gfx.vs.desc, 0, &vs_disp);
+   }
+
+   if (main->bin_size) {
+      dispatches_left--;
+      struct panvk_dispatch_info gs_disp;
+      if (is_indirect) {
+         gs_disp = (struct panvk_dispatch_info) {
+            .indirect.buffer_dev_addr = cmdbuf->state.gfx.poly.gp_addr +
+               offsetof(struct poly_geometry_params, grid),
+            .barrier = dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
+                                           : PANVK_CSF_BARRIER_SYNC,
+         };
+      } else {
+         assert(gp->grid[2] == 1);
+         gs_disp = (struct panvk_dispatch_info) {
+            .direct.wg_count = {
+               .x = gp->grid[0],
+               .y = gp->grid[1],
+               .z = gp->grid[2],
+            },
+            .barrier = dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
+                                           : PANVK_CSF_BARRIER_SYNC,
+         };
+      };
+      launch_gfx_cs(cmdbuf, main, &cmdbuf->state.gfx.gs.desc, 0, &gs_disp);
+   }
+
+   if (poly_gs_indexed(gsi->shape)) {
+      if (is_indirect) {
+         return (struct panvk_draw_info) {
+            /* Poly will use first_index to specify the offset into the heap
+             * buffer.  We just need to provide the buffer here.
+             */
+            .index.buffer_dev_addr = dev->poly_heap.buffer->addr.dev,
+            .index.buffer_size = dev->poly_heap.buffer->bo->size,
+            .index.index_size = poly_gs_index_size(gsi->shape),
+            .index.restart_enable = true,
+            .indirect.buffer_dev_addr =
+               cmdbuf->state.gfx.poly.gp_addr +
+               offsetof(struct poly_geometry_params, draw),
+            .indirect.draw_count = 1,
+            .prim = gs->gs_info.mode,
+         };
+      } else {
+         return (struct panvk_draw_info) {
+            .index.buffer_dev_addr = gp->output_index_buffer,
+            .index.buffer_size =
+                gp->draw.index_count * poly_gs_index_size(gsi->shape),
+            .index.index_size = poly_gs_index_size(gsi->shape),
+            .index.offset = gp->draw.first_index,
+            .index.restart_enable = true,
+            .vertex.count = gp->draw.index_count,
+            .instance.count = gp->draw.instance_count,
+            .prim = gs->gs_info.mode,
+         };
+      }
+   } else {
+      if (is_indirect) {
+         return (struct panvk_draw_info) {
+            .indirect.buffer_dev_addr =
+               cmdbuf->state.gfx.poly.gp_addr +
+               offsetof(struct poly_geometry_params, draw),
+            .indirect.draw_count = 1,
+            .prim = gs->gs_info.mode,
+         };
+      } else {
+         return (struct panvk_draw_info) {
+            .vertex.count = gp->draw.vertex_count,
+            .vertex.base = gp->draw.first_vertex,
+            .instance.count = gp->draw.instance_count,
+            .prim = gs->gs_info.mode,
+         };
+      }
+   }
+}
+
 static void
 launch_draw(struct panvk_cmd_buffer *cmdbuf,
             const struct panvk_draw_info *draw)
@@ -2759,6 +3561,8 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
       &cmdbuf->state.cs[PANVK_SUBQUEUE_VERTEX_TILER].tracing;
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
+
+   struct cs_index tracing_scratch_regs = cs_scratch_reg_tuple(b, 0, 4);
 
    cs_update_vt_ctx(b) {
       cs_move32_to(b, cs_sr_reg32(b, IDVS, GLOBAL_ATTRIBUTE_OFFSET), 0);
@@ -2780,22 +3584,45 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
 
    uint32_t idvs_count = DIV_ROUND_UP(cmdbuf->state.gfx.render.layer_count,
                                       MAX_LAYERS_PER_TILER_DESC);
+   bool dynamic_idvs_count = false;
+
+   if (idvs_count == 0 && inherits_render_ctx(cmdbuf)) {
+      /* The layer count is not part of inherited render state */
+#if PAN_ARCH >= 14
+      /* All layers always fit in one TD on v14+ */
+      idvs_count = 1;
+#else
+      dynamic_idvs_count = true;
+#endif
+   }
 
    panvk_cond_render(cmdbuf, b)
    {
-      if (idvs_count > 1) {
-         struct cs_index counter_reg = cs_scratch_reg32(b, 17);
+      if (idvs_count > 1 || dynamic_idvs_count) {
+         struct cs_index counter_reg = cs_scratch_reg32(b, 4);
          struct cs_index tiler_ctx_addr = cs_sr_reg64(b, IDVS, TILER_CTX);
+         struct cs_index tiler_ctx_addr_tmp = cs_scratch_reg64(b, 6);
 
-         cs_move32_to(b, counter_reg, idvs_count);
+         if (dynamic_idvs_count) {
+#if PAN_ARCH < 14
+            cs_load32_to(b, counter_reg, cs_subqueue_ctx_reg(b),
+                        offsetof(struct panvk_cs_subqueue_context,
+                                 render.td_count));
+            cs_add_imm64(b, tiler_ctx_addr_tmp, tiler_ctx_addr, 0);
+#else
+            UNREACHABLE("IDVS count is always static on v14+");
+#endif
+         } else {
+            cs_move32_to(b, counter_reg, idvs_count);
+         }
 
          cs_while(b, MALI_CS_CONDITION_GREATER, counter_reg) {
 #if PAN_ARCH >= 12
-            cs_trace_run_idvs2(b, tracing_ctx, cs_scratch_reg_tuple(b, 0, 4),
+            cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
                                flags_override.opaque[0], true, cs_undef(),
                                MALI_IDVS_SHADING_MODE_EARLY);
 #else
-            cs_trace_run_idvs(b, tracing_ctx, cs_scratch_reg_tuple(b, 0, 4),
+            cs_trace_run_idvs(b, tracing_ctx, tracing_scratch_regs,
                               flags_override.opaque[0], true,
                               cs_shader_res_sel(0, 0, 1, 0),
                               cs_shader_res_sel(2, 2, 2, 0), cs_undef());
@@ -2809,16 +3636,19 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
          }
 
          cs_update_vt_ctx(b) {
-            cs_add_imm64(b, tiler_ctx_addr, tiler_ctx_addr,
-                         -(idvs_count * pan_size(TILER_CONTEXT)));
+            if (dynamic_idvs_count)
+               cs_add_imm64(b, tiler_ctx_addr, tiler_ctx_addr_tmp, 0);
+            else
+               cs_add_imm64(b, tiler_ctx_addr, tiler_ctx_addr,
+                            -(idvs_count * pan_size(TILER_CONTEXT)));
          }
       } else {
 #if PAN_ARCH >= 12
-         cs_trace_run_idvs2(b, tracing_ctx, cs_scratch_reg_tuple(b, 0, 4),
+         cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
                             flags_override.opaque[0], true, cs_undef(),
                             MALI_IDVS_SHADING_MODE_EARLY);
 #else
-         cs_trace_run_idvs(b, tracing_ctx, cs_scratch_reg_tuple(b, 0, 4),
+         cs_trace_run_idvs(b, tracing_ctx, tracing_scratch_regs,
                            flags_override.opaque[0], true,
                            cs_shader_res_sel(0, 0, 1, 0),
                            cs_shader_res_sel(2, 2, 2, 0), cs_undef());
@@ -2932,24 +3762,9 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
 {
    const struct cs_tracing_ctx *tracing_ctx =
       &cmdbuf->state.cs[PANVK_SUBQUEUE_VERTEX_TILER].tracing;
-   const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
-
-   /* Layered indirect draw (VK_EXT_shader_viewport_index_layer) needs
-    * additional changes. We allow layer_count == 0 because that happens
-    * when mixing dynamic rendering and secondary command buffers. Once
-    * we decide to support layared+indirect, we'll need to pass the
-    * layer_count info through the tiler descriptor, for instance by
-    * re-using one of the word that's flagged 'ignored' in the descriptor
-    * (word 14:23).
-    *
-    * Multiview layer count is always lower or equal than the amount of
-    * layers one TD can fit. Therefore, layered rendering is allowed with
-    * multiview. */
-   assert(cmdbuf->state.gfx.render.layer_count <= 1 ||
-          cmdbuf->state.gfx.render.view_mask);
 
    struct mali_primitive_flags_packed flags_override =
       get_tiler_flags_override(draw);
@@ -2963,9 +3778,31 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
    struct cs_index draw_count = cs_scratch_reg32(b, 6);
    struct cs_index max_draw_count = cs_scratch_reg32(b, 7);
    struct cs_index draw_id = cs_scratch_reg32(b, 7);
-   struct cs_index vs_fau_addr = cs_scratch_reg64(b, 8);
-   struct cs_index tracing_scratch_regs = cs_scratch_reg_tuple(b, 10, 4);
+   struct cs_index idvs_count_reg = cs_scratch_reg32(b, 8);
+   struct cs_index idvs_count_reg_tmp = cs_scratch_reg32(b, 9);
+   struct cs_index vs_fau_addr = cs_scratch_reg64(b, 10);
+   struct cs_index tiler_ctx_addr_tmp = cs_scratch_reg64(b, 12);
+   struct cs_index tracing_scratch_regs = cs_scratch_reg_tuple(b, 14, 4);
+   struct cs_index tiler_ctx_addr = cs_sr_reg64(b, IDVS, TILER_CTX);
    uint32_t vs_fau_count = vs->fau.total_count;
+
+   uint32_t idvs_count = DIV_ROUND_UP(cmdbuf->state.gfx.render.layer_count,
+                                      MAX_LAYERS_PER_TILER_DESC);
+   bool dynamic_idvs_count = false;
+
+   if (idvs_count == 0 && inherits_render_ctx(cmdbuf)) {
+      /* The layer count is not part of inherited render state */
+#if PAN_ARCH >= 14
+      /* All layers always fit in one TD on v14+ */
+      idvs_count = 1;
+#else
+      dynamic_idvs_count = true;
+      cs_add_imm64(b, tiler_ctx_addr_tmp, tiler_ctx_addr, 0);
+      cs_load32_to(b, idvs_count_reg_tmp, cs_subqueue_ctx_reg(b),
+                   offsetof(struct panvk_cs_subqueue_context,
+                            render.td_count));
+#endif
+   }
 
    if (draw->indirect.count_buffer_dev_addr) {
       cs_move32_to(b, max_draw_count, draw->indirect.draw_count);
@@ -2977,7 +3814,7 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
    }
 
    if (patch_faus)
-      cs_move64_to(b, vs_fau_addr, cmdbuf->state.gfx.vs.push_uniforms);
+      cs_move64_to(b, vs_fau_addr, cmdbuf->state.gfx.hw_vs.push_uniforms);
 
    cs_move64_to(b, draw_params_addr, draw->indirect.buffer_dev_addr);
    cs_move32_to(b, draw_id, 0);
@@ -3005,6 +3842,8 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
                        shader_remapped_sysval_offset(
                           vs, sysval_offset(graphics, vs.base_instance)));
          }
+
+         cs_flush_stores(b);
       }
 
       /* NIR expects zero-based instance ID, but even if it did have an
@@ -3015,15 +3854,51 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
       cs_update_vt_ctx(b)
          cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_OFFSET), 0);
 
+      if (idvs_count > 1 || dynamic_idvs_count) {
+         if (dynamic_idvs_count) {
+            cs_add_imm32(b, idvs_count_reg, idvs_count_reg_tmp, 0);
+         } else {
+            cs_move32_to(b, idvs_count_reg, idvs_count);
+         }
+
+         cs_while(b, MALI_CS_CONDITION_GREATER, idvs_count_reg) {
 #if PAN_ARCH >= 12
-      cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
-                         flags_override.opaque[0], true, draw_id,
-                         MALI_IDVS_SHADING_MODE_EARLY);
+            cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
+                               flags_override.opaque[0], true, draw_id,
+                               MALI_IDVS_SHADING_MODE_EARLY);
 #else
-      cs_trace_run_idvs(
-         b, tracing_ctx, tracing_scratch_regs, flags_override.opaque[0], true,
-         cs_shader_res_sel(0, 0, 1, 0), cs_shader_res_sel(2, 2, 2, 0), draw_id);
+            cs_trace_run_idvs(
+               b, tracing_ctx, tracing_scratch_regs, flags_override.opaque[0],
+               true, cs_shader_res_sel(0, 0, 1, 0),
+               cs_shader_res_sel(2, 2, 2, 0), draw_id);
 #endif
+
+            cs_add_imm32(b, idvs_count_reg, idvs_count_reg, -1);
+            cs_update_vt_ctx(b) {
+               cs_add_imm64(b, tiler_ctx_addr, tiler_ctx_addr,
+                            pan_size(TILER_CONTEXT));
+            }
+         }
+
+         cs_update_vt_ctx(b) {
+            if (dynamic_idvs_count)
+               cs_add_imm64(b, tiler_ctx_addr, tiler_ctx_addr_tmp, 0);
+            else
+               cs_add_imm64(b, tiler_ctx_addr, tiler_ctx_addr,
+                            -(idvs_count * pan_size(TILER_CONTEXT)));
+         }
+      } else {
+#if PAN_ARCH >= 12
+         cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
+                            flags_override.opaque[0], true, draw_id,
+                            MALI_IDVS_SHADING_MODE_EARLY);
+#else
+         cs_trace_run_idvs(
+            b, tracing_ctx, tracing_scratch_regs, flags_override.opaque[0],
+            true, cs_shader_res_sel(0, 0, 1, 0),
+            cs_shader_res_sel(2, 2, 2, 0), draw_id);
+#endif
+      }
 
       cs_add_imm32(b, draw_count, draw_count, -1);
       cs_add_imm32(b, draw_id, draw_id, 1);
@@ -3054,18 +3929,23 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
 {
-   const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VkResult result;
 
-   /* If there's no vertex shader, we can skip the draw. */
-   if (!panvk_priv_mem_check_alloc(vs->spd))
+   /* If there's no hardware vertex shader, then nothing is going to generate
+    * positions so it's all undefined and we can skip the draw.  If we don't,
+    * we can end up in a situation where the IDVS faults.
+    */
+   if (!panvk_priv_mem_check_alloc(get_hw_vs(cmdbuf)->spd))
       return;
 
    /* Needs to be done before get_fs() is called because it depends on
     * fs.required being initialized. */
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
+
+   const struct panvk_shader_variant *fs =
+      panvk_shader_only_variant(get_fs(cmdbuf));
 
    if (cmdbuf->state.gfx.vi.base_instance != draw.instance.base) {
       cmdbuf->state.gfx.vi.base_instance = draw.instance.base;
@@ -3085,9 +3965,42 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
    if (result != VK_SUCCESS)
       return;
 
+   result = update_tls(cmdbuf);
+   if (result != VK_SUCCESS)
+      return;
+
+   result = prepare_poly(cmdbuf, &draw);
+   if (result != VK_SUCCESS)
+      return;
+
+   result = prepare_blend(cmdbuf);
+   if (result != VK_SUCCESS)
+      return;
+
+   panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, &draw, fs);
+
    /* For indirect draws, we need to patch the descriptors we just emitted */
    if (draw.indirect.buffer_dev_addr)
       patch_vs_attribs(cmdbuf, &draw);
+
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   assert(cmdbuf->state.gfx.tcs.shader == NULL);
+
+   if (gs) {
+      /* The polygon pipeline requires restarts to be unrolled first */
+      if (draw.index.restart_enable)
+         draw = unroll_restart(cmdbuf, draw);
+
+      draw = launch_gs(cmdbuf, draw);
+
+      const struct panvk_cs_deps deps = {
+         .src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask =
+            dev->csf.sb.all_iters_mask,
+         .dst[PANVK_SUBQUEUE_VERTEX_TILER].wait_subqueue_mask =
+            BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE),
+      };
+      panvk_per_arch(emit_barrier)(cmdbuf, deps);
+   }
 
    result = prepare_draw(cmdbuf, &draw);
    if (result != VK_SUCCESS)
@@ -3301,6 +4214,17 @@ panvk_per_arch(cmd_inherit_render_state)(
       vk_get_command_buffer_inheritance_rendering_info(cmdbuf->vk.level,
                                                        pBeginInfo);
    assert(inheritance_info);
+
+   /* patch inheritance rendering info in-place for Android efr support */
+   VkCommandBufferInheritanceRenderingInfo local_inheritance_info;
+   VkFormat local_color_format;
+   if (vk_android_is_efr_inheritance_rendering_info(
+          pBeginInfo->pInheritanceInfo, inheritance_info)) {
+      inheritance_info = vk_android_get_efr_inheritance_rendering_info(
+         pBeginInfo->pInheritanceInfo, inheritance_info,
+         &local_inheritance_info, &local_color_format);
+   }
+
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
@@ -3378,15 +4302,81 @@ panvk_per_arch(cmd_inherit_render_state)(
    vk_cmd_set_rendering_attachment_locations(&cmdbuf->vk, att_loc_info);
 }
 
+static void
+invalidate_initial_attachment_crcs(struct panvk_cmd_buffer *cmdbuf,
+                                   const VkRenderingInfo *rendering)
+{
+   if (rendering->flags & VK_RENDERING_RESUMING_BIT)
+      return;
+
+   uint64_t addrs[PAN_MAX_RTS];
+   uint32_t addr_count = 0;
+
+   for (uint32_t i = 0; i < rendering->colorAttachmentCount; i++) {
+      const VkRenderingAttachmentInfo *att = &rendering->pColorAttachments[i];
+
+      const VkRenderingAttachmentInitialLayoutInfoMESA *initial =
+         vk_find_struct_const(att->pNext,
+                              RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA);
+
+      if (!initial || initial->initialLayout != VK_IMAGE_LAYOUT_PREINITIALIZED)
+         continue;
+
+      VK_FROM_HANDLE(panvk_image_view, iview, att->imageView);
+      if (!iview || iview->pview.first_level != 0)
+         continue;
+
+      struct panvk_image *image =
+         container_of(iview->vk.image, struct panvk_image, vk);
+      uint64_t header_addr = panvk_image_plane_crc_header_addr(image);
+
+      if (!header_addr)
+         continue;
+
+      bool duplicate = false;
+      for (uint32_t j = 0; j < addr_count; j++) {
+         duplicate |= addrs[j] == header_addr;
+      }
+
+      if (!duplicate) {
+         addrs[addr_count++] = header_addr;
+      }
+   }
+
+   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_FRAGMENT);
+
+   for (uint32_t i = 0; i < addr_count; i++) {
+      panvk_per_arch(cmd_invalidate_crc)(b, addrs[i]);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                   const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    ASSERTED struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
+
+   /* patch rendering info in-place for Android efr support */
+   VkRenderingInfo local_rendering_info;
+   VkRenderingAttachmentInfo local_color_att;
+   if (vk_android_is_efr_rendering_info(pRenderingInfo)) {
+      pRenderingInfo = vk_android_get_efr_rendering_info(
+         pRenderingInfo, &local_rendering_info, &local_color_att);
+   }
+
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
 
    panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
+
+   /* Renderpass lowering can fold an initial layout transition into
+    * CmdBeginRendering() and report the old layout through
+    * VkRenderingAttachmentInitialLayoutInfoMESA instead of an image barrier.
+    *
+    * If the previous image content could have been modified by the host
+    * (PREINITIALIZED), we need to invalidate CRC.
+    */
+   invalidate_initial_attachment_crcs(cmdbuf, pRenderingInfo);
 
    /* If we're not resuming, the FBD should be NULL. */
    assert(!state->render.fbds.gpu || resuming);
@@ -3430,13 +4420,13 @@ set_run_fullscreen_tiler_flags(struct cs_builder *b, uint32_t layer_index,
 #endif
 }
 
+/* If layer_count is 0, then reads the layer count dynamically from the
+ * subqueue context and clears all layers. */
 static void
 cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
                    bool ignore_scissor, uint32_t base_layer,
                    uint32_t layer_count)
 {
-   assert(layer_count > 0);
-
    const struct cs_tracing_ctx *tracing_ctx =
       &cmdbuf->state.cs[PANVK_SUBQUEUE_VERTEX_TILER].tracing;
    struct cs_builder *b =
@@ -3459,7 +4449,13 @@ cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
    struct cs_index dcd2_tmp = cs_scratch_reg32(b, 6);
 #endif
    struct cs_index scissor_tmp = cs_scratch_reg64(b, 8);
-   struct cs_index trace_regs = cs_scratch_reg_tuple(b, 12, 4);
+#if PAN_ARCH >= 14
+   struct cs_index layer = cs_scratch_reg32(b, 10);
+#else
+   struct cs_index render_ctx_values = cs_scratch_reg64(b, 10);
+   struct cs_index tiler_ctx_tmp = cs_scratch_reg64(b, 12);
+#endif
+   struct cs_index trace_regs = cs_scratch_reg_tuple(b, 14, 4);
 
    cs_move64_to(b, draw_ptr, dcd);
 
@@ -3525,7 +4521,82 @@ cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
    assert(layer_count <= render_layer_count - base_layer ||
           render_layer_count == 0);
 
-   if (render_view_mask) {
+   if (layer_count == 0) {
+      assert(base_layer == 0);
+
+#if PAN_ARCH >= 14
+      cs_load32_to(b, layer, cs_subqueue_ctx_reg(b),
+                   offsetof(struct panvk_cs_subqueue_context,
+                            render.layer_count));
+
+      /* view_mask is always 0, so we can set TILER_FLAGS2 outside of the
+       * loop */
+      struct mali_primitive_flags_2_packed tiler_flags_2;
+      pan_pack(&tiler_flags_2, PRIMITIVE_FLAGS_2, cfg) {
+         cfg.view_mask = 0;
+      }
+      cs_update_vt_ctx(b) {
+         cs_move32_to(b, cs_sr_reg32(b, IDVS, TILER_FLAGS2),
+                      tiler_flags_2.opaque[0]);
+      }
+
+      cs_while(b, MALI_CS_CONDITION_GREATER, layer) {
+         cs_add_imm32(b, layer, layer, -1);
+
+         /* Dynamic set_run_fullscreen_tiler_flags(b, layer, 0)
+          *
+          * The only field that needs to be set in TILER_FLAGS is layer_index,
+          * bits 24 to 32 */
+         cs_update_vt_ctx(b) {
+            cs_lshift_imm32(b, cs_sr_reg32(b, IDVS, TILER_FLAGS), layer, 24);
+         }
+
+         cs_trace_run_fullscreen(b, tracing_ctx, trace_regs, 0, draw_ptr);
+      }
+#else
+      struct cs_index tiler_ctx_addr = cs_sr_reg64(b, IDVS, TILER_CTX);
+
+      /* The two fields we want to read are adjacent, so we can issue a single
+       * read */
+      STATIC_ASSERT(
+         offsetof(struct panvk_cs_subqueue_context, render.last_td_fullscreen_tiler_flags) ==
+         offsetof(struct panvk_cs_subqueue_context, render.td_count) + 4);
+      struct cs_index td_count = cs_extract32(b, render_ctx_values, 0);
+      struct cs_index last_td_tiler_flags =
+         cs_extract32(b, render_ctx_values, 1);
+
+      cs_load64_to(b, render_ctx_values, cs_subqueue_ctx_reg(b),
+                   offsetof(struct panvk_cs_subqueue_context, render.td_count));
+
+      cs_add_imm64(b, tiler_ctx_tmp, tiler_ctx_addr, 0);
+
+      set_run_fullscreen_tiler_flags(b, MAX_LAYERS_PER_TILER_DESC, 0);
+
+      cs_while(b, MALI_CS_CONDITION_GREATER, td_count) {
+         cs_add_imm32(b, td_count, td_count, -1);
+
+         cs_if(b, MALI_CS_CONDITION_EQUAL, td_count) {
+            /* Last TD gets alternate tiler flags which may have a partial
+             * view mask */
+            cs_update_vt_ctx(b) {
+                cs_add_imm32(b, cs_sr_reg32(b, IDVS, TILER_FLAGS),
+                            last_td_tiler_flags, 0);
+            }
+         }
+
+         cs_trace_run_fullscreen(b, tracing_ctx, trace_regs, 0, draw_ptr);
+
+         cs_update_vt_ctx(b) {
+            cs_add_imm64(b, tiler_ctx_addr, tiler_ctx_addr,
+                         pan_size(TILER_CONTEXT));
+         }
+      }
+
+      cs_update_vt_ctx(b) {
+        cs_add_imm64(b, tiler_ctx_addr, tiler_ctx_tmp, 0);
+      }
+#endif
+   } else if (render_view_mask) {
       /* Multiview always fits inside a single tiler context */
       uint32_t view_mask =
          BITFIELD_RANGE(base_layer, layer_count) & render_view_mask;
@@ -3600,7 +4671,9 @@ cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
 void
 panvk_per_arch(cmd_fb_barrier)(struct panvk_cmd_buffer *cmdbuf)
 {
-   if (cmdbuf->state.gfx.render.layer_count == 0)
+   /* For inherited secondary cmdbufs, we fetch the layer count dynamically */
+   if (cmdbuf->state.gfx.render.layer_count == 0 &&
+       !inherits_render_ctx(cmdbuf))
       return;
 
    struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
@@ -3710,21 +4783,13 @@ wait_finish_tiling(struct panvk_cmd_buffer *cmdbuf)
                            vt_sync_addr);
 }
 
-static uint32_t
-calc_tiler_oom_handler_idx(struct panvk_cmd_buffer *cmdbuf)
-{
-   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
-   const bool has_zs_ext = pan_fb_has_zs(fb);
-
-   return get_tiler_oom_handler_idx(has_zs_ext, fb->rt_count);
-}
-
 static void
-setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf)
+setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf, uint32_t fbd_tag)
 {
+   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_FRAGMENT);
-
-   uint32_t layer_count = cmdbuf->state.gfx.render.layer_count;
+   /* Multiview FBD arrays contain only the enabled views. */
+   uint32_t layer_count = calc_enabled_layer_count(cmdbuf);
    uint32_t td_count = DIV_ROUND_UP(layer_count, MAX_LAYERS_PER_TILER_DESC);
 
    struct cs_index counter = cs_scratch_reg32(b, 1);
@@ -3733,21 +4798,63 @@ setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf)
               TILER_OOM_CTX_FIELD_OFFSET(counter));
 
    struct cs_index fbd_ptr_reg = cs_scratch_reg64(b, 6);
-#if PAN_ARCH >= 14
-   cs_add_imm64(b, fbd_ptr_reg, cs_sr_reg64(b, FRAGMENT, FBD_POINTER), 0);
-#else
-   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
-   const bool has_zs_ext = pan_fb_has_zs(fb);
+   cs_add_imm64(b, fbd_ptr_reg, cs_sr_reg64(b, FRAGMENT, FBD_POINTER),
+                -(int32_t)fbd_tag);
 
-   struct mali_framebuffer_pointer_packed fb_tag;
-   pan_pack(&fb_tag, FRAMEBUFFER_POINTER, cfg) {
-      cfg.zs_crc_extension_present = has_zs_ext;
-      cfg.render_target_count = fb->rt_count;
+   /* The OOM handler may use both spill and final stores. Preserve every
+    * possible CRC state address so the first IR invocation can invalidate them
+    * all.
+    */
+   uint64_t crc_addrs[PAN_MAX_RTS * 2] = {};
+   uint32_t crc_addr_count = 0;
+
+   const struct pan_fb_store *stores[] = {
+      &render->fb.spill.store,
+      &render->fb.store,
+   };
+
+   for (uint32_t s = 0; s < ARRAY_SIZE(stores); s++) {
+      for (uint32_t rt = 0; rt < render->fb.layout.rt_count; rt++) {
+         const struct pan_fb_store_target *target = &stores[s]->rts[rt];
+         uint64_t addr = target->store ? target->crc_header_addr : 0;
+
+         if (!addr)
+            continue;
+
+         bool duplicate = false;
+         for (uint32_t i = 0; i < crc_addr_count; i++) {
+            if (crc_addrs[i] == addr) {
+               duplicate = true;
+               break;
+            }
+         }
+
+         if (!duplicate)
+            crc_addrs[crc_addr_count++] = addr;
+      }
    }
 
-   cs_add_imm64(b, fbd_ptr_reg, cs_sr_reg64(b, FRAGMENT, FBD_POINTER),
-                -(int32_t)fb_tag.opaque[0]);
-#endif
+   assert(crc_addr_count <= ARRAY_SIZE(crc_addrs));
+
+   cs_move32_to(b, counter, crc_addr_count);
+   cs_store32(b, counter, cs_subqueue_ctx_reg(b),
+              TILER_OOM_CTX_FIELD_OFFSET(crc_header_addr_count));
+
+   static_assert(ARRAY_SIZE(crc_addrs) % 4 == 0,
+                 "crc_addrs must be a multiple of four");
+   struct cs_index addr_regs = cs_scratch_reg_tuple(b, 8, 8);
+
+   for (uint32_t base = 0; base < ARRAY_SIZE(crc_addrs); base += 4) {
+      for (uint32_t i = 0; i < 4; i++) {
+         cs_move64_to(b, cs_extract64(b, addr_regs, i * 2),
+                      crc_addrs[base + i]);
+      }
+
+      cs_store(b, addr_regs, cs_subqueue_ctx_reg(b), BITFIELD_MASK(8),
+               TILER_OOM_CTX_FIELD_OFFSET(crc_header_addrs) +
+                  base * sizeof(crc_addrs[0]));
+   }
+
    cs_store64(b, fbd_ptr_reg, cs_subqueue_ctx_reg(b),
               TILER_OOM_CTX_FIELD_OFFSET(layer_fbd_ptr));
 
@@ -3756,7 +4863,7 @@ setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf)
          TILER_OOM_CTX_FIELD_OFFSET(ir_descs) + (sizeof(uint64_t) * ir_pass);
       struct cs_index ir_fbds_reg = cs_scratch_reg64(b, 2);
 
-      cs_move64_to(b, ir_fbds_reg, cmdbuf->state.gfx.render.ir.fbds[ir_pass]);
+      cs_move64_to(b, ir_fbds_reg, render->ir.fbds[ir_pass]);
       cs_store64(b, ir_fbds_reg, cs_subqueue_ctx_reg(b), ir_descs_offset);
    }
 
@@ -3892,7 +4999,10 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
     * not needed (AKA RUN_FRAGMENT used for clears), because then the FBD
     * descriptors are constant (no need to patch them at runtime). */
    bool free_render_descs = simul_use && needs_tiling;
-   uint32_t fbd_sz = calc_fbd_size(cmdbuf);
+   const bool has_zs_ext = render_needs_zs_crc_ext(cmdbuf);
+   const uint32_t rt_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
+   const uint32_t fbd_sz = get_fbd_size(has_zs_ext, rt_count);
+   const uint32_t fbd_tag = get_fbd_tag(has_zs_ext, rt_count);
    uint32_t td_count = 0;
    if (needs_tiling) {
       td_count = DIV_ROUND_UP(cmdbuf->state.gfx.render.layer_count,
@@ -3900,14 +5010,14 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
    }
 
    /* Update the Tiler OOM context */
-   setup_tiler_oom_ctx(cmdbuf);
+   setup_tiler_oom_ctx(cmdbuf, fbd_tag);
 
    /* Enable the oom handler before waiting for the vertex/tiler work.
     * At this point, the tiler oom context has been set up with the correct
     * state for this renderpass, so it's safe to enable. */
    struct cs_index addr_reg = cs_scratch_reg64(b, 0);
    struct cs_index length_reg = cs_scratch_reg32(b, 2);
-   uint32_t handler_idx = calc_tiler_oom_handler_idx(cmdbuf);
+   uint32_t handler_idx = get_tiler_oom_handler_idx(has_zs_ext, rt_count);
    uint64_t handler_addr = dev->tiler_oom.handlers_bo->addr.dev +
                            handler_idx * dev->tiler_oom.handler_stride;
    cs_move64_to(b, addr_reg, handler_addr);
@@ -3940,7 +5050,7 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
    if (PANVK_DEBUG(IMPLICIT_OTHERS_INV)) {
       cs_flush_caches(b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
                       MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, length_reg,
-                      cs_defer(0x0, SB_ID(IMM_FLUSH)));
+                      cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
       cs_wait_slot(b, SB_ID(IMM_FLUSH));
    }
 
@@ -3978,6 +5088,11 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
             cs_add_imm64(b, fbd_pointer, fbd_pointer, fbd_sz);
       }
    }
+
+#if PAN_ARCH == 10
+   /* CRC becomes valid only after full-frame fragment completion without IR. */
+   mark_crc_valid_after_fragment(b, cmdbuf);
+#endif
 
    struct cs_index sync_addr = cs_scratch_reg64(b, 0);
    struct cs_index sb_update_scratch_regs = cs_scratch_reg_tuple(b, 2, 2);
@@ -4170,7 +5285,9 @@ handle_deferred_queries(struct panvk_cmd_buffer *cmdbuf)
 }
 
 VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdEndRendering)(VkCommandBuffer commandBuffer)
+panvk_per_arch(CmdEndRendering2KHR)(
+   VkCommandBuffer commandBuffer,
+   UNUSED const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    bool suspending = cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT;
@@ -4189,7 +5306,12 @@ panvk_per_arch(CmdEndRendering)(VkCommandBuffer commandBuffer)
       }
 
       if (clear && !inherits_render_ctx(cmdbuf)) {
-         result = get_fb_descs(cmdbuf);
+         bool needs_crc_tiler =
+            (cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+            render_needs_crc_patch(cmdbuf);
+         result =
+            needs_crc_tiler ? get_render_ctx(cmdbuf) : get_fb_descs(cmdbuf);
+
          if (result != VK_SUCCESS)
             return;
       }
@@ -4284,14 +5406,9 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
    struct vk_rasterization_state rs = cmdbuf->vk.dynamic_graphics_state.rs;
-   const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *hw_vs = get_hw_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
-   const struct panvk_shader_desc_info *vs_desc_info =
-      &cmdbuf->state.gfx.vs.shader->desc_info;
-   const struct panvk_shader_desc_info *fs_desc_info =
-      fs ? &cmdbuf->state.gfx.fs.shader->desc_info : 0;
    const bool depth_write_enable =
       cmdbuf->vk.dynamic_graphics_state.ds.depth.write_enable;
    const bool fixed_func_depth_write =
@@ -4310,17 +5427,8 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
          return;
    }
 
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS) ||
-       gfx_state_dirty(cmdbuf, FS)) {
-      uint32_t used_set_mask =
-         vs_desc_info->used_set_mask | (fs ? fs_desc_info->used_set_mask : 0);
-      struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
-
-      result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
-                                                      used_set_mask);
-      if (result != VK_SUCCESS)
-         return;
-   }
+   struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
+   desc_state->push_set.consumed = true;
 
    result = prepare_fs_desc(cmdbuf);
    if (result != VK_SUCCESS)
@@ -4332,7 +5440,7 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
 
    panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, &draw, fs);
 
-   result = prepare_push_uniforms(cmdbuf, &draw, vs, fs);
+   result = prepare_push_uniforms(cmdbuf, &draw, hw_vs, fs);
    if (result != VK_SUCCESS)
       return;
 

@@ -32,6 +32,8 @@ struct tu_subpass_barrier {
    VkAccessFlags2 dst_access_mask;
    VkAccessFlags3KHR dst_access_mask2;
    bool incoherent_ccu_color, incoherent_ccu_depth;
+   bool non_fb_local;
+   bool read_only_input_attachments;
 };
 
 struct tu_subpass_attachment
@@ -60,6 +62,11 @@ struct tu_subpass
 
    /* True if we must invalidate UCHE thanks to a feedback loop. */
    bool feedback_invalidate;
+
+   /* True if some input attachment may have been written as a color or
+    * depth/stencil attachment in this or an earlier subpass.
+    */
+   bool input_attachments_written;
 
    /* In other words - framebuffer fetch support */
    bool raster_order_attachment_access;

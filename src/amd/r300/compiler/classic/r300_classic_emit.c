@@ -17,7 +17,7 @@ rc_opcode_for(enum r300_classic_op op)
    case R300C_OP_ADD: return RC_OPCODE_ADD;
    case R300C_OP_MUL: return RC_OPCODE_MUL;
    case R300C_OP_MAD: return RC_OPCODE_MAD;
-   case R300C_OP_DP2: return RC_OPCODE_DP2;
+   case R300C_OP_DP2: return RC_OPCODE_DP2A;
    case R300C_OP_DP3: return RC_OPCODE_DP3;
    case R300C_OP_DP4: return RC_OPCODE_DP4;
    case R300C_OP_MIN: return RC_OPCODE_MIN;
@@ -203,6 +203,12 @@ r300_classic_emit(const struct r300_classic_program *p,
                           state_rc_index, states->count,
                           &inst->U.I.SrcReg[s]))
             return false;
+
+      /* The fragment US computes a two-term dot as D2A, A.xy . B.xy + C.z; the
+       * zero addend leaves the plain dot, the third source nir_to_rc always
+       * supplies. */
+      if (i->op == R300C_OP_DP2)
+         inst->U.I.SrcReg[2].Swizzle = RC_SWIZZLE_0000;
 
       /* r500 MDH/MDV computes A*B+C; B = -1 encodes as an all-ones swizzle
        * with full negate, the constant second source nir_to_rc always

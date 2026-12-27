@@ -214,7 +214,10 @@ build_r500_admission_fs(unsigned chain_length, const char *name)
    out->data.driver_location = 0;
 
    nir_def *base = nir_channel(&b, nir_load_var(&b, in), 0);
-   nir_def *value = fmad_chain(&b, base, chain_length);
+   /* The fragment options of the driver ask for fmad, and nir_to_rc refuses ffma. */
+   nir_def *value = base;
+   for (unsigned i = 0; i < chain_length; i++)
+      value = nir_fmad(&b, value, nir_imm_float(&b, 1.0001f + i * 0.001f), base);
    nir_store_var(&b, out, nir_replicate(&b, value, 4), 0xf);
    nir_validate_shader(b.shader, "r500 admission cost");
    return b.shader;

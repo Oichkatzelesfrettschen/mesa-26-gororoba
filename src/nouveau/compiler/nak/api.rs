@@ -3,12 +3,13 @@
 
 use crate::from_nir::*;
 use crate::ir::{
-    max_warps_per_sm, ShaderInfo, ShaderIoInfo, ShaderModel, ShaderModelInfo,
-    ShaderStageInfo,
+    ShaderInfo, ShaderIoInfo, ShaderModel, ShaderModelInfo, ShaderStageInfo,
+    max_warps_per_sm,
 };
 use crate::sph;
 
 use compiler::bindings::*;
+use mesa_util::shader_stats::nak_stats;
 use nak_bindings::*;
 
 use std::cmp::max;
@@ -101,12 +102,12 @@ impl GetDebugFlags for OnceLock<Debug> {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nak_should_print_nir() -> bool {
     DEBUG.print()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nak_debug_no_ugpr() -> bool {
     DEBUG.no_ugpr()
 }
@@ -168,8 +169,6 @@ fn nir_options(dev: &nv_device_info) -> nir_shader_compiler_options {
         lower_ffract: true,
         lower_fpow: true,
         lower_scmp: true,
-        lower_uadd_carry: true,
-        lower_usub_borrow: true,
         has_rotate32: dev.sm >= 32,
         has_shfr32: dev.sm >= 32,
         has_iadd3: dev.sm >= 70,
@@ -197,7 +196,7 @@ fn nir_options(dev: &nv_device_info) -> nir_shader_compiler_options {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nak_compiler_create(
     dev: *const nv_device_info,
 ) -> *mut nak_compiler {
@@ -213,17 +212,17 @@ pub extern "C" fn nak_compiler_create(
     Box::into_raw(nak)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nak_compiler_destroy(nak: *mut nak_compiler) {
     unsafe { drop(Box::from_raw(nak)) };
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nak_debug_flags(_nak: *const nak_compiler) -> u64 {
     DEBUG.debug_flags().into()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nak_nir_options(
     nak: *const nak_compiler,
 ) -> *const nir_shader_compiler_options {
@@ -232,7 +231,7 @@ pub extern "C" fn nak_nir_options(
     &nak.nir_options
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nak_max_warps_per_sm(
     num_gprs: u32,
     nak: *const nak_compiler,
@@ -259,6 +258,16 @@ impl ShaderBin {
     ) -> ShaderBin {
         let asm = CString::new(asm)
             .expect("NAK assembly has unexpected null characters");
+        let code_size = (code.len() * 4).try_into().unwrap();
+        let num_gprs = max(4, info.num_gprs as u32 + sm.hw_reserved_gprs())
+            .try_into()
+            .unwrap();
+        let shared_mem = match &info.stage {
+            ShaderStageInfo::Compute(cs_info) => cs_info.smem_size,
+            ShaderStageInfo::Task(task_info) => task_info.smem_size,
+            ShaderStageInfo::Mesh(mesh_info) => mesh_info.smem_size,
+            _ => 0,
+        };
 
         let c_info = nak_shader_info {
             stage: match info.stage {
@@ -271,24 +280,27 @@ impl ShaderBin {
                 ShaderStageInfo::Task(_) => MESA_SHADER_TASK,
                 ShaderStageInfo::Mesh(_) => MESA_SHADER_MESH,
             },
+            internal: info.internal,
             sm: sm.sm(),
-            num_gprs: {
-                max(4, info.num_gprs as u32 + sm.hw_reserved_gprs())
-                    .try_into()
-                    .unwrap()
-            },
+            num_gprs,
             num_control_barriers: info.num_control_barriers,
-            _pad0: Default::default(),
-            _pad1: Default::default(),
             max_warps_per_sm: info.max_warps_per_sm,
-            num_instrs: info.num_instrs,
-            num_static_cycles: info.num_static_cycles,
-            num_spills_to_mem: info.num_spills_to_mem,
-            num_fills_from_mem: info.num_fills_from_mem,
-            num_spills_to_reg: info.num_spills_to_reg,
-            num_fills_from_reg: info.num_fills_from_reg,
             slm_size: info.slm_size,
             crs_size: sm.crs_size(info.max_crs_depth),
+            _pad0: Default::default(),
+            stats: nak_stats {
+                instruction_count: info.num_instrs,
+                static_cycle_count: info.num_static_cycles,
+                max_warps_per_sm: info.max_warps_per_sm,
+                spills_to_memory: info.num_spills_to_mem,
+                fills_from_memory: info.num_fills_from_mem,
+                spills_to_reg: info.num_spills_to_reg,
+                fills_from_reg: info.num_fills_from_reg,
+                code_size,
+                number_of_gprs: num_gprs.into(),
+                slm_size: info.slm_size,
+                shared_size: shared_mem.into(),
+            },
             __bindgen_anon_1: match &info.stage {
                 ShaderStageInfo::Compute(cs_info) => {
                     nak_shader_info__bindgen_ty_1 {
@@ -315,7 +327,9 @@ impl ShaderBin {
                             post_depth_coverage: fs_info.post_depth_coverage,
                             uses_sample_shading: fs_info.uses_sample_shading,
                             early_fragment_tests: fs_info.early_fragment_tests,
-                            _pad: [0; 135],
+                            z_min_bounded: fs_info.z_min_bounded,
+                            z_max_bounded: fs_info.z_max_bounded,
+                            _pad: [0; 133],
                         },
                     }
                 }
@@ -410,6 +424,7 @@ impl ShaderBin {
                 }
                 _ => Default::default(),
             },
+            _pad1: Default::default(),
             hdr: sph::encode_header(sm, info, fs_key),
         };
 
@@ -420,15 +435,19 @@ impl ShaderBin {
             };
 
             eprintln!("Stage: {}", stage_name);
-            eprintln!("Instruction count: {}", c_info.num_instrs);
-            eprintln!("Static cycle count: {}", c_info.num_static_cycles);
-            eprintln!("Max warps/SM: {}", c_info.max_warps_per_sm);
-            eprintln!("Spills to mem: {}", c_info.num_spills_to_mem);
-            eprintln!("Spills to reg: {}", c_info.num_spills_to_reg);
-            eprintln!("Fills from mem: {}", c_info.num_fills_from_mem);
-            eprintln!("Fills from reg: {}", c_info.num_fills_from_reg);
-            eprintln!("Num GPRs: {}", c_info.num_gprs);
-            eprintln!("SLM size: {}", c_info.slm_size);
+            eprintln!("Instruction count: {}", c_info.stats.instruction_count);
+            eprintln!(
+                "Static cycle count: {}",
+                c_info.stats.static_cycle_count
+            );
+            eprintln!("Max warps/SM: {}", c_info.stats.max_warps_per_sm);
+            eprintln!("Spills to mem: {}", c_info.stats.spills_to_memory);
+            eprintln!("Spills to reg: {}", c_info.stats.spills_to_reg);
+            eprintln!("Fills from mem: {}", c_info.stats.fills_from_memory);
+            eprintln!("Fills from reg: {}", c_info.stats.fills_from_reg);
+            eprintln!("Num GPRs: {}", c_info.stats.number_of_gprs);
+            eprintln!("SLM size: {}", c_info.stats.slm_size);
+            eprintln!("Shared size: {}", c_info.stats.shared_size);
 
             if c_info.stage != MESA_SHADER_COMPUTE {
                 eprint_hex("Header", &c_info.hdr);
@@ -439,7 +458,7 @@ impl ShaderBin {
 
         let bin = nak_shader_bin {
             info: c_info,
-            code_size: (code.len() * 4).try_into().unwrap(),
+            code_size,
             code: code.as_ptr() as *const c_void,
             asm_str: if asm.is_empty() {
                 std::ptr::null()
@@ -463,7 +482,7 @@ impl std::ops::Deref for ShaderBin {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nak_shader_bin_destroy(bin: *mut nak_shader_bin) {
     unsafe {
         _ = Box::from_raw(bin as *mut ShaderBin);
@@ -497,21 +516,16 @@ fn nak_compile_shader_internal(
     nak: *const nak_compiler,
     robust2_modes: nir_variable_mode,
     fs_key: *const nak_fs_key,
-    has_task_shader: bool,
+    mesh_key: *const nak_mesh_key,
 ) -> *mut nak_shader_bin {
-    unsafe {
-        nak_postprocess_nir(nir, nak, robust2_modes, fs_key, has_task_shader)
-    };
+    unsafe { nak_postprocess_nir(nir, nak, robust2_modes, fs_key, mesh_key) };
     let nak = unsafe { &*nak };
     let nir = unsafe { &*nir };
-    let fs_key = if fs_key.is_null() {
-        None
-    } else {
-        Some(unsafe { &*fs_key })
-    };
+    let fs_key = unsafe { fs_key.as_ref() };
+    let mesh_key = unsafe { mesh_key.as_ref() };
 
     let sm = ShaderModelInfo::new(nak.sm, nak.warps_per_sm);
-    let mut s = nak_shader_from_nir(nak, nir, &sm, has_task_shader);
+    let mut s = nak_shader_from_nir(nak, nir, &sm, mesh_key);
 
     if DEBUG.print() {
         eprintln!("NAK IR:\n{}", &s);
@@ -540,6 +554,11 @@ fn nak_compile_shader_internal(
     s.remove_annotations();
 
     pass!(s, opt_instr_sched_postpass);
+
+    if s.info.uses_ttu {
+        pass!(s, add_ttu_macrofuse_instrs);
+    }
+
     pass!(s, calc_instr_deps);
 
     s.gather_info();
@@ -554,14 +573,14 @@ fn nak_compile_shader_internal(
     Box::into_raw(bin) as *mut nak_shader_bin
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nak_compile_shader(
     nir: *mut nir_shader,
     dump_asm: bool,
     nak: *const nak_compiler,
     robust2_modes: nir_variable_mode,
     fs_key: *const nak_fs_key,
-    has_task_shader: bool,
+    mesh_key: *const nak_mesh_key,
 ) -> *mut nak_shader_bin {
     let compile = || {
         nak_compile_shader_internal(
@@ -570,7 +589,7 @@ pub extern "C" fn nak_compile_shader(
             nak,
             robust2_modes,
             fs_key,
-            has_task_shader,
+            mesh_key,
         )
     };
     if DEBUG.panic() {

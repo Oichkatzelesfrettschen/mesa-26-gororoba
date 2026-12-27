@@ -104,8 +104,6 @@ optimize(nir_shader *nir)
    NIR_PASS(_, nir, nir_remove_dead_variables,
             nir_var_shader_in | nir_var_shader_out | nir_var_system_value,
             NULL);
-   NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
-            nir_shader_get_entrypoint(nir), nir_var_shader_out);
    nir_lower_compute_system_values_options options = {
       .has_base_global_invocation_id = 0,
    };
@@ -166,7 +164,6 @@ main(int argc, char **argv)
    };
    glsl_type_singleton_init_or_ref();
    struct nir_shader_compiler_options nir_options = {
-      .lower_fdph = 1,
    };
    mesa_shader_stage stage = stage_from_filename(argv[1]);
    if (stage == MESA_SHADER_NONE) {

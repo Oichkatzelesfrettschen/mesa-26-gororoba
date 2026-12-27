@@ -124,6 +124,7 @@ r300_hyperz_pipe_count(const struct r300_screen *screen)
 #define DBG_IEEEMATH    (1 << 26)
 #define DBG_FFMATH      (1 << 27)
 #define DBG_DUMMYSH     (1 << 28)
+#define DBG_NPOT_MIPMAP (1 << 29)
 /*@}*/
 static inline bool SCREEN_DBG_ON(struct r300_screen * screen, unsigned flags)
 {
@@ -142,6 +143,9 @@ static inline void SCREEN_DBG(struct r300_screen * screen, unsigned flags,
 }
 
 void r300_init_debug(struct r300_screen* ctx);
+
+bool r300_is_blending_supported(struct r300_screen *rscreen,
+                                enum pipe_format format);
 
 void r300_init_screen_resource_functions(struct r300_screen *r300screen);
 

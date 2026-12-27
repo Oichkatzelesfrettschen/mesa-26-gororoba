@@ -65,9 +65,10 @@ vlVaHandleVAEncPictureParameterBufferTypeH264(vlVaDriver *drv, vlVaContext *cont
       }
       if (j == ARRAY_SIZE(h264->ReferenceFrames)) {
          if (dpb->evict) {
-            surf = handle_table_get(drv->htab, dpb->id);
+            surf = vlVaLookupSurface(drv, dpb->id);
             assert(surf);
-            surf->is_dpb = false;
+            surf->dpb_id = NULL;
+            surf->dpb_buffer = NULL;
             surf->buffer = NULL;
             /* Keep the buffer for reuse later */
             dpb->id = 0;
@@ -76,17 +77,16 @@ vlVaHandleVAEncPictureParameterBufferTypeH264(vlVaDriver *drv, vlVaContext *cont
       }
    }
 
-   surf = handle_table_get(drv->htab, h264->CurrPic.picture_id);
+   surf = vlVaLookupSurface(drv, h264->CurrPic.picture_id);
    if (!surf)
       return VA_STATUS_ERROR_INVALID_PARAMETER;
 
    for (i = 0; i < ARRAY_SIZE(context->desc.h264enc.dpb); i++) {
       if (context->desc.h264enc.dpb[i].id == h264->CurrPic.picture_id) {
-         assert(surf->is_dpb);
+         assert(surf->dpb_id);
          break;
       }
-      if (!surf->is_dpb && !context->desc.h264enc.dpb[i].id) {
-         surf->is_dpb = true;
+      if (!surf->dpb_id && !context->desc.h264enc.dpb[i].id) {
          if (surf->buffer) {
             surf->buffer->destroy(surf->buffer);
             surf->buffer = NULL;
@@ -108,7 +108,8 @@ vlVaHandleVAEncPictureParameterBufferTypeH264(vlVaDriver *drv, vlVaContext *cont
                buffer = context->decoder->create_dpb_buffer(context->decoder, &context->desc.base, &surf->templat);
             surf->buffer = buffer;
          }
-         vlVaSetSurfaceContext(drv, surf, context);
+         surf->dpb_id = &context->desc.h264enc.dpb[i].id;
+         surf->dpb_buffer = &context->desc.h264enc.dpb[i].buffer;
          if (i == context->desc.h264enc.dpb_size)
             context->desc.h264enc.dpb_size++;
          break;
@@ -126,13 +127,13 @@ vlVaHandleVAEncPictureParameterBufferTypeH264(vlVaDriver *drv, vlVaContext *cont
 
    context->desc.h264enc.p_remain = context->desc.h264enc.gop_size - context->desc.h264enc.gop_cnt - context->desc.h264enc.i_remain;
 
-   coded_buf = handle_table_get(drv->htab, h264->coded_buf);
+   coded_buf = vlVaLookupBuffer(drv, h264->coded_buf);
    if (!coded_buf)
       return VA_STATUS_ERROR_INVALID_BUFFER;
 
    if (!coded_buf->derived_surface.resource)
       coded_buf->derived_surface.resource = pipe_buffer_create(drv->pipe->screen, PIPE_BIND_VERTEX_BUFFER,
-                                            PIPE_USAGE_STAGING, coded_buf->size);
+                                            PIPE_USAGE_STAGING, MAX2(1024 * 1024, coded_buf->size));
    context->coded_buf = coded_buf;
 
    if (context->desc.h264enc.is_ltr)

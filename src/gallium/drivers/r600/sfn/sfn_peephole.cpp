@@ -256,6 +256,31 @@ PeepholeVisitor::visit(IfInstr *instr)
    }
 }
 
+/* A folded move reads its source at the position of the move, so the source
+ * must still hold the same value where the folded instruction reads it.  SSA
+ * registers and constants always do.  Other registers and array elements must
+ * not be written between the two instructions, and an indirectly addressed
+ * element also depends on its address register.  The slots of one ALU group
+ * share an index and read their sources before any of them writes, so a write in
+ * the group of the move counts and a write in the group of the user does not. */
+static bool
+source_value_reaches_use(const AluInstr& move, PVirtualValue src, const AluInstr& use)
+{
+   auto reg = src->as_register();
+   if (!reg || reg->has_flag(Register::ssa))
+      return true;
+
+   if (move.block_id() != use.block_id() || reg->addr())
+      return false;
+
+   for (auto parent : reg->parents()) {
+      if (parent->block_id() == move.block_id() &&
+          parent->index() >= move.index() && parent->index() < use.index())
+         return false;
+   }
+   return true;
+}
+
 static std::pair<bool, bool>
 compose_source_mods(bool outer_abs, bool outer_neg,
                     bool inner_abs, bool inner_neg)
@@ -295,6 +320,9 @@ void PeepholeVisitor::apply_source_mods(AluInstr *alu)
             break;
 
          PVirtualValue new_src = parent->psrc(0);
+         if (!source_value_reaches_use(*parent, new_src, *alu))
+            break;
+
          bool const new_src_not_pinned = new_src->pin() == pin_free ||
                                          new_src->pin() == pin_none;
          bool const old_src_not_pinned = reg->pin() == pin_free ||

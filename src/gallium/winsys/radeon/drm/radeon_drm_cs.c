@@ -821,6 +821,14 @@ radeon_drm_ctx_query_reset_status(struct radeon_winsys_ctx *rctx, bool full_rese
 {
    struct radeon_ctx *ctx = (struct radeon_ctx*)rctx;
 
+   if (p_atomic_read(&ctx->ws->gpu_parked)) {
+      if (needs_reset)
+         *needs_reset = true;
+      if (reset_completed)
+         *reset_completed = false;
+      return PIPE_UNKNOWN_CONTEXT_RESET;
+   }
+
    unsigned latest = radeon_drm_get_gpu_reset_counter(ctx->ws);
 
    if (ctx->gpu_reset_counter == latest) {
@@ -844,7 +852,7 @@ static bool radeon_init_cs_context(struct radeon_cs_context *csc,
                                    struct radeon_drm_winsys *ws)
 {
 
-   csc->fd = ws->fd;
+   csc->fd = ws->ioctl_fd;
 
    csc->chunks[0].chunk_id = RADEON_CHUNK_ID_IB;
    csc->chunks[0].length_dw = 0;
@@ -914,7 +922,7 @@ radeon_drm_cs_create(struct radeon_cmdbuf *rcs,
    struct radeon_drm_winsys *ws = ((struct radeon_ctx*)ctx)->ws;
    struct radeon_drm_cs *cs;
 
-   cs = CALLOC_STRUCT(radeon_drm_cs);
+   cs = CALLOC_STRUCT_CL(radeon_drm_cs);
    if (!cs) {
       return false;
    }
@@ -929,7 +937,7 @@ radeon_drm_cs_create(struct radeon_cmdbuf *rcs,
       if (!radeon_init_cs_context(&cs->csc[i], cs->ws)) {
          for (int j = 0; j < i; j++)
             radeon_destroy_cs_context(&ws->base, &cs->csc[j]);
-         FREE(cs);
+         FREE_CL(cs);
          return false;
       }
    }
@@ -1244,6 +1252,10 @@ void radeon_drm_cs_emit_ioctl_oneshot(void *job, void *gdata, int thread_index)
 
    r = drmCommandWriteRead(csc->fd, DRM_RADEON_CS,
                            &csc->cs, sizeof(struct drm_radeon_cs));
+
+   /* Another error says nothing about the GPU, so it keeps the state. */
+   if (r == 0 || r == -EIO)
+      p_atomic_set(&cs->ws->gpu_parked, r == -EIO);
 
    r300_trace_finish_trace(cs, csc, &trace, r);
 
@@ -1584,7 +1596,7 @@ static void radeon_drm_cs_destroy(struct radeon_cmdbuf *rcs)
    for (int i = 0; i < 3; i++)
       radeon_destroy_cs_context(&cs->ws->base, &cs->csc[i]);
    radeon_fence_reference(&cs->ws->base, &cs->next_fence, NULL);
-   FREE(cs);
+   FREE_CL(cs);
 }
 
 static bool radeon_bo_is_referenced(struct radeon_cmdbuf *rcs,
@@ -1697,8 +1709,8 @@ radeon_drm_cs_add_fence_dependency(struct radeon_cmdbuf *rcs,
     *                                         cs_flush()
     *  cs_flush()
     *
-    * We currently assume that this does not happen because we don't support
-    * asynchronous flushes on Radeon.
+    * The winsys assumes that this order does not occur, because it does not
+    * support asynchronous flushes.
     */
 }
 

@@ -84,19 +84,7 @@ spec@arb_shader_texture_lod@execution@tex-miplevel-selection *projgradarb 2dshad
 spec@arb_shader_texture_lod@execution@tex-miplevel-selection *projgradarb 3d,Fail
 spec@arb_transform_feedback_instanced@draw-auto instanced,Fail
 spec@egl 1.4@egl-ext_egl_image_storage,Fail
-spec@egl 1.4@eglterminate then unbind context,Fail
 spec@egl_khr_gl_image@egl_khr_gl_renderbuffer_image-clear-shared-image gl_depth_component24,Fail
-spec@egl_khr_surfaceless_context@viewport,Fail
-spec@egl_mesa_configless_context@basic,Fail
-spec@ext_framebuffer_blit@fbo-blit-check-limits,Fail
-spec@ext_framebuffer_multisample@accuracy 16 srgb depthstencil,Fail
-spec@ext_framebuffer_multisample@accuracy 16 srgb depthstencil linear,Fail
-spec@ext_framebuffer_multisample@accuracy 16 srgb small depthstencil,Fail
-spec@ext_framebuffer_multisample@accuracy 16 srgb small depthstencil linear,Fail
-spec@ext_framebuffer_multisample@accuracy all_samples srgb depthstencil,Fail
-spec@ext_framebuffer_multisample@accuracy all_samples srgb depthstencil linear,Fail
-spec@ext_framebuffer_multisample@accuracy all_samples srgb small depthstencil,Fail
-spec@ext_framebuffer_multisample@accuracy all_samples srgb small depthstencil linear,Fail
 spec@ext_framebuffer_multisample@alpha-to-coverage-dual-src-blend 16,Fail
 spec@ext_framebuffer_multisample@alpha-to-coverage-dual-src-blend 6,Fail
 spec@ext_framebuffer_multisample@alpha-to-coverage-dual-src-blend 8,Fail
@@ -165,7 +153,6 @@ spec@ext_transform_feedback@tessellation triangle_strip monochrome,Fail
 spec@ext_transform_feedback@tessellation triangle_strip smooth,Fail
 spec@ext_transform_feedback@tessellation triangle_strip wireframe,Fail
 spec@glsl-1.20@execution@fs-underflow-mul-compare-zero,Fail
-spec@glsl-1.30@execution@clipping@fs-clip-distance-interpolated,Crash
 spec@glsl-1.30@execution@interpolation@interpolation-noperspective-gl_backcolor-flat-distance,Fail
 spec@glsl-1.30@execution@interpolation@interpolation-noperspective-gl_backcolor-flat-fixed,Fail
 spec@glsl-1.30@execution@interpolation@interpolation-noperspective-gl_backcolor-flat-none,Fail
@@ -243,7 +230,6 @@ spec@khr_texture_compression_astc@sliced-3d-miptree-gl srgb-fp@sRGB decode full 
 spec@!opengl 1.0@gl-1.0-edgeflag-const,Fail
 spec@!opengl 1.0@gl-1.0-edgeflag,Fail
 spec@!opengl 1.0@gl-1.0-edgeflag-quads,Fail
-spec@!opengl 1.0@gl-1.0-no-op-paths,Fail
 spec@!opengl 1.0@gl-1.0-user-clip-all-planes,Fail
 spec@!opengl 1.1@line-smooth-stipple,Fail
 spec@!opengl 1.1@linestipple@Factor 2x,Fail
@@ -281,60 +267,94 @@ spec@!opengl 1.1@polygon-mode-offset@config 6: Expected white pixel on top edge,
 spec@!opengl 1.1@polygon-mode-offset,Fail
 spec@!opengl 2.0@gl-2.0-edgeflag,Fail
 spec@!opengl 2.0@gl-2.0-edgeflag-immediate,Fail
-spec@!opengl 2.1@pbo,Fail
-spec@!opengl 2.1@pbo@test_polygon_stip,Fail
-spec@!opengl 2.1@polygon-stipple-fs,Fail
 spec@!opengl 3.1@primitive-restart-xfb flush,Fail
 spec@!opengl 3.1@primitive-restart-xfb generated,Fail
 spec@!opengl 3.1@primitive-restart-xfb written,Fail
 spec@!opengl es 3.0@gles-3.0-transform-feedback-uniform-buffer-object,Fail
 
 # uprev Piglit in Mesa
-afbcp-spec@arb_texture_view@tex-view,Fail
-KHR-GLES31.core.draw_indirect.advanced-twoPass-transformFeedback-arrays,Fail
-spec@!opengl 1.1@large-tex,Fail
-spec@arb_texture_view@tex-view,Fail
-spec@glsl-1.30@execution@glsl-packed-back-color,Fail
+afbcp-spec@ext_multisampled_render_to_texture2@mrt,Fail
+glx@glx-front-flush-after-swap,Fail
+glx@glx-read-back-after-swap -rgba,Fail
+glx@glx-read-back-after-swap,Fail
+spec@!opengl 1.0@gl-1.0-read-front-after-swap,Fail
+spec@arb_framebuffer_object@framebuffer-blit-oblong tall,Fail
+spec@arb_framebuffer_object@framebuffer-blit-oblong wide,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-export-tex,Fail
+spec@ext_multisampled_render_to_texture2@mrt,Fail
+spec@ext_transform_feedback2@draw-auto offset,Fail
+spec@arb_shader_image_load_store@invalid,Crash
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image1D/rgba32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image1DArray/rgba32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r11f_g11f_b10f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r16,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r16_snorm,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r16f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r16i,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r16ui,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r32i,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r32ui,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r8,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r8_snorm,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r8i,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/r8ui,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg16,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg16_snorm,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg16f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg16i,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg16ui,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg32i,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg32ui,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg8,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg8_snorm,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg8i,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rg8ui,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgb10_a2,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgb10_a2ui,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba16,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba16_snorm,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba16f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba16i,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba16ui,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba32i,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba32ui,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba8,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba8_snorm,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba8i,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2D/rgba8ui,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2DArray/rgba32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2DMS/rgba32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2DMSArray/rgba32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image2DRect/rgba32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/image3D/rgba32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/imageBuffer/rgba32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/imageCube/rgba32f,Fail
+spec@arb_shader_image_load_store@invalid@imageLoad/address bounds test/imageCubeArray/rgba32f,Fail
 
 # OpenCL (rusticl) failures
-api@clgetcommandqueueinfo,Fail
 api@clgetextensionfunctionaddressforplatform,Fail
-api@clgetkernelarginfo,Fail
 api@cllinkprogram,Fail
-api@clsetkernelarg,Fail
-api@clsetkernelarg@Input checks,Fail
 program@execute@builtin@builtin-float-nextafter-1.0.generated,Fail
 program@execute@builtin@builtin-float-nextafter-1.0.generated@nextafter float1,Fail
 program@execute@builtin@builtin-float-nextafter-1.0.generated@nextafter float16,Fail
 program@execute@builtin@builtin-float-nextafter-1.0.generated@nextafter float2,Fail
 program@execute@builtin@builtin-float-nextafter-1.0.generated@nextafter float4,Fail
 program@execute@builtin@builtin-float-nextafter-1.0.generated@nextafter float8,Fail
-program@execute@global-offset,Fail
-program@execute@global-offset@3d- input dependent,Fail
 program@execute@vector-conversion,Fail
 
 # OpenCL-CTS quick profile
-Compiler@unload_repeated,Fail
-Compiler@unload_compile_unload_link,Fail
-Compiler@unload_build_unload_create_kernel,Fail
-Compiler@unload_build_threaded,Fail
-Compiler,Fail
-Images (clFillImage max size)@1D,Fail
-# Caused by the outdated SPIR-V LLVM Translator in the test image
-Basic@work_item_functions_out_of_range,Fail
-Basic,Crash
-Images (clCopyImage max size),Fail
-Images (clCopyImage max size)@2D,Fail
-Images (clCopyImage max size)@2Darrayto2D,Fail
-Images (clCopyImage max size)@2Darrayto3D,Fail
-Images (clCopyImage max size)@2Dto2Darray,Fail
-Images (clCopyImage max size)@2Dto3D,Fail
-Images (clCopyImage max size)@3Dto2D,Fail
-Images (clCopyImage max size)@3Dto2Darray,Fail
-Math@ilogb,Fail
-Math,Crash
-Relationals,Crash
-Integer Ops,Crash
-Images (API Info),Fail
-Images (API Info)@1Darray,Fail
-Images (API Info)@2D,Fail
+Images (clCopyImage 1D),Fail
+Images (clCopyImage 1D)@1D,Fail
+Images (clCopyImage 1D)@1Darray,Fail
+Images (clCopyImage 2D),Fail
+Images (clCopyImage 2D)@2D,Fail
+Images (clCopyImage 2D)@2Darrayto2D,Fail
+Images (clCopyImage 2D)@2Darrayto3D,Fail
+Images (clCopyImage 2D)@2Dto2Darray,Fail
+Images (clCopyImage 2D)@2Dto3D,Fail
+Images (clCopyImage 3D),Fail
+Images (clCopyImage 3D)@3Dto2D,Fail
+Images (clCopyImage 3D)@3Dto2Darray,Fail

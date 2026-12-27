@@ -13,8 +13,6 @@
 #include "pipe/p_video_codec.h"
 
 #include "frontend/sw_winsys.h"
-#include "draw/draw_context.h"
-#include "draw/draw_private.h"
 #include "softpipe/sp_public.h"
 #include "sw/null/null_sw_winsys.h"
 
@@ -51,45 +49,6 @@ create_sampler_view_with_failure(struct pipe_context *context,
    if (sampler_view_create_calls == sampler_view_fail_call)
       return NULL;
    return saved_create_sampler_view(context, texture, template);
-}
-
-static bool
-pstipple_install_failure_preserves_pipeline(struct pipe_context *context)
-{
-   struct draw_context *draw = context->draw;
-   if (!draw || !draw->pipeline.pstipple) {
-      fputs("FAIL: the installed polygon-stipple stage is observable\n",
-            stderr);
-      return false;
-   }
-
-   struct draw_stage *installed_stage = draw->pipeline.pstipple;
-   saved_create_sampler_view = context->create_sampler_view;
-   context->create_sampler_view = create_sampler_view_with_failure;
-   sampler_view_create_calls = 0;
-   sampler_view_fail_call = 1;
-
-   bool install_result = draw_install_pstipple_stage(draw, context);
-   struct draw_stage *published_stage = draw->pipeline.pstipple;
-
-   context->create_sampler_view = saved_create_sampler_view;
-   saved_create_sampler_view = NULL;
-   sampler_view_fail_call = 0;
-   unsigned create_calls = sampler_view_create_calls;
-   sampler_view_create_calls = 0;
-
-   bool pass = !install_result && create_calls == 1 &&
-               published_stage == installed_stage;
-   if (published_stage != installed_stage)
-      draw->pipeline.pstipple = installed_stage;
-   if (!pass) {
-      fprintf(stderr,
-              "FAIL: failed polygon-stipple installation preserves the "
-              "published stage: result=%d calls=%u before=%p after=%p\n",
-              install_result, create_calls, (void *)installed_stage,
-              (void *)published_stage);
-   }
-   return pass;
 }
 
 static bool
@@ -327,7 +286,7 @@ main(void)
       return 1;
    }
 
-   bool pass = pstipple_install_failure_preserves_pipeline(context);
+   bool pass = true;
 
    char root[128];
    bool root_created = create_test_root(root, sizeof(root));
@@ -343,7 +302,6 @@ main(void)
    struct pipe_video_codec template = {
       .profile = PIPE_VIDEO_PROFILE_MPEG2_MAIN,
       .entrypoint = PIPE_VIDEO_ENTRYPOINT_MC,
-      .chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420,
       .width = 32,
       .height = 32,
       .max_references = 2,

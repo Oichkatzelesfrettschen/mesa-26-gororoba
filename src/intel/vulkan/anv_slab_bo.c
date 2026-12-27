@@ -35,9 +35,8 @@ anv_bo_alloc_flags_to_slab_heap(struct anv_device *device,
                                            ANV_BO_ALLOC_EXTERNAL |
                                            ANV_BO_ALLOC_CAPTURE |
                                            ANV_BO_ALLOC_FIXED_ADDRESS |
-                                           ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS |
+                                           ANV_BO_ALLOC_CAPTURE_REPLAY |
                                            ANV_BO_ALLOC_DESCRIPTOR_POOL |
-                                           ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE |
                                            ANV_BO_ALLOC_SCANOUT |
                                            ANV_BO_ALLOC_PROTECTED |
                                            ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL |
@@ -164,7 +163,8 @@ anv_slab_bo_alloc(struct anv_device *device, const char *name, uint64_t requeste
    bo->flags = device->kmd_backend->bo_alloc_flags_to_bo_flags(device, alloc_flags);
 
    assert(bo->flags == bo->slab_parent->flags);
-   assert((intel_48b_address(bo->offset) & (alignment - 1)) == 0);
+   assert((intel_uncanonical_address(device->info, bo->offset) &
+           (alignment - 1)) == 0);
 
    if (alloc_flags & ANV_BO_ALLOC_MAPPED) {
       if (anv_device_map_bo(device, bo, 0, bo->size, NULL, &bo->map) != VK_SUCCESS) {
@@ -243,7 +243,7 @@ anv_slab_alloc(void *priv,
       alloc_flags |= ANV_BO_ALLOC_COMPRESSED;
       break;
    case ANV_BO_SLAB_HEAP_LMEM_SMEM:
-      alloc_flags |= ANV_BO_ALLOC_MAPPED |
+      alloc_flags |= ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE |
                      ANV_BO_ALLOC_HOST_COHERENT;
       break;
    case ANV_BO_SLAB_HEAP_LMEM_ONLY:
@@ -291,14 +291,14 @@ anv_slab_alloc(void *priv,
 
    for (unsigned i = 0; i < slab->base.num_entries; i++) {
       struct anv_bo *bo = &slab->entries[i];
-      uint64_t offset = intel_48b_address(slab->bo->offset);
+      uint64_t offset = intel_uncanonical_address(device->info, slab->bo->offset);
 
       offset += ((uint64_t)i * entry_size);
 
       bo->name = "slab_child";
       bo->gem_handle = slab->bo->gem_handle;
       bo->refcount = 0;
-      bo->offset = intel_canonical_address(offset);
+      bo->offset = intel_canonical_address(device->info, offset);
       bo->size = entry_size;
       bo->actual_size = entry_size;
       bo->alloc_flags = alloc_flags;

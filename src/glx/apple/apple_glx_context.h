@@ -1,31 +1,7 @@
 /*
- Copyright (c) 2008, 2009 Apple Inc.
- 
- Permission is hereby granted, free of charge, to any person
- obtaining a copy of this software and associated documentation files
- (the "Software"), to deal in the Software without restriction,
- including without limitation the rights to use, copy, modify, merge,
- publish, distribute, sublicense, and/or sell copies of the Software,
- and to permit persons to whom the Software is furnished to do so,
- subject to the following conditions:
- 
- The above copyright notice and this permission notice shall be
- included in all copies or substantial portions of the Software.
- 
- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
- HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
- WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
- DEALINGS IN THE SOFTWARE.
- 
- Except as contained in this notice, the name(s) of the above
- copyright holders shall not be used in advertising or otherwise to
- promote the sale, use or other dealings in this Software without
- prior written authorization.
-*/
+ * Copyright (c) 2008, 2009 Apple Inc.
+ * SPDX-License-Identifier: MIT
+ */
 #ifndef APPLE_GLX_CONTEXT_H
 #define APPLE_GLX_CONTEXT_H
 
@@ -39,6 +15,7 @@
 #undef glTexImage2D
 #undef glTexImage3D
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <X11/Xlib.h>
 #include <GL/glx.h>
@@ -53,11 +30,16 @@ struct apple_glx_context
    CGLContextObj context_obj;
    CGLPixelFormatObj pixel_format_obj;
    struct apple_glx_drawable *drawable;
-   pthread_t thread_id;
    int screen;
    bool double_buffered;
    bool uses_stereo;
-   bool need_update;
+   atomic_bool need_update;
+   /* Cached surface uid for drawable, so the notify handler never dereferences drawable.  Set up when the
+    * context is created.  After that, set_drawable() writes it and the notify handler reads it, both under the context
+    * list lock.
+    */
+   bool has_surface_uid;
+   unsigned int surface_uid;
    bool is_current;             /* True if the context is current in some thread. */
    bool made_current;           /* True if the context has ever been made current. */
 
@@ -89,10 +71,23 @@ bool apple_glx_copy_context(void *currentptr, void *srcptr, void *destptr,
                             unsigned long mask, int *errorptr,
                             bool * x11errorptr);
 
-int apple_glx_context_surface_changed(unsigned int uid, pthread_t caller);
+int apple_glx_context_surface_changed(unsigned int uid);
 
 void apple_glx_context_update(Display * dpy, void *ptr);
+void apple_glx_context_apply_update(void *ptr);
 
 bool apple_glx_context_uses_stereo(void *ptr);
+
+/* CGL truncates kCGLCPSwapInterval to 8 bits: 256 reads back as 0 and
+ * disables vsync, and -1 reads back as 255.  This is the largest
+ * interval it actually honors.
+ */
+#define APPLE_GLX_MAX_SWAP_INTERVAL 255
+
+bool apple_glx_context_set_swap_interval(void *ptr, int interval);
+bool apple_glx_context_get_swap_interval(void *ptr, int *interval);
+
+/* Defined in apple_glx_swap_interval.c. */
+struct glx_context *apple_glx_get_current_context(void);
 
 #endif /*APPLE_GLX_CONTEXT_H */

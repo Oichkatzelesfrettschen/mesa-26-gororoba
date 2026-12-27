@@ -6,9 +6,10 @@
 
 #include "mtl_encoder.h"
 
-#include <Metal/MTL4ComputeCommandEncoder.h>
-#include <Metal/MTL4RenderCommandEncoder.h>
 #include <Metal/MTL4CommandBuffer.h>
+#include <Metal/MTL4ComputeCommandEncoder.h>
+#include <Metal/MTL4Counters.h>
+#include <Metal/MTL4RenderCommandEncoder.h>
 #include <Metal/MTLRenderPass.h>
 
 /* Common encoder utils */
@@ -23,25 +24,41 @@ mtl_end_encoding(void *encoder)
 
 void
 mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
-                         enum mtl_stages before_queue_stages)
+                         enum mtl_stages before_queue_stages,
+                         enum mtl_visibility_options visibility)
 {
    @autoreleasepool {
       id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
       /* TODO_KOSMICKRISP Expose visibility option since resource alias should only be required
        * if occlusion queries are used */
       [enc barrierAfterStages:(MTLStages)after_stages beforeQueueStages:(MTLStages)before_queue_stages
-           visibilityOptions:MTL4VisibilityOptionResourceAlias];
+           visibilityOptions:(MTL4VisibilityOptions)visibility];
    }
 }
 
 void
 mtl_barrier_after_encoder_stages(void *encoder, enum mtl_stages after_stages,
-                                 enum mtl_stages before_queue_stages)
+                                 enum mtl_stages before_stages,
+                                 enum mtl_visibility_options visibility)
 {
    @autoreleasepool {
       id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
-      [enc barrierAfterEncoderStages:(MTLStages)after_stages beforeEncoderStages:(MTLStages)before_queue_stages
-           visibilityOptions:MTL4VisibilityOptionResourceAlias];
+      [enc barrierAfterEncoderStages:(MTLStages)after_stages beforeEncoderStages:(MTLStages)before_stages
+           visibilityOptions:(MTL4VisibilityOptions)visibility];
+   }
+}
+
+void
+mtl_barrier_after_queue_stages(void *encoder,
+                               enum mtl_stages after_queue_stages,
+                               enum mtl_stages before_stages,
+                               enum mtl_visibility_options visibility)
+{
+   @autoreleasepool {
+      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+      [enc barrierAfterQueueStages:(MTLStages)after_queue_stages
+                      beforeStages:(MTLStages)before_stages
+                 visibilityOptions:(MTL4VisibilityOptions)visibility];
    }
 }
 
@@ -63,6 +80,42 @@ mtl_wait_for_fence(void *encoder, mtl_fence *fence,
       id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
       id<MTLFence> f = (id<MTLFence>)fence;
       [enc waitForFence:f beforeEncoderStages:(MTLStages)before_stages];
+   }
+}
+
+void
+mtl_encoder_set_label(void *encoder, const char *label)
+{
+   @autoreleasepool {
+      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+      enc.label = @(label);
+   }
+}
+
+void
+mtl_encoder_insert_debug_signpost(void *encoder, const char *label)
+{
+   @autoreleasepool {
+      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+      [enc insertDebugSignpost:@(label)];
+   }
+}
+
+void
+mtl_encoder_push_debug_group(void *encoder, const char *label)
+{
+   @autoreleasepool {
+      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+      [enc pushDebugGroup:@(label)];
+   }
+}
+
+void
+mtl_encoder_pop_debug_group(void *encoder)
+{
+   @autoreleasepool {
+      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+      [enc popDebugGroup];
    }
 }
 
@@ -186,6 +239,16 @@ mtl_compute_set_argument_table(mtl_compute_encoder *encoder,
 }
 
 void
+mtl_set_threadgroup_memory_length(mtl_compute_encoder *encoder, uint32_t length,
+                                  uint32_t index)
+{
+   @autoreleasepool {
+      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+      [enc setThreadgroupMemoryLength:length atIndex:index];
+   }
+}
+
+void
 mtl_dispatch_threads(mtl_compute_encoder *encoder,
                      struct mtl_size grid_size, struct mtl_size local_size)
 {
@@ -211,6 +274,25 @@ mtl_dispatch_threadgroups_with_indirect_buffer(mtl_compute_encoder *encoder,
                                                     local_size.z);
 
       [enc dispatchThreadgroupsWithIndirectBuffer:addr threadsPerThreadgroup:threads_per_threadgroup];
+   }
+}
+
+void
+mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
+                                          uint64_t addr)
+{
+   @autoreleasepool {
+      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+      [enc dispatchThreadsWithIndirectBuffer:addr];
+   }
+}
+
+enum mtl_stages
+mtl_compute_used_stages(mtl_compute_encoder *encoder)
+{
+   @autoreleasepool {
+      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+      return [enc stages];
    }
 }
 
@@ -333,6 +415,15 @@ mtl_set_depth_clip_mode(mtl_render_encoder *encoder,
 }
 
 void
+mtl_set_depth_test_bounds(mtl_render_encoder *encoder, float min, float max)
+{
+   @autoreleasepool {
+      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+      [enc setDepthTestMinBound:min maxBound:max];
+   }
+}
+
+void
 mtl_set_vertex_amplification_count(mtl_render_encoder *encoder,
                                    uint32_t *layer_ids, uint32_t id_count)
 {
@@ -425,4 +516,64 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
                indexBufferLength:index_buffer_length
                   indirectBuffer:addr];
    }
+}
+
+void
+mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
+                            mtl_counter_heap *heap, uint32_t index)
+{
+   @autoreleasepool {
+      id<MTL4ComputeCommandEncoder> enc =
+         (id<MTL4ComputeCommandEncoder>)encoder;
+      id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
+      [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
+                                intoHeap:h
+                                 atIndex:index];
+   }
+}
+
+void
+mtl_render_write_timestamp(mtl_render_encoder *encoder,
+                           enum mtl_render_stages stage, mtl_counter_heap *heap,
+                           uint32_t index)
+{
+   @autoreleasepool {
+      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+      id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
+      [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
+                              afterStage:(MTLRenderStages)stage
+                                intoHeap:h
+                                 atIndex:index];
+   }
+}
+
+
+void
+mtl_render_set_color_store_action(mtl_render_encoder *encoder,
+                                  enum mtl_store_action action,
+                                  uint32_t index)
+{
+    @autoreleasepool {
+        id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+        [enc setColorStoreAction:(MTLStoreAction)action
+                         atIndex:index];
+    }
+}
+
+void mtl_render_set_depth_store_action(mtl_render_encoder *encoder,
+                                       enum mtl_store_action action)
+{
+    @autoreleasepool {
+        id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+        [enc setDepthStoreAction:(MTLStoreAction)action];
+    }
+}
+
+void mtl_render_set_stencil_store_action(mtl_render_encoder *encoder,
+                                       enum mtl_store_action action)
+{
+    @autoreleasepool {
+        id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+        [enc setStencilStoreAction:(MTLStoreAction)action];
+    }
 }

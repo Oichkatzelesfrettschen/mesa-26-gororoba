@@ -84,8 +84,11 @@ vc4_ioctl_mmap_bo(int fd, unsigned long request, void *arg)
         if (!bo)
                 return -ENOENT;
 
+        uint64_t mmap_offset;
         int ret =
-                drm_shim_bo_get_mmap_offset(shim_fd, bo, &map->offset);
+                drm_shim_bo_get_mmap_offset(shim_fd, bo, &mmap_offset);
+        if (!ret)
+                map->offset = mmap_offset;
 
         drm_shim_bo_put(bo);
 

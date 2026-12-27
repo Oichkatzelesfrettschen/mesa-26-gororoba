@@ -1,6 +1,6 @@
 [wrap-file]
 directory = bitflags-2.11.0
-source_url = https://crates.io/api/v1/crates/bitflags/2.11.0/download
+source_url = https://static.crates.io/crates/bitflags/2.11.0/download
 source_filename = bitflags-2.11.0.tar.gz
 source_hash = 843867be96c8daad0d758b57df9392b6d8d271134fce549de6ce169ff98a92af
 patch_directory = bitflags-2-rs

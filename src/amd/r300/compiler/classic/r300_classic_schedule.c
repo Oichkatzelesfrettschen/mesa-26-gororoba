@@ -25,41 +25,16 @@ r300_classic_new_sched_enabled(void)
 }
 
 /* Presubtract reads the immediately preceding pair's destination -- the
- * US_ALU_RGB_INST bit-31 hazard.  rc_presubtract_src_reg_count(Index) is the
- * operand count the presubtract op consumes, held in the presubtract source
- * slot; the operands themselves sit in Src[0..count-1]. */
-static bool
-presub_reads_index(const struct rc_pair_sub_instruction *sub, int a, int b)
-{
-   if (!sub->Src[RC_PAIR_PRESUB_SRC].Used)
-      return false;
-
-   const unsigned num = rc_presubtract_src_reg_count(sub->Src[RC_PAIR_PRESUB_SRC].Index);
-   for (unsigned i = 0; i < num; i++) {
-      if (sub->Src[i].File == RC_FILE_TEMPORARY &&
-          ((int)sub->Src[i].Index == a || (int)sub->Src[i].Index == b))
-         return true;
-   }
-   return false;
-}
-
-/* Mirror rc_pair_schedule's presub_nop(): when the just-placed pair's
- * presubtract source reads a temporary the preceding pair wrote, that
- * preceding pair must carry the NOP bubble.  A missing bubble under the same
- * adjacency is exactly what the schedule-legality oracle rejects. */
+ * US_ALU_RGB_INST bit-31 hazard.  When the just-placed pair's presubtract
+ * source reads a temporary component the preceding pair wrote, that preceding
+ * pair must carry the NOP bubble.  rc_pair_schedule applies the same
+ * predicate, and a missing bubble under the same adjacency is exactly what
+ * the schedule-legality oracle rejects. */
 static void
 set_presub_nop(struct rc_instruction *emitted)
 {
-   struct rc_instruction *prev = emitted->Prev;
-   if (prev->Type != RC_INSTRUCTION_PAIR)
-      return;
-
-   const int prev_rgb = prev->U.P.RGB.WriteMask ? (int)prev->U.P.RGB.DestIndex : -1;
-   const int prev_alpha = prev->U.P.Alpha.WriteMask ? (int)prev->U.P.Alpha.DestIndex : -1;
-
-   if (presub_reads_index(&emitted->U.P.RGB, prev_rgb, prev_alpha) ||
-       presub_reads_index(&emitted->U.P.Alpha, prev_rgb, prev_alpha))
-      prev->U.P.Nop = 1;
+   if (rc_pair_reads_presub_from_prev(emitted))
+      emitted->Prev->U.P.Nop = 1;
 }
 
 /* DestIndex and Src[].Index are RC_REGISTER_INDEX_BITS-wide bitfields, so a

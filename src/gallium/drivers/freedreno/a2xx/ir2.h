@@ -46,6 +46,9 @@ struct ir2_shader_info {
    struct ir2_fetch_info fetch_info[64];
 };
 
+/* marks an inputs[] entry that no varying was assigned to */
+#define IR2_INPUT_SLOT_UNUSED 0xff
+
 struct ir2_frag_linkage {
    unsigned inputs_count;
    struct {
@@ -60,16 +63,14 @@ struct ir2_frag_linkage {
 struct ir2_shader_variant {
    struct ir2_shader_info info;
    struct ir2_frag_linkage f;
+   bool binning;
+   uint16_t tex_mag_switchover;
 };
 
 struct fd2_shader_stateobj;
-struct tgsi_token;
 
 void ir2_compile(struct fd2_shader_stateobj *so, unsigned variant,
                  struct fd2_shader_stateobj *fp);
-
-struct nir_shader *ir2_tgsi_to_nir(const struct tgsi_token *tokens,
-                                   struct pipe_screen *screen);
 
 const nir_shader_compiler_options *ir2_get_compiler_options(void);
 

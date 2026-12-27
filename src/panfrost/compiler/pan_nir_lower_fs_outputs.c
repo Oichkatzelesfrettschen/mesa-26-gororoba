@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "panfrost/model/pan_model.h"
 #include "pan_nir.h"
 #include "nir_builder.h"
 
@@ -88,7 +89,9 @@ gather_output_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
 }
 
 bool
-pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest)
+pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest, unsigned arch,
+                         const struct pan_model *model,
+                         unsigned fragcolor_nr_cbufs)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
 
@@ -146,8 +149,19 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest)
     * alpha value is only used for alpha-to-coverage, a stage which is
     * skipped for pure integer framebuffers, so the issue is moot.
     */
-   if (!skip_atest)
+   if (!skip_atest) {
       coverage = nir_atest_pan(b, coverage, alpha);
+
+      /* Mali-G77 has a hardware bug where it does not automatically demote
+       * threads, it instead needs to call DISCARD manually.  The bug has been
+       * fixed in G78
+       */
+      bool needs_manual_discard = arch == 9 &&
+         (model == NULL || PAN_PROD_ID_ARCH_MINOR(model->gpu_prod_id) < 2);
+      if (needs_manual_discard) {
+         nir_demote_if(b, nir_ieq_imm(b, nir_u2u16(b, coverage), 0));
+      }
+   }
 
    /* We discard depth/stencil writes if early fragment tests is forced. */
    if ((out.depth || out.stencil) && !shader->info.fs.early_fragment_tests) {
@@ -175,10 +189,20 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest)
       coverage = nir_zs_emit_pan(b, coverage, depth, stencil, .flags = flags);
    }
 
+   /* Clear the COLOR output bit if present */
+   if (out.color[0])
+      shader->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_COLOR);
+
    for (unsigned i = 0; i < 8; i++) {
       nir_variable **color = out.color[0] ? out.color : out.data[i];
       if (!color[0])
          continue;
+
+      /* Only broadcast gl_FragColor to the bound cbufs */
+      if (out.color[0] && i >= fragcolor_nr_cbufs)
+         break;
+
+      shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + i);
 
       nir_def *color0 = nir_load_var(b, color[0]);
       nir_alu_type color0_type =
@@ -193,6 +217,11 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest)
          nir_blend2_pan(b, coverage, desc, color0, color1,
                         .src_type = color0_type, .dest_type = color1_type,
                         .io_semantics.location = FRAG_RESULT_DATA0 + i);
+         /* gl_FragColor usually broadcasts to all render targets, but if we are
+          * using gl_SecondaryFragColorEXT we must only write to the first one.
+          */
+         if (out.color[0])
+            break;
       } else {
          nir_blend_pan(b, coverage, desc, color0, .src_type = color0_type,
                        .io_semantics.location = FRAG_RESULT_DATA0 + i);

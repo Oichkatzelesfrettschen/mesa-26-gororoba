@@ -26,8 +26,9 @@ struct r300_vertex_shader {
     /* List of the same shaders compiled with different states. */
     struct r300_vertex_shader_code *first;
 
-    /* SWTCL-specific. */
-    void *draw_vs;
+    /* The shader writes no color output, so the FACE variant can own the
+     * COLOR0/BCOLOR0 pair. */
+    bool can_emulate_frontface;
 
     /* R2VB producer admission memo, indexed by
      * [allow_computed_varying][position_space].  CLIP and WINDOW producers

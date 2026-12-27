@@ -174,6 +174,7 @@ struct shim_bo {
 /* Core support. */
 extern const int render_node_minor;
 bool drm_shim_inited(void);
+void drm_shim_init(void);
 bool drm_shim_fd_is_internal(int fd);
 bool drm_shim_fd_is_reserved(int fd);
 bool drm_shim_fd_reports_selected_device(int fd);

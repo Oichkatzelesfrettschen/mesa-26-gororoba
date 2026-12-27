@@ -19,6 +19,9 @@ struct r300_fragment_shader {
     /* Parent class */
     struct pipe_shader_state state;
 
+    /* Samplers used by 2D texture instructions. */
+    unsigned samplers_2d;
+
     /* Currently-bound fragment shader. */
     struct r300_fragment_shader_code* shader;
 
@@ -129,6 +132,15 @@ void r300_emit_fs_code_to_buffer(struct r300_context *r300,
 bool r300_pick_fragment_shader(struct r300_context *r300,
                                struct r300_fragment_shader* fs,
                                struct r300_fragment_program_external_state *state);
+struct r300_screen;
+
+/* Whether the Draw module supplies gl_FrontFacing as a vertex texcoord.  True on
+ * R3xx/R4xx SW-TCL parts unless R300_FRONTFACE_VIA_DRAW=0 closes the gate, which
+ * routes FACE through the COLOR0/BCOLOR0 vertex shader variant instead.  The
+ * fragment-program polarity, the vertex shader key, and the draw path all read
+ * this predicate, so the two FACE producers never run together. */
+bool r300_fs_face_via_draw(const struct r300_screen *screen);
+
 void r300_fragment_program_get_external_state(struct r300_context *r300,
                                               struct r300_fragment_program_external_state *state);
 

@@ -141,8 +141,11 @@ v3d_ioctl_mmap_bo(int fd, unsigned long request, void *arg)
         if (!bo)
                 return -ENOENT;
 
+        uint64_t mmap_offset;
         int ret =
-                drm_shim_bo_get_mmap_offset(shim_fd, bo, &map->offset);
+                drm_shim_bo_get_mmap_offset(shim_fd, bo, &mmap_offset);
+        if (!ret)
+                map->offset = mmap_offset;
 
         drm_shim_bo_put(bo);
 
@@ -181,6 +184,9 @@ v3d_ioctl_get_param(int fd, unsigned long request, void *arg)
                 return 0;
         case DRM_V3D_PARAM_CONTEXT_RESET_COUNTER:
                 gp->value = 0;
+                return 0;
+        case DRM_V3D_PARAM_SUPPORTS_TFU_CCOL:
+                gp->value = !strcmp(shim_gpu->name, "71");
                 return 0;
         default:
                 break;

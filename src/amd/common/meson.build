@@ -14,12 +14,14 @@ amd_register_files = [
   '../registers/gfx11.json',
   '../registers/gfx115.json',
   '../registers/gfx12.json',
+  '../registers/gfx13.json',
 
   # Manually written:
   '../registers/pkt3.json',
   '../registers/gfx10-rsrc.json',
   '../registers/gfx11-rsrc.json',
   '../registers/gfx12-rsrc.json',
+  '../registers/gfx13-rsrc.json',
   '../registers/registers-manually-defined.json',
 ]
 
@@ -30,12 +32,15 @@ amd_packet_files = [
 
   '../packets/cp_pm4_table_data_gfx12.json',
   '../packets/pm4_it_opcodes_gfx12.h',
+
+  '../packets/cp_pm4_table_data_gfx13.json',
+  '../packets/pm4_it_opcodes_gfx13.h',
 ]
 
 amd_packet_headers = []
 amd_ib_parsers = []
 
-foreach gen : ['gfx11', 'gfx12']
+foreach gen : ['gfx11', 'gfx12', 'gfx13']
   amd_packet_headers += custom_target(
     'amd_cp_packets_' + gen + '.h',
     input : ['../packets/parse_cp_pm4_table_data_json.py', amd_packet_files],
@@ -85,7 +90,7 @@ gfx10_format_table_c = custom_target(
   'gfx10_format_table.c',
   input : files(
     'gfx10_format_table.py',
-    '../../util/format/u_format.yaml', '../registers/gfx10-rsrc.json', '../registers/gfx11-rsrc.json'
+    '../../util/format/u_format.yaml', '../registers/gfx10-rsrc.json', '../registers/gfx11-rsrc.json', '../registers/gfx13-rsrc.json'
   ),
   output : 'gfx10_format_table.c',
   command : [prog_python, '@INPUT@'],
@@ -94,6 +99,8 @@ gfx10_format_table_c = custom_target(
 )
 
 amd_common_files = files(
+  'ac_barrier.c',
+  'ac_barrier.h',
   'ac_binary.c',
   'ac_binary.h',
   'ac_cmdbuf.c',
@@ -133,6 +140,8 @@ amd_common_files = files(
   'ac_sqtt.h',
   'ac_rgp.c',
   'ac_rgp.h',
+  'ac_rdf.c',
+  'ac_rdf.h',
   'ac_msgpack.c',
   'ac_msgpack.h',
   'amd_family.c',
@@ -169,6 +178,7 @@ if with_gfx_compute
     'nir/ac_nir_create_gs_copy_shader.c',
     'nir/ac_nir_fixup_smem_loads_null_prt.c',
     'nir/ac_nir_lower_esgs_io_to_mem.c',
+    'nir/ac_nir_lower_fs_input_loads.c',
     'nir/ac_nir_lower_global_access.c',
     'nir/ac_nir_lower_image_opcodes_cdna.c',
     'nir/ac_nir_lower_image_tex.c',
@@ -236,13 +246,45 @@ libamd_common = static_library(
     inc_include, inc_src, inc_amd, inc_virtio_gpu,
   ],
   dependencies : [dep_llvm.partial_dependency(compile_args: true, includes: true)] + [
-    dep_thread, dep_elf, dep_libdrm_amdgpu, dep_valgrind,
+    dep_thread, dep_elf, dep_libdrm_amdgpu, dep_valgrind, dep_zstd,
     idep_mesautil, idep_nir_headers, idep_nir, idep_amd_generated_headers
   ],
   link_with: [ link_with ],
   gnu_symbol_visibility : 'hidden',
   c_args : c_args
 )
+
+# Radeon Developer Panel (RDP) support
+if with_amd_rdp
+  libamd_common_rdp = static_library(
+    'amd_common_rdp',
+    files(
+      # DevDriver wrapper for RDP/RGP integration
+      'ac_devdriver.cpp',
+      'ac_devdriver.h',
+      # UberTrace service for modern RPC-based tracing
+      'ac_ubertrace_service.cpp',
+      'ac_ubertrace_service.h',
+      # RDF chunk definitions
+      'ac_rdf_rgp_chunks.h',
+      # RDF RGP trace writer
+      'ac_rdf_rgp_writer.c',
+      'ac_rdf_rgp_writer.h',
+    ),
+    include_directories : [
+      inc_include, inc_src
+    ],
+    dependencies : [dep_thread, idep_mesautil, idep_amd_generated_headers, dep_devdriver,
+      idep_parson
+    ],
+    link_with: [libamd_common],
+    cpp_args : cpp.get_supported_arguments(['-fno-rtti']),
+    gnu_symbol_visibility : 'hidden',
+    build_by_default : false
+  )
+else
+  libamd_common_rdp = []
+endif
 
 executable(
   'ac_ib_parser',

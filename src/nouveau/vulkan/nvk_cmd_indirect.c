@@ -9,6 +9,7 @@
 #include "nvk_mme.h"
 #include "nvk_physical_device.h"
 #include "nvk_shader.h"
+#include "nvk_shader_internal.h"
 
 #include "nir_builder.h"
 #include "vk_pipeline.h"
@@ -68,14 +69,6 @@ struct process_cmd_in {
     nir_def *root_addr;
 };
 
-static nir_def *
-load_struct_var(nir_builder *b, nir_variable *var, uint32_t field)
-{
-   nir_deref_instr *deref =
-      nir_build_deref_struct(b, nir_build_deref_var(b, var), field);
-   return nir_load_deref(b, deref);
-}
-
 static struct process_cmd_in
 load_process_cmd_in(nir_builder *b)
 {
@@ -95,16 +88,16 @@ load_process_cmd_in(nir_builder *b)
                           false /* row_major */, "push");
    nir_variable *push = nir_variable_create(b->shader, nir_var_mem_push_const,
                                             push_iface_type, "push");
-
+   nir_deref_instr *push_deref = nir_build_deref_var(b, push);
    return (struct process_cmd_in) {
-      .in_addr       = load_struct_var(b, push, 0),
-      .out_addr      = load_struct_var(b, push, 1),
-      .qmd_pool_addr = load_struct_var(b, push, 2),
-      .count_addr    = load_struct_var(b, push, 3),
-      .max_seq_count = load_struct_var(b, push, 4),
-      .ies_stride    = load_struct_var(b, push, 5),
-      .ies_addr      = load_struct_var(b, push, 6),
-      .root_addr     = load_struct_var(b, push, 7),
+      .in_addr       = nir_load_struct_field(b, push_deref, 0),
+      .out_addr      = nir_load_struct_field(b, push_deref, 1),
+      .qmd_pool_addr = nir_load_struct_field(b, push_deref, 2),
+      .count_addr    = nir_load_struct_field(b, push_deref, 3),
+      .max_seq_count = nir_load_struct_field(b, push_deref, 4),
+      .ies_stride    = nir_load_struct_field(b, push_deref, 5),
+      .ies_addr      = nir_load_struct_field(b, push_deref, 6),
+      .root_addr     = nir_load_struct_field(b, push_deref, 7),
    };
 }
 
@@ -429,17 +422,15 @@ build_process_cs_cmd_seq(nir_builder *b, struct nvk_nir_push *p,
             nir_def *local_size =
                nir_imul(b, nir_imul(b, local_x, local_y), local_z);
 
-            nir_def *invoc = nir_imul_2x32_64(b, disp_size_x, disp_size_y);
-            invoc = nir_imul(b, invoc, nir_u2u64(b, disp_size_z));
-            invoc = nir_imul(b, invoc, nir_u2u64(b, local_size));
-
             /* Now emit commands */
             if (pdev->info.cls_compute >= AMPERE_COMPUTE_B)
-               nvk_nir_P_1INC(b, p, NVC7C0, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS), 2);
+               nvk_nir_P_1INC(b, p, NVC7C0, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS), 4);
             else
-               nvk_nir_P_1INC(b, p, NV9097, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS), 2);
-            nvk_nir_push_dw(b, p, nir_unpack_64_2x32_split_y(b, invoc));
-            nvk_nir_push_dw(b, p, nir_unpack_64_2x32_split_x(b, invoc));
+               nvk_nir_P_1INC(b, p, NV9097, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS), 4);
+            nvk_nir_push_dw(b, p, disp_size_x);
+            nvk_nir_push_dw(b, p, disp_size_y);
+            nvk_nir_push_dw(b, p, disp_size_z);
+            nvk_nir_push_dw(b, p, local_size);
 
             nvk_nir_P_1INC(b, p, NVA0C0, SEND_PCAS_A, 1);
             nvk_nir_push_dw(b, p, nir_u2u32(b, nir_ushr_imm(b, qmd_addr, 8)));
@@ -1113,6 +1104,18 @@ static void
 nvk_cmd_flush_process_state(struct nvk_cmd_buffer *cmd,
                             const VkGeneratedCommandsInfoEXT *info)
 {
+   if (info->shaderStages & VK_SHADER_STAGE_COMPUTE_BIT) {
+      assert(info->shaderStages == VK_SHADER_STAGE_COMPUTE_BIT);
+      nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+      nvk_cmd_flush_sampler_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+   } else if (info->shaderStages & NVK_SHADER_STAGE_GRAPHICS_BITS) {
+      assert(!(info->shaderStages & ~NVK_SHADER_STAGE_GRAPHICS_BITS));
+      nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      nvk_cmd_flush_sampler_heap(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   } else {
+      UNREACHABLE("Unknown shader stage");
+   }
+
    struct nvk_descriptor_state *desc =
       nvk_get_descriptor_state_for_stages(cmd, info->shaderStages);
    nvk_cmd_buffer_flush_push_descriptors(cmd, desc);
@@ -1161,10 +1164,15 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
 
    if (layout->stages & VK_SHADER_STAGE_COMPUTE_BIT) {
       assert(info->shaderStages == VK_SHADER_STAGE_COMPUTE_BIT);
+
+      nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+      nvk_cmd_flush_sampler_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
       nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.cs.descriptors);
    } else if (layout->stages & NVK_SHADER_STAGE_GRAPHICS_BITS) {
       assert(!(layout->stages & ~NVK_SHADER_STAGE_GRAPHICS_BITS));
 
+      nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      nvk_cmd_flush_sampler_heap(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
       nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.gfx.descriptors);
       nvk_cmd_flush_gfx_dynamic_state(cmd);
 
@@ -1266,51 +1274,15 @@ build_copy_indierct_shader(void)
                           false /* row_major */, "push");
    nir_variable *push = nir_variable_create(b->shader, nir_var_mem_push_const,
                                             push_iface_type, "push");
-
+   nir_deref_instr *push_deref = nir_build_deref_var(b, push);
    b->shader->info.workgroup_size[0] = 32;
 
-   nvk_copy_indirect(b, load_struct_var(b, push, 0),
-                     load_struct_var(b, push, 1),
-                     load_struct_var(b, push, 2),
-                     load_struct_var(b, push, 3));
+   nvk_copy_indirect(b, nir_load_struct_field(b, push_deref, 0),
+                     nir_load_struct_field(b, push_deref, 1),
+                     nir_load_struct_field(b, push_deref, 2),
+                     nir_load_struct_field(b, push_deref, 3));
 
    return build.shader;
-}
-
-static struct nvk_shader *
-atomic_set_or_destroy_shader(struct nvk_device *dev,
-                             struct nvk_shader **shader_ptr,
-                             struct nvk_shader *shader,
-                             const VkAllocationCallbacks *alloc)
-{
-   struct nvk_shader *old_shader = p_atomic_cmpxchg(shader_ptr, NULL, shader);
-   if (old_shader == NULL) {
-      return shader;
-   } else {
-      vk_shader_destroy(&dev->vk, &shader->vk, alloc);
-      return old_shader;
-   }
-}
-
-static VkResult
-get_copy_indirect_shader(struct nvk_device *dev,
-                        struct nvk_shader **shader_out)
-{
-   struct nvk_shader *shader = p_atomic_read(&dev->copy_indirect);
-   if (shader != NULL) {
-      *shader_out = shader;
-      return VK_SUCCESS;
-   }
-
-   nir_shader *nir = build_copy_indierct_shader();
-   VkResult result = nvk_compile_nir_shader(dev, nir, &dev->vk.alloc, &shader);
-   if (result != VK_SUCCESS)
-      return result;
-
-   *shader_out = atomic_set_or_destroy_shader(dev, &dev->copy_indirect,
-                                              shader, &dev->vk.alloc);
-
-   return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1326,7 +1298,8 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
       return;
 
    struct nvk_shader *shader;
-   result = get_copy_indirect_shader(dev, &shader);
+   result = nvk_get_internal_shader(dev, &dev->copy_indirect,
+                                    build_copy_indierct_shader, &shader);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;

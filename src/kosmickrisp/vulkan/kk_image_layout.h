@@ -20,6 +20,7 @@
 #define KK_MAX_MIP_LEVELS 16
 
 struct kk_device;
+struct kk_physical_device;
 struct VkImageCreateInfo;
 enum pipe_swizzle;
 
@@ -137,7 +138,7 @@ struct kk_view_layout {
    /** Number of miplevels. 1 if no mipmapping is used. */
    uint8_t num_levels;
 
-   uint16_t min_lod_clamp;
+   float min_lod_clamp;
 };
 
 static inline bool
@@ -210,7 +211,8 @@ kk_get_level_size_B(const struct kk_image_layout *layout, unsigned level)
    return layout->level_offsets_B[level + 1] - layout->level_offsets_B[level];
 }
 
-bool kk_image_layout_can_optimize(VkImageUsageFlags usage, VkImageTiling tiling,
+bool kk_image_layout_can_optimize(const struct kk_physical_device *pdev,
+                                  VkImageUsageFlags usage, VkImageTiling tiling,
                                   VkImageCreateFlags flags,
                                   enum pipe_format format);
 

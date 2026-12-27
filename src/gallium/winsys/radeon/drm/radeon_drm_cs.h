@@ -8,6 +8,7 @@
 #define RADEON_DRM_CS_H
 
 #include "radeon_drm_bo.h"
+#include "util/u_memory.h"
 
 struct radeon_ctx {
    struct radeon_drm_winsys *ws;
@@ -29,7 +30,7 @@ struct radeon_bo_item {
 struct radeon_drm_cs;
 
 struct radeon_cs_context {
-   uint32_t                    buf[16 * 1024];
+   alignas(MESA_CACHE_LINE_SIZE) uint32_t buf[16 * 1024];
 
    /* Owning cmdbuf, set once at init.  The async submit job is handed this
     * context directly, so the worker reaches the cmdbuf through here rather

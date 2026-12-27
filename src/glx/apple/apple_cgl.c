@@ -1,39 +1,17 @@
 /*
- Copyright (c) 2008 Apple Inc.
- 
- Permission is hereby granted, free of charge, to any person
- obtaining a copy of this software and associated documentation files
- (the "Software"), to deal in the Software without restriction,
- including without limitation the rights to use, copy, modify, merge,
- publish, distribute, sublicense, and/or sell copies of the Software,
- and to permit persons to whom the Software is furnished to do so,
- subject to the following conditions:
- 
- The above copyright notice and this permission notice shall be
- included in all copies or substantial portions of the Software.
- 
- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
- HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
- WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
- DEALINGS IN THE SOFTWARE.
- 
- Except as contained in this notice, the name(s) of the above
- copyright holders shall not be used in advertising or otherwise to
- promote the sale, use or other dealings in this Software without
- prior written authorization.
-*/
+ * Copyright (c) 2008 Apple Inc.
+ * SPDX-License-Identifier: MIT
+ */
 
+#include <dlfcn.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <dlfcn.h>
 
 #include "apple_cgl.h"
 #include "apple_glx.h"
+#include "apple_os_workarounds.h"
 #include "util/os_misc.h"
 
 #ifndef OPENGL_FRAMEWORK_PATH
@@ -44,7 +22,58 @@ static void *dl_handle = NULL;
 
 struct apple_cgl_api apple_cgl;
 
-static bool initialized = false;
+/* Unwrapped OpenGL.framework entry points called by the workaround wrappers below. */
+static struct apple_cgl_api real_cgl;
+
+static CGLError
+workaround_clear_drawable(CGLContextObj ctx)
+{
+   CGLError error;
+
+   apple_os_workarounds_cgl_drawable_lock();
+   error = real_cgl.clear_drawable(ctx);
+   apple_os_workarounds_cgl_drawable_unlock();
+
+   return error;
+}
+
+static CGLError
+workaround_destroy_context(CGLContextObj ctx)
+{
+   CGLError error;
+
+   apple_os_workarounds_cgl_drawable_lock();
+   error = real_cgl.destroy_context(ctx);
+   apple_os_workarounds_cgl_drawable_unlock();
+
+   return error;
+}
+
+static CGLError
+workaround_set_off_screen(CGLContextObj ctx, GLsizei width, GLsizei height,
+                          GLint rowbytes, void *baseaddr)
+{
+   CGLError error;
+
+   apple_os_workarounds_cgl_drawable_lock();
+   error = real_cgl.set_off_screen(ctx, width, height, rowbytes, baseaddr);
+   apple_os_workarounds_cgl_drawable_unlock();
+
+   return error;
+}
+
+static CGLError
+workaround_set_pbuffer(CGLContextObj ctx, CGLPBufferObj pbuffer, GLenum face,
+                       GLint level, GLint screen)
+{
+   CGLError error;
+
+   apple_os_workarounds_cgl_drawable_lock();
+   error = real_cgl.set_pbuffer(ctx, pbuffer, face, level, screen);
+   apple_os_workarounds_cgl_drawable_unlock();
+
+   return error;
+}
 
 static void *
 sym(void *h, const char *name)
@@ -61,14 +90,11 @@ sym(void *h, const char *name)
    return s;
 }
 
-void
-apple_cgl_init(void)
+static void
+cgl_init_once(void)
 {
    void *h;
    const char *opengl_framework_path;
-
-   if (initialized)
-      return;
 
    opengl_framework_path = os_get_option("OPENGL_FRAMEWORK_PATH");
    if (!opengl_framework_path) {
@@ -110,6 +136,9 @@ apple_cgl_init(void)
    apple_cgl.get_current_context = sym(h, "CGLGetCurrentContext");
    apple_cgl.error_string = sym(h, "CGLErrorString");
 
+   apple_cgl.set_parameter = sym(h, "CGLSetParameter");
+   apple_cgl.get_parameter = sym(h, "CGLGetParameter");
+
    apple_cgl.set_off_screen = sym(h, "CGLSetOffScreen");
 
    apple_cgl.copy_context = sym(h, "CGLCopyContext");
@@ -118,7 +147,21 @@ apple_cgl_init(void)
    apple_cgl.destroy_pbuffer = sym(h, "CGLDestroyPBuffer");
    apple_cgl.set_pbuffer = sym(h, "CGLSetPBuffer");
 
-   initialized = true;
+   if (apple_os_workarounds_enabled()) {
+      real_cgl = apple_cgl;
+      apple_cgl.clear_drawable = workaround_clear_drawable;
+      apple_cgl.destroy_context = workaround_destroy_context;
+      apple_cgl.set_off_screen = workaround_set_off_screen;
+      apple_cgl.set_pbuffer = workaround_set_pbuffer;
+   }
+}
+
+void
+apple_cgl_init(void)
+{
+   static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+   pthread_once(&once, cgl_init_once);
 }
 
 void *

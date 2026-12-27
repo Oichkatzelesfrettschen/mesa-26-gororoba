@@ -216,10 +216,7 @@ cs_program_emit_regs(fd_cs &cs, struct kernel *kernel)
          .threadsize = thrsz,
       ));
    } else {
-      unsigned tile_height = (local_size[1] % 8 == 0)   ? 3
-                             : (local_size[1] % 4 == 0) ? 5
-                             : (local_size[1] % 2 == 0) ? 9
-                                                        : 17;
+      unsigned tile_height = ir3_cs_wg_tile_height(local_size[1], true);
 
       crb.add(SP_CS_WGE_CNTL(CHIP,
          .linearlocalidregid = INVALID_REG,
@@ -262,9 +259,13 @@ cs_program_emit_regs(fd_cs &cs, struct kernel *kernel)
       uint32_t per_fiber_size = v->pvtmem_size;
       uint32_t per_sp_size =
          align(per_fiber_size * a6xx_backend->info->fibers_per_sp, 1 << 12);
+      if (v->pvtmem_per_wave &&
+          FD_QUIRK(a6xx_backend->info, QCTDD10982019_double_pvtmem_size))
+         per_sp_size *= 2;
       uint32_t total_size = per_sp_size * a6xx_backend->info->num_sp_cores;
 
       struct fd_bo *pvtmem = fd_bo_new(a6xx_backend->dev, total_size, 0, "pvtmem");
+      crb.attach_bo(pvtmem);
       crb.add(A6XX_SP_CS_PVT_MEM_PARAM(.memsizeperitem = per_fiber_size));
       crb.add(A6XX_SP_CS_PVT_MEM_BASE(pvtmem));
       crb.add(A6XX_SP_CS_PVT_MEM_SIZE(
@@ -544,6 +545,12 @@ a6xx_emit_grid(struct kernel *kernel, uint32_t grid[3],
 
    cs.attach_bo(a6xx_backend->control_mem);
 
+   if (CHIP >= A7XX) {
+      fd_pkt7(cs, CP_THREAD_CONTROL, 1)
+         .add(CP_THREAD_CONTROL_0(.thread = CP_SET_THREAD_BR,
+                                  .concurrent_bin_disable = true, ));
+   }
+
    cs_restore_emit<CHIP>(cs, a6xx_backend);
    cs_program_emit<CHIP>(cs, kernel);
    cs_const_emit<CHIP>(cs, kernel, grid);
@@ -606,6 +613,7 @@ a6xx_emit_grid(struct kernel *kernel, uint32_t grid[3],
       a6xx_backend->query_mem = fd_bo_new(
          a6xx_backend->dev,
          a6xx_backend->num_perfcntrs * sizeof(struct fd6_query_sample), 0, "query");
+      cs.attach_bo(a6xx_backend->query_mem);
 
       /* configure the performance counters to count the requested
        * countables:
@@ -626,7 +634,7 @@ a6xx_emit_grid(struct kernel *kernel, uint32_t grid[3],
          const struct perfcntr *counter = &a6xx_backend->perfcntrs[i];
 
          fd_pkt7(cs, CP_REG_TO_MEM, 3)
-            .add(CP_REG_TO_MEM_0(.reg = counter->counter_reg_lo, ._64b = true))
+            .add(CP_REG_TO_MEM_0(.reg = counter->counter_reg_lo, .is_64b = true))
             .add(A5XX_CP_REG_TO_MEM_DEST(query_sample_idx(a6xx_backend, i, start)));
       }
    }
@@ -645,9 +653,11 @@ a6xx_emit_grid(struct kernel *kernel, uint32_t grid[3],
          const struct perfcntr *counter = &a6xx_backend->perfcntrs[i];
 
          fd_pkt7(cs, CP_REG_TO_MEM, 3)
-            .add(CP_REG_TO_MEM_0(.reg = counter->counter_reg_lo, ._64b = true))
+            .add(CP_REG_TO_MEM_0(.reg = counter->counter_reg_lo, .is_64b = true))
             .add(A5XX_CP_REG_TO_MEM_DEST(query_sample_idx(a6xx_backend, i, stop)));
       }
+
+      fd_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
 
       /* and compute the result: */
       for (unsigned i = 0; i < a6xx_backend->num_perfcntrs; i++) {

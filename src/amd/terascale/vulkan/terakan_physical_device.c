@@ -1524,9 +1524,6 @@ terakan_physical_device_init(
       .lower_ifind_msb = true,
       .lower_ufind_msb = true,
 
-      .lower_uadd_carry = true,
-      .lower_usub_borrow = true,
-
       .lower_fisnormal = true,
 
       .lower_isign = true,
@@ -1564,8 +1561,6 @@ terakan_physical_device_init(
       .lower_uadd_sat = true,
       .lower_usub_sat = true,
       .lower_iadd_sat = true,
-
-      .lower_mul_32x16 = true,
 
       .vectorize_tess_levels = true,
 

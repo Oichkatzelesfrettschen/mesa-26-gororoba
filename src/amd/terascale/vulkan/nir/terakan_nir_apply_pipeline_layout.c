@@ -27,8 +27,8 @@
  * Resolves abstract Vulkan bindings to physical hardware indices.
  * Does NOT emit load/store instructions.
  *
- * Phase 0 mechanical file split of the former monolith
- * terakan_nir_lower_bindings.c.  See TERAKAN_SHADER_ABI_CONTRACT.md.
+ * terakan_nir_lower_abi.c emits the accesses that use these indices.  See
+ * TERAKAN_SHADER_ABI_CONTRACT.md.
  */
 
 #include "terakan_nir_lower_bindings_internal.h"
@@ -490,6 +490,12 @@ terakan_nir_gather_robustness_metadata_needed_instr(
           !(nir_intrinsic_access(intrin) & ACCESS_NON_WRITEABLE)) {
          src = intrin->src[0];
          expected_type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+      }
+      break;
+   case nir_intrinsic_image_deref_size:
+      if (nir_intrinsic_image_dim(intrin) == GLSL_SAMPLER_DIM_BUF) {
+         src = intrin->src[0];
+         expected_type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
       }
       break;
    case nir_intrinsic_image_deref_store:

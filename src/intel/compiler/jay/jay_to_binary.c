@@ -62,178 +62,274 @@ struct jay_codegen {
    /* struct intel_shader_reloc */
    struct util_dynarray relocs;
 
-   /* Index of the final HALT instruction, or -1 if none has been emitted yet. */
-   int final_halt_offset;
+   /* Index of the EOT to terminate the thread early. */
+   int halt_target_offset;
 };
 
-static inline gen_operand
-to_gen_operand(
-   jay_function *f, const jay_inst *I, signed idx, unsigned simd_offs, bool hi)
+static inline void
+to_gen_reg_nr(jay_shader *s,
+              const jay_inst *I,
+              signed idx,
+              unsigned *restrict nr,
+              unsigned *restrict offset_B,
+              unsigned *restrict stride_B)
 {
-   const struct intel_device_info *devinfo = f->shader->devinfo;
+   unsigned grf_size_B = jay_grf_size_B(s);
    bool is_dest = idx < 0;
    enum jay_type type = is_dest ? I->type : jay_src_type(I, idx);
    jay_def d = is_dest ? I->dst : I->src[idx];
-   hi |= d.hi;
 
-   gen_operand R;
-   unsigned reg = d.reg, count = jay_num_values(d);
-   unsigned offset_B = 0, grf = 0;
-   assert(!hi || d.file == GPR || d.file == FLAG);
+   struct jay_register_block block = { .stride = JAY_STRIDE_4 /* default */ };
+   unsigned reg_w = d.reg, simd_offs = I->simd_offs;
 
-   if (count && (d.file == GPR || d.file == UGPR)) {
-      struct jay_register_block block =
-         jay_lookup_block(&f->shader->partition, d.reg, d.file);
+   *nr = 0;
+   *offset_B = 0;
 
-      grf = block.start_grf;
-      reg -= block.start_gpr;
-
-      assert(reg + count <= block.len_gpr && "must not cross partitions");
+   if (!jay_is_null(d) && (d.file == GPR || d.file == UGPR)) {
+      block = jay_lookup_block(&s->partition, reg_w, d.file);
+      *nr = block.start_grf;
+      reg_w -= block.start_gpr;
+      assert(reg_w + jay_num_regs(d) <= block.len_gpr &&
+             "must not cross partitions");
    }
 
-   if (jay_is_imm(d)) {
-      /* Immediates have size restrictions but can zero extend */
-      if (jay_type_size_bits(type) == 64) {
-         type = jay_type_resize(type, 32);
-      } else if (jay_num_isa_srcs(I) == 3) {
-         assert(jay_as_uint(d) <= UINT16_MAX);
-         type = JAY_TYPE_U16;
-      }
+   *stride_B = jay_stride_to_bits(block.stride) / 8;
 
-      R = gen_imm_ud(jay_as_uint(d));
-   } else if (jay_is_null(d)) {
-      R = gen_null();
-   } else if (d.file == UGPR || d.file == UACCUM) {
-      grf += (reg / jay_ugpr_per_grf(f->shader));
-      offset_B = (reg % jay_ugpr_per_grf(f->shader)) * 4;
-
-      if (d.file == UGPR) {
-         R = gen_grf(grf, 0);
-      } else {
-         R = gen_accumulator(grf);
-      }
-      R = gen_retype(gen_restride(R, 0, 1, 0), GEN_TYPE_UD);
-
-      /* Handle 3-src restrictions and vectorized uniform code. */
-      if (is_dest || jay_num_values(d) >= 4) {
-         R = gen_restride(R, 8, 8, 1);
-      }
-
-      /* Some operations have special restrictions on the destination stride,
-       * but if we write a single UGPR the stride is ignored..  Specify
-       * whatever stride is needed to satisfy the rules.
+   if (!is_dest && jay_opcode_infos[I->op].split_src) {
+      /* These opcodes supply one source per split instruction, so set the
+       * implicit offset to zero because each source has already been offset
+       * by the required amount.
        */
-      if (is_dest && I->num_srcs > 0) {
-         /* BSpec 56640 "Special Restrictions" says:
-          *
-          *    "Conversion between HF and Integer must be DWord-aligned
-          *     and strided by a DWord on the destination."
-          */
-         enum jay_type src0_type = jay_src_type(I, 0);
-         if ((I->type == JAY_TYPE_F16 && !jay_type_is_any_float(src0_type)) ||
-             (src0_type == JAY_TYPE_F16 && !jay_type_is_any_float(I->type))) {
-            assert(jay_num_values(d) == 1 && "must not vectorize HF<->Int");
-            R = gen_restride(R, 8, 2, 4);
-         }
+      simd_offs = 0;
+   } else if (I->op == JAY_OPCODE_QUAD_SWAP || I->op == JAY_OPCODE_INTERLEAVE) {
+      simd_offs = 0;
+   }
 
-         /* Packed floats have restrictions on mixed sizes.  Use <2>. */
-         if (I->type == JAY_TYPE_F16 && jay_type_size_bits(src0_type) != 16) {
-            assert(jay_num_values(d) == 1 && "must not vectorize mixed float");
-            R = gen_restride(R, 4, 2, 2);
-         }
-
-         /* bf16 destination has stride restrictions */
-         if (I->type == JAY_TYPE_BF16 && jay_num_values(d) == 1) {
-            R = gen_restride(R, 4, 2, 2);
-         }
+   if (d.file == UGPR || (d.file == ACCUM && I->uniform)) {
+      if (d.file == UGPR) {
+         *nr += (reg_w / (2 * jay_ugpr_per_grf(s)));
+         *offset_B = (reg_w % (2 * jay_ugpr_per_grf(s))) * 2;
+      } else {
+         *nr = reg_w * jay_grf_per_gpr(s) / 2;
       }
-   } else if (d.file == GPR || d.file == ACCUM) {
-      enum jay_stride def_stride =
-         d.file == GPR ? jay_def_stride(f->shader, d) : JAY_STRIDE_4;
-      uint32_t type_bits = jay_type_size_bits(type);
-      unsigned stride_bits = jay_stride_to_bits(def_stride);
-      unsigned simd_width = jay_simd_width_physical(f->shader, I);
 
-      if (def_stride == JAY_STRIDE_2) {
+      bool vectorized = jay_num_regs(d) * 2 > MAX2(jay_type_size_B(type), 2);
+
+      /* Handle SIMD split of vectorized uniform code. The mov case comes up
+       * from the SEL_ACTIVE lowering for 64-bit code, CVT with lane IDs.
+       */
+      if (vectorized &&
+          (I->uniform || I->op == JAY_OPCODE_MOV || I->op == JAY_OPCODE_CVT)) {
+         unsigned simd_width = jay_simd_width_physical(s, I);
+
+         *offset_B += simd_offs * simd_width * jay_type_size_B(type);
+      }
+
+      /* Normalize */
+      *nr += *offset_B / grf_size_B;
+      *offset_B %= grf_size_B;
+   } else if (d.file == GPR || d.file == ACCUM) {
+      unsigned simd_width_instr = jay_simd_width_physical(s, I);
+      unsigned simd_width_block = s->dispatch_width >> block.split;
+
+      assert(!(block.split && block.stride == JAY_STRIDE_2) &&
+             "todo: handle this case");
+      assert(simd_width_block >= simd_width_instr);
+
+      unsigned subblock_grf =
+         jay_grf_per_gpr_at_width(s, simd_width_block);
+
+      if (block.stride == JAY_STRIDE_2) {
          /* Select between lo/hi halves of the GPR */
-         grf += reg * jay_grf_per_gpr(f->shader);
-         offset_B = hi ? 2 * f->shader->dispatch_width : 0;
+         *nr += (reg_w / 2) * jay_grf_per_gpr(s);
+         *offset_B = (reg_w & 1) * 2 * s->dispatch_width;
       } else {
          /* Treat low bits as an offset in 2-byte words into the GRF */
-         unsigned r = (reg * 2) + hi;
-         unsigned mask = BITFIELD_MASK(stride_bits / 32);
-         grf += ((r & ~mask) / 2) * jay_grf_per_gpr(f->shader);
-         offset_B = (r & mask) * 2;
+         unsigned mask = BITFIELD_MASK(*stride_B / 4);
+         *nr += ((reg_w & ~mask) / 2) * subblock_grf;
+         *offset_B = (reg_w & mask) * 2;
       }
 
-      if (d.file == GPR) {
-         R = gen_restride(gen_grf(grf, 0), 8, 8, 1);
-      } else {
-         R = gen_restride(gen_accumulator(grf / 2), 8, 8, 1);
-      }
-
-      R = gen_byte_offset(devinfo, R, simd_offs * simd_width * stride_bits / 8);
-
-      if (stride_bits == (type_bits * 4)) {
-         R = gen_restride(R, 8, 2, 4);
-      } else if (stride_bits == (type_bits * 2)) {
-         R = gen_restride(R, 4, 2, 2);
-      } else {
-         assert(stride_bits == type_bits);
-      }
-
-      /* Broadcast is equivalent to <8, 8, 1> for SIMD1 instructions. Use that
-       * instead due to regioning restrictions.
+      /* SIMD split multiplication always uses acc0, so skip the usual SIMD
+       * offsetting for this case. Other accumulators use the zero-initialized
+       * (split = 0) default block per the data model.
        */
-      if (simd_width == 1) {
-         R = gen_restride(R, 0, 1, 0);
+      if (I->op == JAY_OPCODE_MUL_32_PART && d.file == ACCUM) {
+         simd_offs = 0;
       }
-   } else if (jay_is_flag(d)) {
+
+      unsigned simd_offs_lanes = simd_offs * simd_width_instr;
+      if (I->op == JAY_OPCODE_BROADCAST_IMM && idx == 0) {
+         simd_offs_lanes = jay_broadcast_imm_lane(I);
+      }
+
+      unsigned offs_in_subblock_lanes = simd_offs_lanes % simd_width_block;
+      unsigned subblock_idx = simd_offs_lanes / simd_width_block;
+
+      unsigned subblock_B = (block.len_gpr / 2) * subblock_grf * grf_size_B;
+      unsigned subblock_offs_B = subblock_idx * subblock_B;
+      unsigned local_offs_B = offs_in_subblock_lanes * *stride_B;
+
+      *offset_B += subblock_offs_B + local_offs_B;
+
+      /* Normalize */
+      *nr += *offset_B / grf_size_B;
+      *offset_B %= grf_size_B;
+   } else if (d.file == FLAG) {
       /* Explicit flags act like UGPRs. As sources they broadcast to all lanes,
        * so we may ignore the SIMD offset. As destinations, they are written by
        * SIMD1 instructions and are never SIMD split.
        */
       assert(simd_offs == 0 || idx >= 0);
-      unsigned offs_B =
-         (d.reg * (f->shader->dispatch_width / 8)) + (hi ? 2 : 0);
-      R = gen_flag(offs_B / 2);
+      *nr = GEN_ARF_FLAG + d.reg / 2;
+      *offset_B = (d.reg % 2) * 2;
+   } else if (d.file == GATHER) {
+      *nr = GEN_ARF_SCALAR;
+      *offset_B = d.reg * 2;
    } else if (d.file == J_ADDRESS) {
-      R = gen_address(d.reg);
+      *nr = GEN_ARF_ADDRESS;
+      *offset_B = d.reg * 2;
    } else if (d.file == J_ARF) {
-      R = gen_arf(jay_base_index(d), 0);
+      *nr = jay_base_index(d);
+      *offset_B = d.reg * 4;
    } else {
       UNREACHABLE("unexpected file");
+   }
+}
+
+static inline gen_operand
+to_gen_operand(jay_shader *s, const jay_inst *I, signed idx)
+{
+   const struct intel_device_info *devinfo = s->devinfo;
+   bool is_dest = idx < 0;
+   enum jay_type type = is_dest ? I->type : jay_src_type(I, idx);
+   jay_def d = is_dest ? I->dst : I->src[idx];
+   gen_operand R;
+
+   if (jay_is_null(d)) {
+      R = gen_null();
+   } else if (jay_is_imm(d)) {
+      uint32_t imm = jay_as_uint(d);
+
+      /* Immediates have size restrictions but can sign/zero extend */
+      if (jay_type_size_bits(type) == 64) {
+         type = jay_type_resize(type, 32);
+      } else if (jay_num_isa_srcs(I) == 3) {
+         /* First apply sign-extend so we get the logical 32-bit immediate */
+         if (jay_base_type(type) == JAY_TYPE_S) {
+            imm = util_sign_extend(imm, jay_type_size_bits(type));
+         }
+
+         if (jay_type_is_any_float(type)) {
+            /* Float types need to match */
+            assert(imm <= UINT16_MAX && type == JAY_TYPE_F16);
+         } else if (jay_base_type(type) == JAY_TYPE_S &&
+                    (int16_t) imm == (int32_t) imm) {
+            /* Sign-extend 16-bit */
+            type = JAY_TYPE_S16;
+         } else {
+            /* Zero-extend 16-bit */
+            assert(imm <= UINT16_MAX);
+            type = JAY_TYPE_U16;
+         }
+      }
+
+      R = gen_imm_ud(imm);
+   } else {
+      unsigned nr, offset_B, stride_B;
+      to_gen_reg_nr(s, I, idx, &nr, &offset_B, &stride_B);
+
+      if (d.file == UGPR || (d.file == ACCUM && I->uniform)) {
+         R = d.file == UGPR ? gen_grf(nr, 0) : gen_accumulator(nr);
+         R = gen_retype(gen_restride(R, 0, 1, 0), GEN_TYPE_UD);
+
+         bool vectorized = jay_num_regs(d) * 2 > MAX2(jay_type_size_B(type), 2);
+
+         /* Handle 3-src restrictions and vectorized uniform code. */
+         if (is_dest || vectorized) {
+            R = gen_restride(R, 2, 2, 1);
+         }
+
+         /* Some operations have special restrictions on the destination =
+          * stride, but if we write a single UGPR the stride is ignored..
+          * Specify whatever stride is needed to satisfy the rules.
+          */
+         if (is_dest && I->num_srcs > 0) {
+            /* BSpec 56640 "Special Restrictions" says:
+             *
+             *    "Conversion between HF and Integer must be DWord-aligned
+             *     and strided by a DWord on the destination."
+             */
+            enum jay_type src0_type = jay_src_type(I, 0);
+            if ((I->type == JAY_TYPE_F16 &&
+                 !jay_type_is_any_float(src0_type)) ||
+                (src0_type == JAY_TYPE_F16 &&
+                 !jay_type_is_any_float(I->type))) {
+               assert(!vectorized && "must not vectorize HF<->Int");
+               R = gen_restride(R, 4, 2, 2);
+            }
+
+            /* Packed floats have restrictions on mixed sizes.  Use <2>. */
+            if (I->type == JAY_TYPE_F16 &&
+                jay_type_size_bits(src0_type) != 16) {
+               assert(!vectorized && "must not vectorize mixed float");
+               R = gen_restride(R, 4, 2, 2);
+            }
+
+            /* bf16 destination has stride restrictions */
+            if (I->type == JAY_TYPE_BF16 && !vectorized) {
+               R = gen_restride(R, 4, 2, 2);
+            }
+         }
+      } else if (d.file == GPR || d.file == ACCUM) {
+         uint32_t type_B = jay_type_size_B(type);
+         R = d.file == GPR ? gen_grf(nr, 0) : gen_accumulator(nr);
+         R = gen_restride(R, 1, 1, 0);
+
+         if (stride_B == (type_B * 4)) {
+            R = gen_restride(R, 8, 2, 4);
+         } else if (stride_B == (type_B * 2)) {
+            R = gen_restride(R, 4, 2, 2);
+         } else {
+            assert(stride_B == type_B);
+         }
+
+         /* Broadcast is equivalent to <8, 8, 1> for SIMD1 instructions. Use that
+          * instead due to regioning restrictions.
+          */
+         if (jay_simd_width_physical(s, I) == 1) {
+            R = gen_restride(R, 0, 1, 0);
+         }
+      } else if (d.file == FLAG ||
+                 d.file == GATHER ||
+                 d.file == J_ADDRESS ||
+                 d.file == J_ARF) {
+         R = gen_arf(nr, 0);
+      } else {
+         UNREACHABLE("unexpected file");
+      }
+
+      R = gen_byte_offset(devinfo, R, offset_B);
    }
 
    R.negate = d.negate;
    R.abs = d.abs;
    R.type = to_gen_reg_type(type);
-   return gen_byte_offset(devinfo, R, offset_B);
+   return R;
 }
 
-static gen_operand
-quad_swizzle(const struct intel_device_info *devinfo,
-             gen_operand r,
-             const jay_inst *I)
+/**
+ * Byte offset of a GPR/UGPR src from the start of the register file, as
+ * used for indirect addressing. Registers are in 16-bit units.
+ */
+unsigned
+jay_reg_offset_B(jay_shader *s, const jay_inst *I, signed idx)
 {
-   static const struct {
-      gen_region region;
-      unsigned element;
-   } map[] = {
-      [JAY_QUAD_SWIZZLE_XXXX] = { { 4, 4, 0 }, 0 },
-      [JAY_QUAD_SWIZZLE_YYYY] = { { 4, 4, 0 }, 1 },
-      [JAY_QUAD_SWIZZLE_ZZZZ] = { { 4, 4, 0 }, 2 },
-      [JAY_QUAD_SWIZZLE_WWWW] = { { 4, 4, 0 }, 3 },
-      [JAY_QUAD_SWIZZLE_XXZZ] = { { 2, 2, 0 }, 0 },
-      [JAY_QUAD_SWIZZLE_YYWW] = { { 2, 2, 0 }, 1 },
-      [JAY_QUAD_SWIZZLE_XYXY] = { { 0, 2, 1 }, 0 },
-      [JAY_QUAD_SWIZZLE_ZWZW] = { { 0, 2, 1 }, 2 },
-   };
+   assert(I->src[idx].file == GPR || I->src[idx].file == UGPR);
 
-   enum jay_quad_swizzle swizzle = jay_quad_swizzle_swizzle(I);
-   assert(swizzle < ARRAY_SIZE(map));
-   r.region = map[swizzle].region;
-   return gen_element_offset(devinfo, r, map[swizzle].element);
+   unsigned nr, offset_B, _;
+   to_gen_reg_nr(s, I, idx, &nr, &offset_B, &_);
+   return nr * jay_grf_size_B(s) + offset_B;
 }
 
 #define OP(jay, hw, num) [JAY_OPCODE_##jay] = { GEN_OP_##hw, num }
@@ -245,8 +341,10 @@ static const struct {
    /* clang-format off */
    OP(ADD3, ADD3, 3),
    OP(ADD, ADD, 2),
+   OP(ADD_RTNE, ADD, 2),
    OP(AND, AND, 2),
    OP(AND_U32_U16, AND, 2),
+   OP(AND_SN, AND, 2),
    OP(ASR, ASR, 2),
    OP(AVG, AVG, 2),
    OP(BFE, BFE, 3),
@@ -260,8 +358,9 @@ static const struct {
    OP(CMP, CMP, 2),
    OP(CSEL, CSEL, 3),
    OP(CVT, MOV, 1),
+   OP(DEINTERLEAVE, MOV, 1),
    OP(DESWIZZLE_EVEN, MOV, 1),
-   OP(DESWIZZLE_ODD, MOV, 1),
+   OP(DESWIZZLE_ODD, MOV, 2),
    OP(DP4A_SS, DP4A, 3),
    OP(DP4A_SU, DP4A, 3),
    OP(DP4A_UU, DP4A, 3),
@@ -276,6 +375,7 @@ static const struct {
    OP(FRC, FRC, 1),
    OP(HALT, HALT, 0),
    OP(IF, IF, 0),
+   OP(INTERLEAVE, MOV, 2),
    OP(LANE_ID_8, MOV, 0),
    OP(LZD, LZD, 1),
    OP(MAC, MAC, 2),
@@ -286,16 +386,24 @@ static const struct {
    OP(MODIFIER, MOV, 1),
    OP(MOV_IMM64, MOV, 0),
    OP(MOV, MOV, 1),
-   OP(MUL_32, MUL, 2),
+   OP(MACL, MACL, 2),
+   OP(MACH, MACH, 2),
+   OP(MUL_32_PART, MUL, 2),
    OP(MUL_32X16, MUL, 2),
    OP(MUL, MUL, 2),
+   OP(MULLH, MULLH, 2),
    OP(NOT, NOT, 1),
    OP(NOP, NOP, 0),
    OP(OFFSET_PACKED_PIXEL_COORDS, ADD, 2),
    OP(COARSE_PIXEL_CORNERS, AND, 1),
    OP(OR, OR, 2),
-   OP(QUAD_SWIZZLE, MOV, 1),
+   OP(QUAD_BROADCAST, MOV, 1),
+   OP(QUAD_LEFT, MOV, 1),
+   OP(QUAD_RIGHT, MOV, 1),
+   OP(QUAD_SWAP, MOV, 1),
    OP(RELOC, MOV, 0),
+   OP(REPLICATE, MOV, 1),
+   OP(REPLICATE_U64_HALF, MOV, 1),
    OP(RNDD, RNDD, 1),
    OP(RNDE, RNDE, 1),
    OP(RNDZ, RNDZ, 1),
@@ -304,50 +412,31 @@ static const struct {
    OP(SEL, SEL, 2),
    OP(SEND, SEND, 0),
    OP(SHL, SHL, 2),
+   OP(SHUFFLE_UP, MOV, 1),
+   OP(SHUFFLE_DOWN, MOV, 1),
    OP(SHR_ODD_SUBSPANS_BY_4, SHR, 1),
    OP(SHR, SHR, 2),
-   OP(SHUFFLE, MOV, 2),
-   OP(VECTOR_EXTRACT, MOV, 2),
+   OP(MOV_INDIRECT, MOV, 0),
+   OP(MOVI, MOVI, 0),
    OP(SYNC, SYNC, 1),
    OP(WHILE, WHILE, 0),
    OP(XOR, XOR, 2),
-   OP(ZIP_UGPR16, MOV, 0),
+   OP(ZIP, MOV, 4),
    OP(SLICE_REPACK, MOV, 1),
    /* clang-format on */
 };
 
-/*
- * Emit a single hardware instruction. This runs multiple times per IR
- * instruction in the case of SIMD splits and macros, so this must not modify
- * the instruction!
- */
 static void
 emit(struct jay_codegen *jc,
      struct gen_inst *gen,
      jay_function *f,
-     const jay_inst *I,
-     unsigned simd_offs,
-     unsigned idx_in_macro)
+     const jay_inst *I)
 {
-   /* Replicate the SWSB regdist for SIMD split instructions if needed */
-   gen_swsb dep = simd_offs && !I->replicate_dep ? gen_swsb_null() : I->dep;
-
-   /* We do not allow SBID dependencies on SIMD split instructions since
-    * individual groups could get shot down. This would require more tracking
-    * and is unclear whether it's beneficial.
-    */
-   assert(simd_offs == 0 || I->dep.mode == GEN_SBID_NULL);
-
-   if (I->decrement_dep) {
-      unsigned delta = simd_offs * jay_macro_length(I);
-      assert(dep.regdist > delta);
-      dep.regdist -= delta;
-   }
-
-   gen->exec_size = jay_simd_width_physical(f->shader, I);
-   gen->no_mask = jay_is_no_mask(I);
-   gen->chan_offset = simd_offs * gen->exec_size;
-   gen->swsb = dep;
+   jay_shader *s = f->shader;
+   gen->exec_size = jay_simd_width_physical(s, I);
+   gen->no_mask = I->uniform || jay_opcode_infos[I->op].no_mask;
+   gen->chan_offset = I->simd_offs * gen->exec_size;
+   gen->swsb = I->dep;
    gen->saturate = I->saturate;
    gen->cmod = I->op == JAY_OPCODE_MIN ? GEN_CONDITION_LT :
                I->op == JAY_OPCODE_MAX ? GEN_CONDITION_GE :
@@ -369,16 +458,22 @@ emit(struct jay_codegen *jc,
    }
 
    if (pred) {
-      unsigned reg = pred->reg * jay_phys_flag_per_virt(f->shader);
-      gen->flag_nr = reg / 2;
-      gen->flag_subnr = reg % 2;
+      gen->flag_nr = pred->reg / 2;
+      gen->flag_subnr = pred->reg % 2;
    }
 
    gen->opcode = jay_to_gen_opcodes[I->op].op;
-   gen->dst = to_gen_operand(f, I, -1, simd_offs, false);
+   gen->dst = to_gen_operand(s, I, -1);
 
-   for (unsigned i = 0; i < jay_to_gen_opcodes[I->op].num_srcs; ++i) {
-      gen->src[i] = to_gen_operand(f, I, i, simd_offs, false);
+   if (jay_to_gen_opcodes[I->op].num_srcs) {
+      if (!jay_opcode_infos[I->op].split_src) {
+         for (unsigned i = 0; i < jay_to_gen_opcodes[I->op].num_srcs; ++i) {
+            gen->src[i] = to_gen_operand(s, I, i);
+         }
+      } else {
+         assert(jay_to_gen_opcodes[I->op].num_srcs > I->simd_offs);
+         gen->src[0] = to_gen_operand(s, I, I->simd_offs);
+      }
    }
 
    switch (I->op) {
@@ -399,50 +494,38 @@ emit(struct jay_codegen *jc,
       break;
 
    case JAY_OPCODE_DESWIZZLE_ODD: {
-      bool hi = simd_offs == 0 ? true : jay_deswizzle_odd_src2_hi(I);
+      bool hi = I->simd_offs == 0 ? true : jay_deswizzle_odd_src2_hi(I);
       gen->chan_offset = 0;
       gen->src[0] =
-         gen_byte_offset(jc->devinfo, to_gen_operand(f, I, simd_offs, 0, false),
-                         hi ? 64 : 0);
+         gen_byte_offset(jc->devinfo, gen->src[0], hi ? jay_grf_size_B(s) : 0);
       break;
    }
 
-   case JAY_OPCODE_DESWIZZLE_EVEN:
-      gen->exec_size = 16;
-      gen->dst = gen_byte_offset(jc->devinfo, gen->dst, 64);
+   case JAY_OPCODE_DESWIZZLE_EVEN: {
+      unsigned stride = jay_grf_size_B(s);
+      gen->exec_size = jc->devinfo->ver < 20 ? 8 : 16;
+      gen->dst = gen_byte_offset(jc->devinfo, gen->dst, stride);
       gen->src[0] = gen_byte_offset(jc->devinfo, gen->src[0],
-                                    jay_deswizzle_even_src_hi(I) * 64);
-      break;
-
-   case JAY_OPCODE_CVT: {
-      unsigned index = jay_cvt_index(I);
-      bool force_hi = false;
-
-      /* We will apply a suboffset for the specific subword being converted. In
-       * the case where we have a subword (16-bit) stride, accesses to the upper
-       * half will be instead to a discontiguous GRF so we have to fix up. This
-       * affects u8->u32 conversions.
-       */
-      if (I->src[0].file == GPR) {
-         unsigned type_size_B = jay_type_size_bits(jay_cvt_src_type(I)) / 8;
-         unsigned index_B = index * type_size_B;
-         unsigned stride_B =
-            jay_stride_to_bits(jay_def_stride(f->shader, I->src[0])) / 8;
-
-         if (index_B >= stride_B) {
-            assert(stride_B == 2 && index_B <= 4 && !I->src[0].hi);
-            force_hi = true;
-            index = (index_B % stride_B) / type_size_B;
-         }
-      }
-
-      gen_operand src = to_gen_operand(f, I, 0, simd_offs, force_hi);
-      gen->src[0] = gen_element_offset(jc->devinfo, src, index);
+                                    jay_deswizzle_even_src_hi(I) * stride);
       break;
    }
+
+   case JAY_OPCODE_CVT:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen->src[0], jay_cvt_index(I));
+      break;
 
    case JAY_OPCODE_SYNC:
-      gen->src[0] = gen_restride(gen->src[0], 0, 1, 0);
+      /* Use gen_null() as-is which leaves the type zeroed. This is necessary to
+       * compact syncs, but it is invalid for instructions that respect the
+       * type, so this is the simplest solution.
+       */
+      if (jay_is_null(I->src[0])) {
+         gen->src[0] = gen_null();
+      } else {
+         gen->src[0] = gen_restride(gen->src[0], 0, 1, 0);
+      }
+
       gen->sync.func = (gen_sync_func) jay_sync_op(I);
       break;
 
@@ -450,9 +533,55 @@ emit(struct jay_codegen *jc,
       gen->src[0] = gen_imm_uq(jay_mov_imm64_imm(I));
       break;
 
+   case JAY_OPCODE_SHUFFLE_UP:
+      gen->dst = gen_element_offset(jc->devinfo, gen->dst, jay_shuffle_up_k(I));
+      break;
+
+   case JAY_OPCODE_SHUFFLE_DOWN:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen->src[0], jay_shuffle_down_k(I));
+      break;
+
+   case JAY_OPCODE_DEINTERLEAVE:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen_restride(gen->src[0], 2, 1, 0),
+                            jay_deinterleave_hi(I));
+      break;
+
+   case JAY_OPCODE_REPLICATE_U64_HALF: {
+      bool hi = jay_replicate_u64_half_hi(I);
+      unsigned factor = (f->shader->dispatch_width * jay_num_values(I->dst)) /
+                        jay_num_values(I->src[0]);
+
+      unsigned dst_offs = hi;
+      unsigned src_offs = (2 * (gen->chan_offset / factor)) + hi;
+
+      gen->dst = gen_element_offset(jc->devinfo,
+                                    gen_restride(gen->dst, 0, 0, 2), dst_offs);
+      gen->src[0] =
+         gen_element_offset(jc->devinfo,
+                            gen_restride(gen->src[0], 2, factor, 0), src_offs);
+      break;
+   }
+
+   case JAY_OPCODE_REPLICATE: {
+      unsigned factor = (f->shader->dispatch_width * jay_num_values(I->dst)) /
+                        jay_num_values(I->src[0]);
+      gen->src[0] = gen_restride(gen->src[0], 1, factor, 0);
+      break;
+   }
+
+   case JAY_OPCODE_INTERLEAVE: {
+      gen->dst =
+         gen_element_offset(jc->devinfo, gen_restride(gen->dst, 0, 0, 2),
+                            I->simd_offs);
+      gen->chan_offset = 0; /* It's NoMask */
+      break;
+   }
+
    case JAY_OPCODE_RELOC: {
       util_dynarray_append(&jc->relocs,
-                           ((struct intel_shader_reloc) {
+                           ((struct intel_shader_reloc){
                               .id = jay_reloc_param(I),
                               .type = INTEL_SHADER_RELOC_TYPE_MOV_IMM,
                               .offset = GEN_INST_BYTES * (jc->num_insts - 1),
@@ -463,29 +592,67 @@ emit(struct jay_codegen *jc,
       break;
    }
 
-   case JAY_OPCODE_QUAD_SWIZZLE:
-      /* Quad swizzle can get split down to SIMD4 even on Xe2 where we don't
-       * have NibCtrl.  Fortunately, it's NoMask so it doesn't matter.
-       */
+   case JAY_OPCODE_QUAD_BROADCAST:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen_restride(gen->src[0], 4, 4, 0),
+                            jay_quad_broadcast_index(I));
+      break;
+
+   case JAY_OPCODE_QUAD_LEFT:
+   case JAY_OPCODE_QUAD_RIGHT:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen_restride(gen->src[0], 2, 2, 0),
+                            I->op == JAY_OPCODE_QUAD_RIGHT);
+      break;
+
+   case JAY_OPCODE_QUAD_SWAP:
+      if (jay_quad_swap_direction(I) == JAY_QUAD_SWAP_HORIZONTAL) {
+         /* Horizontal swaps can be done in 2 instructions */
+         gen->dst.region.hstride = 2;
+         gen->src[0] = gen_restride(gen->src[0], 2, 1, 0);
+
+         if (I->simd_offs == 0) {
+            /* tmp.XZ <- src.YW */
+            gen->src[0] = gen_element_offset(jc->devinfo, gen->src[0], 1);
+         } else {
+            /* tmp.YW <- src.XZ */
+            gen->dst = gen_element_offset(jc->devinfo, gen->dst, 1);
+         }
+      } else {
+         /* Vertical and diagonal swaps take 4 instructions */
+         gen->dst = gen_element_offset(jc->devinfo, gen->dst, I->simd_offs);
+         gen->dst.region.hstride = 4;
+         gen->src[0] =
+            gen_element_offset(jc->devinfo, gen_restride(gen->src[0], 16, 4, 4),
+                               I->simd_offs ^ jay_quad_swap_direction(I));
+      }
+
+      /* It's all NoMask anyway */
       gen->chan_offset = 0;
-      gen->src[0] = quad_swizzle(jc->devinfo, gen->src[0], I);
       break;
 
    case JAY_OPCODE_BROADCAST_IMM: {
       if (gen->src[0].file != GEN_IMM) {
-         gen->src[0] = gen_element_offset(jc->devinfo, gen->src[0],
-                                          jay_broadcast_imm_lane(I));
          gen->src[0] = gen_restride(gen->src[0], 0, 1, 0);
       }
       break;
    }
 
    case JAY_OPCODE_SEND: {
-      gen_operand ex_desc = to_gen_operand(f, I, 1, simd_offs, false);
-      gen->src[0] =
-         gen_retype(to_gen_operand(f, I, 2, simd_offs, false), GEN_TYPE_UD);
-      gen->src[1] =
-         gen_retype(to_gen_operand(f, I, 3, simd_offs, false), GEN_TYPE_UD);
+      assert(
+         (jay_is_null(I->src[1]) ||
+          jay_is_imm(I->src[1]) ||
+          I->src[1].file == J_ADDRESS) &&
+         "if ex_desc is not null or immediate, it must be an address register");
+
+      gen_operand ex_desc = to_gen_operand(s, I, 1);
+      if (I->src[2].file == GATHER) {
+         gen->src[0] = gen_retype(to_gen_operand(s, I, 2), GEN_TYPE_UD);
+         gen->src[1] = gen_null();
+      } else {
+         gen->src[0] = gen_retype(to_gen_operand(s, I, 3), GEN_TYPE_UD);
+         gen->src[1] = gen_retype(to_gen_operand(s, I, 4), GEN_TYPE_UD);
+      }
 
       gen->opcode = jay_send_check_tdr(I) ? GEN_OP_SENDC : GEN_OP_SEND;
       gen->send.eot = jay_send_eot(I);
@@ -499,16 +666,14 @@ emit(struct jay_codegen *jc,
          gen->send.desc_is_reg = true;
 
       if (ex_desc.file == GEN_IMM) {
-         assert(jay_send_ex_desc_imm(I) == 0);
          gen->send.ex_desc_imm = ex_desc.imm;
       } else {
+         uint32_t ex_imm = jay_send_ex_desc_imm(I);
          gen->send.ex_desc_is_reg = true;
          gen->send.ex_desc_subnr = ex_desc.subnr;
-         gen->send.ex_desc_imm_extra = jay_send_ex_desc_imm(I);
+         gen->send.ex_desc_imm_extra = ex_imm & INTEL_MASK(31, 12);
+         gen->send.src1_len = gen_message_ex_desc_ex_mlen(jc->devinfo, ex_imm);
       }
-
-      if (jay_send_bindless(I) || gen->send.sfid == GEN_SFID_UGM)
-         gen->send.src1_len = jay_send_ex_mlen(I) / reg_unit(jc->devinfo);
 
       break;
    }
@@ -521,23 +686,32 @@ emit(struct jay_codegen *jc,
     */
    case JAY_OPCODE_EXTRACT_SUBSPAN_INFO:
       gen->src[0] =
-         gen_restride(gen_retype(gen->src[simd_offs], GEN_TYPE_UW), 1, 8, 0);
+         gen_restride(gen_retype(gen->src[0], GEN_TYPE_UW), 1, 8, 0);
       gen->src[1] = gen_imm_uw(jay_extract_subspan_info_mask(I));
       break;
 
    case JAY_OPCODE_EXPAND_QUAD:
-      gen->src[0] = gen_restride(gen->src[simd_offs], 1, 4, 0);
+      gen->src[0] = gen_restride(gen->src[0], 1, 4, 0);
       break;
 
    case JAY_OPCODE_OFFSET_PACKED_PIXEL_COORDS:
-      gen->exec_size = 32;
+      jay_foreach_src(I, nr) {
+         assert(I->src[nr].file != GPR ||
+                jay_def_stride(s, I->src[nr]) <= JAY_STRIDE_4);
+      }
+
+      gen->exec_size *= 2;
       gen->chan_offset = 0;
       gen->dst = gen_retype(gen->dst, GEN_TYPE_UW);
-      gen->src[0] = gen_retype(gen->src[0], GEN_TYPE_UW);
-      gen->src[1] =
-         jay_is_imm(I->src[1]) ?
-            gen_imm_uv(0x11100100) :
+      if (jay_is_imm(I->src[1])) {
+         gen->src[0] = gen_retype(gen->src[0], GEN_TYPE_UW);
+         gen->src[1] = gen_imm_uv(0x11100100);
+      } else {
+         gen_operand new_src1 = gen_retype(gen->src[0], GEN_TYPE_UW);
+         gen->src[0] =
             gen_restride(gen_retype(gen->src[1], GEN_TYPE_UW), 0, 8, 1);
+         gen->src[1] = new_src1;
+      }
       break;
 
    case JAY_OPCODE_COARSE_PIXEL_CORNERS:
@@ -549,16 +723,12 @@ emit(struct jay_codegen *jc,
       break;
 
    case JAY_OPCODE_LANE_ID_8:
-      gen->src[0] = gen_imm_uv(0x76543210);
-      break;
-
-   case JAY_OPCODE_ZIP_UGPR16:
-      gen->src[0] = to_gen_operand(f, I, simd_offs, 0, false);
+      gen->src[0] = gen_imm_uv(0x76543210 + 0x11111111 * jay_lane_id_8_base(I));
       break;
 
    case JAY_OPCODE_EXTRACT_BYTE_PER_8LANES: {
       gen->src[0] =
-         gen_restride(gen_retype(gen->src[simd_offs], GEN_TYPE_UB), 1, 8, 0);
+         gen_restride(gen_retype(gen->src[0], GEN_TYPE_UB), 1, 8, 0);
       break;
    }
 
@@ -566,62 +736,61 @@ emit(struct jay_codegen *jc,
       gen->src[1] = gen_imm_uv(0x44440000);
       break;
 
-   case JAY_OPCODE_MUL_32:
-      if (idx_in_macro == 0) {
-         gen->dst = gen_accumulator(0);
-         gen->dst.type = to_gen_reg_type(I->type);
-         gen->src[1] = gen_subscript(jc->devinfo, gen->src[1], GEN_TYPE_UW, 0);
+   case JAY_OPCODE_MUL_32_PART:
+      gen->src[1] = gen_subscript(jc->devinfo, gen->src[1], GEN_TYPE_UW, 0);
+      break;
+
+   case JAY_OPCODE_MACL:
+   case JAY_OPCODE_MACH:
+      assert(jc->devinfo->ver < 35);
+      gen->acc_wr_control = jc->devinfo->ver < 20;
+      break;
+
+   case JAY_OPCODE_MOV_INDIRECT:
+      /* UGPR broadcasts are both useless (degrading to a plain move) and would
+       * generate incorrect code (since we do not zero out the offset). Just
+       * assert that we don't see them, we handled them during isel.  Sub-dword
+       * reads can select a byte or word within a scalar UGPR.
+       */
+      assert(I->src[0].file == GPR ||
+             (I->src[0].file == UGPR &&
+              (jay_num_values(I->src[0]) > 1 ||
+               jay_type_size_bits(I->type) < 32)));
+
+      gen->src[0] = gen_grf(0, I->src[1].reg);
+      gen->src[0].type = to_gen_reg_type(I->type);
+      gen->src[0].indirect = true;
+      gen->src[0].addr_imm = 0;
+
+      if (jay_num_regs(I->src[1]) * 2 > MAX2(jay_type_size_B(I->type), 2)) {
+         gen->src[0].region.vstride = GEN_VSTRIDE_ONE_DIMENSIONAL;
+      } else if (jay_num_regs(I->src[0]) * 2 >
+                    MAX2(jay_type_size_B(I->type), 2) &&
+                 I->src[0].file == GPR) {
+         gen->src[0] =
+            gen_restride(gen->src[0], 32 / jay_type_size_bits(I->type), 1, 0);
       } else {
-         gen->swsb = gen_swsb_null();
-         gen->opcode = jay_mul_32_high(I) ? GEN_OP_MACH : GEN_OP_MACL;
+         gen->src[0] = gen_restride(gen->src[0], 0, 1, 0);
       }
       break;
 
-   case JAY_OPCODE_SHUFFLE:
-      assert(I->src[0].file == GPR && jay_num_values(I->src[0]) == 1);
-      FALLTHROUGH;
-   case JAY_OPCODE_VECTOR_EXTRACT: {
-      /* Use a dedicated address register for 1x1 indirects to avoid
-       * interfering with a0.0 and a0.2 users. This affects UGPR spilling.
+   case JAY_OPCODE_MOVI: {
+      unsigned base_B = jay_reg_offset_B(s, I, 0);
+      unsigned grf_size = jay_grf_size_B(s);
+
+      assert(jay_type_size_bits(I->type) == 32);
+      /* a0.n[5:0] + imm[5:0] wraps within the GRF, so the data must not
+       * cross a GRF boundary.
        */
-      bool VxH = !jay_is_uniform(I->src[1]);
-      unsigned addr = VxH ? 0 : 4;
+      assert(base_B % grf_size + 4 * s->dispatch_width <= grf_size);
 
-      if (idx_in_macro == 0) {
-         struct jay_register_block block =
-            jay_lookup_block(&f->shader->partition, I->src[0].reg,
-                             I->src[0].file);
-         unsigned reg_width =
-            4 * (I->src[0].file == UGPR ? 1 : f->shader->dispatch_width);
-         unsigned offset_B = block.start_grf * jc->devinfo->grf_size +
-                             (I->src[0].reg - block.start_gpr) * reg_width;
-
-         gen->opcode = GEN_OP_ADD;
-         gen->dst = gen_address(addr);
-         gen->src[0] = gen_subscript(jc->devinfo, gen->src[1], GEN_TYPE_UW, 0);
-         gen->src[1] = gen_imm_uw(offset_B);
-
-         if (!VxH) {
-            /* 1x1 indirects only need a single address register */
-            gen->exec_size = 1;
-            gen->no_mask = true;
-         }
-      } else {
-         gen->src[0] = gen_grf(0, addr);
-         gen->src[0].type = GEN_TYPE_UD;
-         gen->src[0].indirect = true;
-         gen->src[0].addr_imm = 0;
-
-         if (VxH) {
-            gen->src[0].region.vstride = GEN_VSTRIDE_ONE_DIMENSIONAL;
-         } else if (I->op == JAY_OPCODE_VECTOR_EXTRACT &&
-                    I->src[0].file == GPR) {
-            gen->src[0] = gen_restride(gen->src[0],
-                                       32 / jay_type_size_bits(I->type), 1, 0);
-         } else {
-            gen->src[0] = gen_restride(gen->src[0], 0, 1, 0);
-         }
-      }
+      gen->src[0] = gen_grf(0, I->src[1].reg);
+      gen->src[0].type = GEN_TYPE_UD;
+      gen->src[0].indirect = true;
+      gen->src[0].addr_imm = 0;
+      gen->src[0] = gen_restride(gen->src[0], 1, 1, 0);
+      assert(base_B <= UINT16_MAX);
+      gen->src[1] = gen_imm_uw(base_B);
       break;
    }
 
@@ -631,19 +800,6 @@ emit(struct jay_codegen *jc,
          gen->pred_control =
             jc->devinfo->ver >= 20 ? GEN_PREDICATE_XE2_ALL : GEN_PREDICATE_ALLV;
       }
-      break;
-
-   case JAY_OPCODE_HALT_TARGET:
-      /* HALT temporarily disables channels, and the same instruction is used
-       * to re-enable them: once all channels are disabled, then they are
-       * re-enabled again immediately.
-       *
-       * So put a HALT right before the "epilogue" of the shader to make sure
-       * all channels get HALTed, so that this last HALT will re-enable them
-       * again.
-       */
-      jc->final_halt_offset = jc->num_insts - 1;
-      gen->opcode = GEN_OP_HALT;
       break;
 
    case JAY_OPCODE_DPAS: {
@@ -663,8 +819,9 @@ emit(struct jay_codegen *jc,
 
    case JAY_OPCODE_SLICE_REPACK: {
       const unsigned elem_bits = 32 >> jay_slice_repack_factor_log2(I);
-      const unsigned unpacked_B = idx_in_macro * gen->exec_size * 4;
-      const unsigned packed_B = idx_in_macro * gen->exec_size * (elem_bits / 8);
+      unsigned idx = jay_slice_repack_index(I) * gen->exec_size;
+      const unsigned unpacked_B = idx * 4;
+      const unsigned packed_B = idx * (elem_bits / 8);
       gen_reg_type t = to_gen_reg_type(jay_type(JAY_TYPE_U, elem_bits));
 
       gen_operand *unpacked = &gen->src[0];
@@ -691,18 +848,19 @@ emit(struct jay_codegen *jc,
 
    static_assert(GEN_OP_ILLEGAL == 0);
    if (!gen->opcode) {
-      jay_print_inst(stderr, (jay_inst *) I);
+      jay_print_inst(stderr, f, (jay_inst *) I);
       UNREACHABLE("Unhandled opcode");
    }
 }
 
-struct jay_shader_bin *
+intel_shader_bin *
 jay_to_binary(jay_shader *s,
               void *const_data,
               size_t const_data_size,
               bool debug)
 {
-   struct jay_shader_bin *bin = rzalloc(s, struct jay_shader_bin);
+   intel_shader_bin *bin = rzalloc(s, intel_shader_bin);
+   bin->info = s->info;
    void *mem_ctx = ralloc_context(NULL);
 
    int total_gen_insts = 0;
@@ -711,8 +869,7 @@ jay_to_binary(jay_shader *s,
 
       jay_foreach_block(f, block) {
          jay_foreach_inst_in_block_safe(block, I) {
-            total_gen_insts +=
-               (1 << jay_simd_split(s, I)) * jay_macro_length(I);
+            total_gen_insts++;
 
             /* Workaround for an issue with branch prediction for WHILE
              * instructions that may lead to misrendering or GPU hangs.
@@ -728,6 +885,23 @@ jay_to_binary(jay_shader *s,
             }
 
             last = I;
+
+            /* Apply suboffsets first to avoid issues with u8->u32 strides */
+            if (I->op == JAY_OPCODE_CVT) {
+               unsigned type_size_B =
+                  jay_type_size_bits(jay_cvt_src_type(I)) / 8;
+
+               if (type_size_B < 4) {
+                  unsigned index_B = jay_cvt_index(I) * type_size_B;
+                  I->src[0].reg += index_B / 2;
+
+                  if (jay_num_values(I->src[0]) == 2) {
+                     I->src[0].num_values_m1 = 0;
+                  }
+
+                  jay_set_cvt_index(I, index_B & 1);
+               }
+            }
          }
       }
    }
@@ -742,12 +916,11 @@ jay_to_binary(jay_shader *s,
       .insts = rzalloc_array(mem_ctx, gen_inst, total_gen_insts),
       .insts_cap = total_gen_insts,
       .output = rzalloc_size(bin, output_capacity),
-      .final_halt_offset = -1,
+      .halt_target_offset = -1,
    };
    util_dynarray_init(&jc.loop_stack, mem_ctx);
    util_dynarray_init(&jc.relocs, bin);
 
-   struct brw_stage_prog_data *prog_data = &s->prog_data->base;
    int code_size;
 
    /* TODO: Multifunction properly */
@@ -757,33 +930,53 @@ jay_to_binary(jay_shader *s,
             util_dynarray_append(&jc.loop_stack, jc.num_insts);
          }
 
+         if (block->eot_halt_target) {
+            jc.halt_target_offset = jc.num_insts;
+         }
+
          jay_foreach_inst_in_block(block, I) {
-            // jay_print_inst(stdout, (jay_inst *) I);
+            // jay_print_inst(stderr, f, (jay_inst *) I);
 
-            for (unsigned i = 0; i < (1 << jay_simd_split(s, I)); ++i) {
-               for (unsigned j = 0; j < jay_macro_length(I); ++j) {
-                  assert(jc.num_insts < jc.insts_cap);
-                  gen_inst *gen = &jc.insts[jc.num_insts++];
-
-                  emit(&jc, gen, f, I, i, j);
-               }
-            }
+            assert(jc.num_insts < jc.insts_cap);
+            emit(&jc, &jc.insts[jc.num_insts++], f, I);
          }
       }
    }
 
    assert(util_dynarray_num_elements(&jc.loop_stack, int) == 0);
 
-   /* TODO: Check if jay still needs this normalization. */
    for (int i = 0; i < jc.num_insts; i++) {
       gen_inst *gen = &jc.insts[i];
 
-      if ((gen->dst.file == GEN_GRF || gen->dst.file == GEN_ARF) &&
-          gen->dst.region.hstride == 0)
+      /* TODO: Check if jay still needs this normalization. */
+      if (gen->dst.region.hstride == 0)
          gen->dst.region.hstride = 1;
+
+      /* TODO: Check if jay still needs this normalization. */
+      if ((gen->src[2].file == GEN_GRF || gen->src[2].file == GEN_ARF) &&
+          gen->src[2].region.hstride == 0 &&
+          gen->src[2].region.width == 1 &&
+          gen->src[2].region.vstride == 1)
+         gen->src[2] = gen_restride(gen->src[2], 8, 8, 1);
+
+      /* Once all lanes are demoted, HALT jumps to the EOT block. The UIP
+       * points there too, so whichever target the HW takes, the thread ends
+       * at the EOT. Which lanes are enabled in that block afterwards is not
+       * known, so don't rely on the lane masking there.
+       *
+       * Pointing the UIP past the end of the program instead should keep
+       * every lane disabled in that block, making the masking predictable.
+       * In testing that hangs unless a dummy EOT is placed at the UIP
+       * target, which costs an extra instruction, so we do not do it for now.
+       */
+      if (gen->opcode == GEN_OP_HALT) {
+         assert(jc.halt_target_offset != -1);
+         gen->src[0] = gen_imm_d((jc.halt_target_offset - i) * 16);
+         gen->src[1] = gen->src[0];
+      }
    }
 
-   gen_finish_structured_cf(jc.insts, jc.num_insts, jc.final_halt_offset);
+   gen_finish_structured_cf(jc.insts, jc.num_insts, -1);
 
    const unsigned num_relocs =
       util_dynarray_num_elements(&jc.relocs, struct intel_shader_reloc);
@@ -793,7 +986,7 @@ jay_to_binary(jay_shader *s,
 
    gen_encode_params enc_params = {
       .devinfo = jc.devinfo,
-      .compact_all = true,
+      .compact_all = !INTEL_DEBUG(DEBUG_NO_COMPACTION),
 #ifdef NDEBUG
       .skip_validation = true,
 #endif
@@ -848,34 +1041,37 @@ jay_to_binary(jay_shader *s,
       };
 
       if (debug) {
-         print_params.fp = stdout;
+         print_params.fp = stderr;
          gen_print(&print_params);
       }
 
       if (s->archiver) {
-         const char *filename =
-            ralloc_asprintf(s, "GEN%u/0", s->dispatch_width);
-         print_params.fp = debug_archiver_start_file(s->archiver, filename);
+         print_params.fp = debug_archiver_start_file(
+            s->archiver, ralloc_asprintf(s, "GEN%u/0", s->dispatch_width));
          gen_print(&print_params);
+         debug_archiver_finish_file(s->archiver);
+
+         FILE *bin_dump = debug_archiver_start_file(
+            s->archiver, ralloc_asprintf(s, "BIN%u/0", s->dispatch_width));
+         fwrite(jc.output, 1, jc.output_size, bin_dump);
          debug_archiver_finish_file(s->archiver);
       }
    }
 
-   assert(prog_data->const_data_size == 0);
+   assert(bin->info.const_data_size == 0);
    if (const_data_size > 0) {
       unsigned offset = align(jc.output_size, 32);
       assert(offset + const_data_size <= output_capacity);
       memcpy(jc.output + offset, const_data, const_data_size);
       jc.output_size = offset + const_data_size;
-      prog_data->const_data_size = const_data_size;
-      prog_data->const_data_offset = offset;
+      bin->info.const_data_size = const_data_size;
+      bin->info.const_data_offset = offset;
    }
 
-   prog_data->relocs = jc.relocs.data;
-   prog_data->num_relocs = num_relocs;
-
-   bin->kernel = (const uint32_t *) jc.output;
-   bin->size = jc.output_size;
+   bin->code = jc.output;
+   bin->code_size = jc.output_size;
+   bin->relocs = jc.relocs.data;
+   bin->num_relocs = num_relocs;
 
    ralloc_free(mem_ctx);
    return bin;

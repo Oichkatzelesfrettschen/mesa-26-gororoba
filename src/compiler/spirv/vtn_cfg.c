@@ -429,6 +429,7 @@ vtn_cfg_handle_prepass_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpReturn:
    case SpvOpReturnValue:
    case SpvOpUnreachable:
+   case SpvOpAbortKHR:
       if (b->wa_ignore_return_after_emit_mesh_tasks &&
           opcode == SpvOpReturn && !b->block) {
             /* At this point block was already reset by
@@ -620,6 +621,7 @@ vtn_new_unstructured_block(struct vtn_builder *b, struct vtn_function *func)
 {
    struct nir_block *n = nir_block_create(func->nir_func->impl);
    exec_list_push_tail(&func->nir_func->impl->body, &n->cf_node.node);
+   exec_list_push_tail(&func->nir_func->impl->cf_tree_order, &n->cf_tree_order);
    n->cf_node.parent = &func->nir_func->impl->cf_node;
    return n;
 }

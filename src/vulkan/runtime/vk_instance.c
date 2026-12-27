@@ -69,9 +69,8 @@ vk_instance_init(struct vk_instance *instance,
     * vk_errorf and friends.
     */
    list_inithead(&instance->debug_utils.instance_callbacks);
-   vk_foreach_struct_const(ext, pCreateInfo->pNext) {
-      if (ext->sType ==
-          VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT) {
+   vk_foreach_struct_const(sType, ext, pCreateInfo->pNext) {
+      if (sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT) {
          const VkDebugUtilsMessengerCreateInfoEXT *debugMessengerCreateInfo =
             (const VkDebugUtilsMessengerCreateInfoEXT *)ext;
          struct vk_debug_utils_messenger *messenger =
@@ -167,7 +166,7 @@ vk_instance_init(struct vk_instance *instance,
                           "%s not supported",
                           pCreateInfo->ppEnabledExtensionNames[i]);
 
-#ifdef ANDROID_STRICT
+#ifdef MESA_ANDROID_STRICT
       if (!vk_android_allowed_instance_extensions.extensions[idx])
          return vk_errorf(instance, VK_ERROR_EXTENSION_NOT_PRESENT,
                           "%s not supported",
@@ -281,7 +280,7 @@ vk_enumerate_instance_extension_properties(
       if (!supported_extensions->extensions[i])
          continue;
 
-#ifdef ANDROID_STRICT
+#ifdef MESA_ANDROID_STRICT
       if (!vk_android_allowed_instance_extensions.extensions[i])
          continue;
 #endif

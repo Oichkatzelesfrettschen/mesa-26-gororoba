@@ -25,6 +25,7 @@
 
 #include "v3dv_common.h"
 #include "v3dv_bo.h"
+#include "v3dv_cmd_buffer.h"
 #include "v3dv_limits.h"
 #include "v3dv_pipeline.h"
 #include "vk_device.h"
@@ -90,6 +91,8 @@ struct v3dv_physical_device {
    struct v3d_device_info devinfo;
    struct v3d_perfcntrs *perfcntr;
 
+   bool has_tfu_ccol;
+
 #if USE_V3D_SIMULATOR
    struct v3d_simulator_file *sim_file;
 #endif
@@ -97,34 +100,9 @@ struct v3dv_physical_device {
    const struct v3d_compiler *compiler;
    uint32_t next_program_id;
 
-   alignas(8) uint64_t heap_used;
-
-   /* This array holds all our 'struct v3dv_bo' allocations. We use this
-    * so we can add a refcount to our BOs and check if a particular BO
-    * was already allocated in this device using its GEM handle. This is
-    * necessary to properly manage BO imports, because the kernel doesn't
-    * refcount the underlying BO memory.
-    *
-    * Specifically, when self-importing (i.e. importing a BO into the same
-    * device that created it), the kernel will give us the same BO handle
-    * for both BOs and we must only free it once when  both references are
-    * freed. Otherwise, if we are not self-importing, we get two different BO
-    * handles, and we want to free each one individually.
-    *
-    * The BOs in this map all have a refcnt with the reference counter and
-    * only self-imported BOs will ever have a refcnt > 1.
-    */
-   struct util_sparse_array bo_map;
-
    bool merge_jobs;
    bool is_shim;
 };
-
-static inline struct v3dv_bo *
-v3dv_device_lookup_bo(struct v3dv_physical_device *device, uint32_t handle)
-{
-   return (struct v3dv_bo *) util_sparse_array_get(&device->bo_map, handle);
-}
 
 VkResult v3dv_wsi_init(struct v3dv_physical_device *physical_device);
 void v3dv_wsi_finish(struct v3dv_physical_device *physical_device);
@@ -155,6 +133,8 @@ struct v3dv_instance {
    bool pipeline_cache_enabled;
    bool default_pipeline_cache_enabled;
    bool meta_cache_enabled;
+   /* A value of 0 means unlimited caching. */
+   uint32_t pipeline_cache_max_entries;
 };
 
 enum v3dv_queue_type {
@@ -184,6 +164,11 @@ struct v3dv_queue {
    struct v3dv_device *device;
 
    struct v3dv_last_job_sync last_job_syncs;
+
+   /* If a driver submit finishes with a barrier this is used to merge it at
+    * the start of the next driver submit, so we don't lose the barrier.
+    */
+   struct v3dv_barrier_state pending_barrier;
 };
 
 VkResult v3dv_queue_driver_submit(struct vk_queue *vk_queue,
@@ -224,6 +209,30 @@ struct v3dv_device {
 
    struct v3dv_instance *instance;
    struct v3dv_physical_device *pdevice;
+
+   /* Render node fd owned by this device */
+   int fd;
+
+#if USE_V3D_SIMULATOR
+   struct v3d_simulator_file *sim_file;
+#endif
+
+   /* This array holds all our 'struct v3dv_bo' allocations. We use this
+    * so we can add a refcount to our BOs and check if a particular BO
+    * was already allocated in this device using its GEM handle. This is
+    * necessary to properly manage BO imports, because the kernel doesn't
+    * refcount the underlying BO memory.
+    *
+    * Specifically, when self-importing (i.e. importing a BO into the same
+    * device that created it), the kernel will give us the same BO handle
+    * for both BOs and we must only free it once when  both references are
+    * freed. Otherwise, if we are not self-importing, we get two different BO
+    * handles, and we want to free each one individually.
+    *
+    * The BOs in this map all have a refcnt with the reference counter and
+    * only self-imported BOs will ever have a refcnt > 1.
+    */
+   struct util_sparse_array bo_map;
 
    struct v3d_device_info devinfo;
    struct v3dv_queue *queues;
@@ -292,6 +301,13 @@ struct v3dv_device {
    uint32_t bo_size;
    uint32_t bo_count;
 
+   /* Monotonically increasing id used to give VK_EXT_device_memory_report
+    * a memObjectId that stays unique across BO cache reuse, since the
+    * cache can hand back the same struct v3dv_bo (and thus the same
+    * kernel handle) for what is logically a new allocation.
+    */
+   uint32_t bo_report_id;
+
    /* Event handling resources.
     *
     * Our implementation of events uses a BO to store event state (signaled vs
@@ -317,7 +333,7 @@ struct v3dv_device {
       /* Vulkan resources to access the event BO from shaders. We have a
        * pipeline that sets the state of an event and another that waits on
        * a single event. Both pipelines require access to the event state BO,
-       * for which we need to allocate a single descripot set.
+       * for which we need to allocate a single descriptor set.
        */
       VkBuffer buffer;
       VkDeviceMemory mem;
@@ -367,14 +383,20 @@ struct v3dv_device {
     */
    struct v3dv_bo *default_attribute_float;
 
-   /* When nullDescriptor is enabled, this BO provides valid zeroed memory
-    * for null descriptor paths.
+   /* Zeroed BO used for null descriptors (nullDescriptor) and as the
+    * backing for null index buffers (maintenance6).
     */
    struct v3dv_bo *null_bo;
 
    void *device_address_mem_ctx;
    struct util_dynarray device_address_bo_list; /* Array of struct v3dv_bo * */
 };
+
+static inline struct v3dv_bo *
+v3dv_device_lookup_bo(struct v3dv_device *device, uint32_t handle)
+{
+   return (struct v3dv_bo *) util_sparse_array_get(&device->bo_map, handle);
+}
 
 struct v3dv_device_memory {
    struct vk_device_memory vk;

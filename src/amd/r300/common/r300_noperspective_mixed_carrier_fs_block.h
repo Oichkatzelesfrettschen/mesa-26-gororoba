@@ -2,9 +2,9 @@
  * SPDX-License-Identifier: MIT
  *
  * Mixed Smooth/NoPerspective carrier US block for the mixed reciprocal carrier cell,
- * baked by r300_tcl_bypass_fs_tool --emit=noperspective-mixed-carrier; the paired
- * --check=noperspective-mixed-carrier meson test proves this file regenerates from
- * source.
+ * baked by r300_tcl_bypass_fs_tool --emit=noperspective-mixed-carrier; the retained
+ * RS485M receipts qualify these words. The compiler emits other words for the
+ * same shader, and --check=noperspective-mixed-carrier pins that output.
  */
 
 #ifndef R300_NOPERSPECTIVE_MIXED_CARRIER_FS_BLOCK_H

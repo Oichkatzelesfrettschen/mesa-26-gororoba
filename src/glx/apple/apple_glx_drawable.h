@@ -1,31 +1,7 @@
 /*
- Copyright (c) 2008, 2009 Apple Inc.
- 
- Permission is hereby granted, free of charge, to any person
- obtaining a copy of this software and associated documentation files
- (the "Software"), to deal in the Software without restriction,
- including without limitation the rights to use, copy, modify, merge,
- publish, distribute, sublicense, and/or sell copies of the Software,
- and to permit persons to whom the Software is furnished to do so,
- subject to the following conditions:
- 
- The above copyright notice and this permission notice shall be
- included in all copies or substantial portions of the Software.
- 
- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
- HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
- WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
- DEALINGS IN THE SOFTWARE.
- 
- Except as contained in this notice, the name(s) of the above
- copyright holders shall not be used in advertising or otherwise to
- promote the sale, use or other dealings in this Software without
- prior written authorization.
-*/
+ * Copyright (c) 2008, 2009 Apple Inc.
+ * SPDX-License-Identifier: MIT
+ */
 #ifndef APPLE_GLX_DRAWABLE_H
 #define APPLE_GLX_DRAWABLE_H
 
@@ -35,6 +11,7 @@
 #include "apple_glx_context.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <limits.h>
 #include <GL/glx.h>
@@ -49,7 +26,10 @@ enum
    APPLE_GLX_DRAWABLE_PIXMAP
 };
 
-/* The flag for the find routine. */
+/* Flags for the apple_glx_drawable_find* routines.  Passing either flag waits for any in-progress creation to finish
+ * and returns the drawable with a new reference; APPLE_GLX_DRAWABLE_LOCK also returns it locked.  Callers must drop
+ * the reference with destroy() (after calling unlock() if locked).
+ */
 enum
 {
    APPLE_GLX_DRAWABLE_LOCK = 2,
@@ -62,8 +42,19 @@ struct apple_glx_drawable;
 struct apple_glx_surface
 {
    xp_surface_id surface_id;
-   unsigned int uid;
-   bool pending_destroy;
+   atomic_uint uid;
+   /* CGS window and surface IDs from the server.  Only the macOS 26 workaround uses them.  See
+    * https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523
+    */
+   unsigned int key[2];
+   /* Set when the server destroys the surface, or when its creation fails.  The notify handler and the creating
+    * thread write it.  GL threads read it.
+    */
+   atomic_bool pending_destroy;
+   /* Set when a GL thread still has to drop the surface's self-reference.  Protected by the drawables list lock. */
+   bool destroy_deferred;
+   /* True while the creating thread is still initializing the surface.  Protected by the drawables list lock. */
+   bool creating;
 };
 
 struct apple_glx_pbuffer
@@ -99,7 +90,7 @@ struct apple_glx_drawable_callbacks
 struct apple_glx_drawable
 {
    Display *display;
-   int reference_count;
+   atomic_int reference_count;
    GLXDrawable drawable;
    int type;                    /* APPLE_GLX_DRAWABLE_* */
 
@@ -112,9 +103,9 @@ struct apple_glx_drawable
 
    struct apple_glx_drawable_callbacks callbacks;
 
-   /* 
-    * This mutex protects the reference count and any other drawable data.
-    * It's used to prevent an early release of a drawable.
+   /*
+    * Protects the drawable's fields, except reference_count and the surface fields uid, pending_destroy, creating and
+    * destroy_deferred.  Held by the creating thread until initialization completes.
     */
    pthread_mutex_t mutex;
    void (*lock) (struct apple_glx_drawable * agd);
@@ -140,10 +131,6 @@ struct apple_glx_drawable
 };
 
 struct apple_glx_context;
-
-/* May return NULL if not found */
-struct apple_glx_drawable *apple_glx_find_drawable(Display * dpy,
-                                                   GLXDrawable drawable);
 
 /* Returns true on error and locks the agd result with a reference. */
 bool apple_glx_drawable_create(Display * dpy,
@@ -178,15 +165,51 @@ struct apple_glx_drawable *apple_glx_drawable_find(GLXDrawable drawable,
 bool apple_glx_drawable_destroy_by_type(Display * dpy, GLXDrawable drawable,
                                         int type);
 
-struct apple_glx_drawable *apple_glx_drawable_find_by_uid(unsigned int uid,
-                                                          int flags);
+/* Mark the surface with the given uid as destroyed by the server.  Safe to call from the notify handler: takes no
+ * drawable lock and makes no window-server calls.
+ */
+void apple_glx_drawable_surface_destroyed(unsigned int uid);
+
+/* Mark a newly created surface as ready.  If the server destroyed the surface during creation, this queues its
+ * deferred destruction.
+ */
+void apple_glx_drawable_surface_ready(struct apple_glx_drawable *d);
+
+/* Return true if any surface has destroy_deferred set.  This takes no lock, so the reaper can skip the list scan. */
+bool apple_glx_drawable_has_deferred_surface(void);
+
+/* Claim one surface with destroy_deferred set, clear the flag, and transfer its self-reference to the caller, or
+ * return NULL if none are pending.
+ */
+struct apple_glx_drawable *apple_glx_drawable_take_deferred_surface(void);
 
 /* Surfaces */
 
 bool apple_glx_surface_create(Display * dpy, int screen, GLXDrawable drawable,
                               struct apple_glx_drawable **resultptr);
 
+/* Mark the surface as destroyed by the server.  Called from the notify handler with the display lock held, so it
+ * makes no window-server calls; apple_glx_surface_reap_destroyed() releases the surface later.
+ */
 void apple_glx_surface_destroy(unsigned int uid);
+
+/* Release any surfaces previously destroyed by the server.  Must be called on a GL thread without holding the display
+ * lock.
+ */
+void apple_glx_surface_reap_destroyed(void);
+
+/* Workaround for a macOS 26 regression.  See https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523
+ *
+ * SkyLight places the surface at the window bottom after each CGLUpdateContext().  This function moves the surface to
+ * its real position and flushes the drawable.  Call it after apple_xp_update_gl_context().  It does nothing on
+ * earlier macOS releases.
+ */
+void apple_glx_surface_fix_position(const struct apple_glx_surface *s, CGLContextObj context_obj);
+
+/* Call apple_xp_update_gl_context(), mask the surface layer with the visible region of the window, and call
+ * apple_glx_surface_fix_position().
+ */
+void apple_glx_surface_update_context(const struct apple_glx_surface *s, CGLContextObj context_obj);
 
 /* Pbuffers */
 

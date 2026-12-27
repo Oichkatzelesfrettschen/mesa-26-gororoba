@@ -29,9 +29,11 @@ static void
 replace_with_formatted_load_buffer_amd(nir_builder *b, nir_def *old_def, nir_deref_instr *deref,
                                        nir_def *handle, nir_def *heap_offset, nir_def *vindex,
                                        unsigned access, nir_variable_mode mode,
-                                       unsigned backend_flags, nir_alu_type dest_type)
+                                       unsigned backend_flags, nir_alu_type dest_type,
+                                       enum amd_gfx_level gfx_level)
 {
    nir_def *zero = nir_imm_int(b, 0);
+   nir_def *soffset = zero;
 
    nir_def *desc = nir_build_tex(b, nir_texop_descriptor_amd,
                                  .texture_deref = deref,
@@ -41,7 +43,14 @@ replace_with_formatted_load_buffer_amd(nir_builder *b, nir_def *old_def, nir_der
                                  .dest_type = nir_type_uint32,
                                  .can_speculate = access & ACCESS_CAN_SPECULATE,
                                  .backend_flags = backend_flags);
-   desc->num_components = 4; /* buffer descriptors have 4 components */
+   desc->num_components = gfx_level >= GFX13 ? 8 : 4; /* size of buffer descriptors */
+   nir_instr_as_tex(nir_def_instr(desc))->texture_non_uniform = access & ACCESS_NON_UNIFORM;
+
+   if (gfx_level >= GFX13) {
+      /* The 5th dword is the format dword. */
+      soffset = nir_channel(b, desc, 4);
+      desc = nir_trim_vector(b, desc, 4);
+   }
 
    assert(vindex->num_components == 1);
 
@@ -92,7 +101,7 @@ replace_with_formatted_load_buffer_amd(nir_builder *b, nir_def *old_def, nir_der
       bit_size = old_def->bit_size;
    }
 
-   nir_def *result = nir_load_buffer_amd(b, num_total_components, bit_size, desc, zero, zero,
+   nir_def *result = nir_load_buffer_amd(b, num_total_components, bit_size, desc, zero, soffset,
                                          vindex,
                                          .memory_modes = mode,
                                          .access = access,
@@ -104,10 +113,11 @@ replace_with_formatted_load_buffer_amd(nir_builder *b, nir_def *old_def, nir_der
 
       /* The 64-bit result is: (xy, 0, 0, zw, sparse). */
       if (0 < old_def->num_components - is_sparse) {
-         if (2 <= result->num_components - is_sparse)
-            vec[0] = nir_pack_64_2x32(b, nir_channels(b, result, BITFIELD_MASK(2)));
-         else
-            vec[0] = undef64;
+         /* result->num_components can only be (2 or 4) + (is_sparse && sparse_used),
+          * so result->num_components >= 2 always be true.
+          */
+         vec[0] = nir_pack_64_2x32(b, nir_channels(b, result, BITFIELD_MASK(2)));
+
       }
       if (1 < old_def->num_components - is_sparse)
          vec[1] = nir_imm_int64(b, 0);
@@ -197,7 +207,7 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const ac_nir_lower_image_tex_optio
                                              (tex->skip_helpers ? ACCESS_SKIP_HELPERS : 0) |
                                              (tex->is_sparse ? ACCESS_SPARSE : 0),
                                              nir_var_uniform /* nir_var_texture? */, 0,
-                                             tex->dest_type);
+                                             tex->dest_type, options->gfx_level);
       return true;
    }
 
@@ -240,9 +250,15 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, const ac_nir_lower_image_
       unsigned access = nir_intrinsic_access(intr) | (is_sparse ? ACCESS_SPARSE : 0);
       nir_def *vindex = nir_channel(b, intr->src[1].ssa, 0);
 
+      if (deref) {
+         nir_variable *var = nir_deref_instr_get_variable(deref);
+         assert(var);
+         access |= var->data.access;
+      }
+
       replace_with_formatted_load_buffer_amd(b, &intr->def, deref, handle, heap_offset, vindex, access,
                                              nir_var_image, AC_NIR_TEX_BACKEND_FLAG_IS_IMAGE,
-                                             nir_intrinsic_dest_type(intr));
+                                             nir_intrinsic_dest_type(intr), options->gfx_level);
       return true;
    }
 

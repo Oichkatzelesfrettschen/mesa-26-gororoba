@@ -7,9 +7,9 @@
  * The vertex engine's only dot instruction is the four-term DP4, so the shorter
  * dots are widened to DP4 with the surplus terms neutralized:
  *
- *   transform_r300_vertex_DP2: DP2 -> transform_DP2 (-> DP3, Z/W swizzle ZERO,
- *       Z/W negate cleared) -> opcode patched to DP4.  Net: a DP4 whose Z AND W
- *       terms are 0*0, so the value is the true two-term dot.
+ *   transform_r300_vertex_DP2: DP2 -> DP4 with the Z and W swizzles forced to
+ *       ZERO and the Z/W negates cleared.  Net: a DP4 whose Z AND W terms are
+ *       0*0, so the value is the true two-term dot.
  *   transform_r300_vertex_DP3: DP3 -> DP4 with the W swizzle forced to ZERO and
  *       the W negate cleared.  Net: a DP4 whose W term is 0*0, so the value is
  *       the true three-term dot.
@@ -17,7 +17,7 @@
  * Neither had a test -- there was no vertex-ALU-transform test at all.  A drift
  * that left a surplus term un-neutralized (or dropped a negate clear) would
  * silently turn dot2/dot3 into a longer dot.  This guard is the vertex sibling of
- * r300_dp2_lowering_test.c (the fragment DP2 -> DP3 guard).
+ * r300_dp2_lowering_test.c (the fragment DP2A guard).
  */
 
 #include <stdbool.h>

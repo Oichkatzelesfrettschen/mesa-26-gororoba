@@ -122,6 +122,26 @@ blorp_build_copy_mem_indirect_shader(struct blorp_batch *batch,
    return b.shader;
 }
 
+static bool
+update_image_store_64bit(nir_builder *b,
+                         nir_intrinsic_instr *intrin,
+                         void *data)
+{
+   if (intrin->intrinsic != nir_intrinsic_image_store)
+      return false;
+
+   intrin->intrinsic = nir_intrinsic_bindless_image_store;
+
+   b->cursor = nir_before_instr(&intrin->instr);
+
+   nir_src_rewrite(
+      nir_get_io_index_src(intrin),
+      nir_load_inline_data_intel(b, 2, 32, nir_imm_int(b, 0),
+                                 .base = BLORP_INLINE_PARAM_SURFACES_LDW, .range = 8));
+
+   return true;
+}
+
 static nir_shader *
 blorp_build_copy_mem2img_indirect_shader(struct blorp_batch *batch,
                                          void *mem_ctx,
@@ -187,6 +207,11 @@ blorp_build_copy_mem2img_indirect_shader(struct blorp_batch *batch,
                                               format_block_size,
                                               is_block_compressed);
 
+   if (blorp->config.use_efficient_64bit) {
+      nir_shader_intrinsics_pass(b.shader, update_image_store_64bit,
+                                 nir_metadata_control_flow, NULL);
+   }
+
    return b.shader;
 }
 
@@ -199,7 +224,8 @@ blorp_get_copy_mem_indirect_kernel_cs(struct blorp_batch *batch,
    uint32_t key_size = strlen(key);
 
    if (blorp->lookup_shader(batch, key, key_size, &params->cs_prog_kernel,
-                            &params->cs_prog_data))
+                            &params->cs_prog_data,
+                            &params->cs_info))
       return true;
 
    void *mem_ctx = ralloc_context(NULL);
@@ -213,9 +239,10 @@ blorp_get_copy_mem_indirect_kernel_cs(struct blorp_batch *batch,
    bool result = blorp->upload_shader(batch, MESA_SHADER_COMPUTE,
                                       key, key_size,
                                       prog.kernel, prog.kernel_size,
-                                      prog.prog_data, prog.prog_data_size,
+                                      prog.prog_data, prog.prog_data_size, prog.bin,
                                       &params->cs_prog_kernel,
-                                      &params->cs_prog_data);
+                                      &params->cs_prog_data,
+                                      &params->cs_info);
    assert(result);
 
    ralloc_free(mem_ctx);
@@ -230,7 +257,8 @@ blorp_get_copy_mem2img_indirect_kernel_cs(struct blorp_batch *batch,
    struct blorp_context *blorp = batch->blorp;
 
    if (blorp->lookup_shader(batch, key, sizeof(*key), &params->cs_prog_kernel,
-                            &params->cs_prog_data))
+                            &params->cs_prog_data,
+                            &params->cs_info))
       return true;
 
    void *mem_ctx = ralloc_context(NULL);
@@ -244,9 +272,10 @@ blorp_get_copy_mem2img_indirect_kernel_cs(struct blorp_batch *batch,
    bool result = blorp->upload_shader(batch, MESA_SHADER_COMPUTE,
                                       key, sizeof(*key),
                                       prog.kernel, prog.kernel_size,
-                                      prog.prog_data, prog.prog_data_size,
+                                      prog.prog_data, prog.prog_data_size, prog.bin,
                                       &params->cs_prog_kernel,
-                                      &params->cs_prog_data);
+                                      &params->cs_prog_data,
+                                      &params->cs_info);
    assert(result);
 
    ralloc_free(mem_ctx);
@@ -260,7 +289,7 @@ blorp_copy_memory_indirect(struct blorp_batch *batch,
                            uint64_t stride)
 {
    struct blorp_params params;
-   blorp_params_init(&params);
+   blorp_params_init(&params, batch->blorp);
 
    params.op = BLORP_OP_COPY_INDIRECT;
    params.shader_type = BLORP_SHADER_TYPE_COPY_INDIRECT;
@@ -300,7 +329,8 @@ blorp_copy_memory_to_image_indirect(struct blorp_batch *batch,
    int dimensions = img_blorp_surf->surf->dim + 1;
 
    struct blorp_indirect_copy_mem2img_key key;
-   BLORP_KEY_INIT(key, BLORP_SHADER_TYPE_COPY_INDIRECT,
+   BLORP_KEY_INIT(key, batch->blorp,
+                  BLORP_SHADER_TYPE_COPY_INDIRECT,
                   BLORP_SHADER_PIPELINE_COMPUTE);
    key.dimensions = dimensions;
    key.forced_layer_or_z = forced_layer_or_z;
@@ -310,7 +340,7 @@ blorp_copy_memory_to_image_indirect(struct blorp_batch *batch,
    key.format_bd = fmtl->bd;
 
    struct blorp_params params;
-   blorp_params_init(&params);
+   blorp_params_init(&params, batch->blorp);
 
    params.op = BLORP_OP_COPY_IMAGE_INDIRECT;
    params.shader_type = BLORP_SHADER_TYPE_COPY_INDIRECT;

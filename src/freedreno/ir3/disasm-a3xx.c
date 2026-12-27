@@ -284,6 +284,12 @@ static const struct opc_info {
    OPC(3, OPC_DP4ACC,       dp4acc),
    OPC(3, OPC_WMM,          wmm),
    OPC(3, OPC_WMM_ACCU,     wmm.accu),
+   OPC(3, OPC_MAD_F16_MUL2, mad.f16.mul2),
+   OPC(3, OPC_MAD_F32_MUL2, mad.f32.mul2),
+   OPC(3, OPC_MAD_F16_DIV2, mad.f16.div2),
+   OPC(3, OPC_MAD_F32_DIV2, mad.f32.div2),
+   OPC(3, OPC_MAD32_U16,    mad32.u16),
+   OPC(3, OPC_MAD32_BF16,   mad32.bf16),
 
    /* category 4: */
    OPC(4, OPC_RCP,          rcp),
@@ -514,6 +520,7 @@ disasm_field_cb(void *d, const char *field_name, struct isa_decode_value *val)
       ctx->reg.r = true;
 
       if (ctx->last.alias && ctx->last.alias_scope == ALIAS_TEX) {
+         ir3_assert(val->num < GPR_REG_SIZE); /* alias.tex isn't valid on non-GPRs */
          if (ctx->last.alias_full) {
             BITSET_SET(ctx->full_aliases, val->num);
          } else {

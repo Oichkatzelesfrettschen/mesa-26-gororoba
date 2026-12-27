@@ -13,6 +13,7 @@
 #include "nvk_event.h"
 #include "nvk_mme.h"
 #include "nvk_physical_device.h"
+#include "nvk_rust.h"
 #include "nvk_shader.h"
 #include "nvkmd/nvkmd.h"
 
@@ -37,7 +38,7 @@
 static uint8_t
 nvk_cmd_buffer_subchannel_mask(struct nvk_cmd_buffer *cmd);
 
-static void
+void
 nvk_descriptor_state_fini(struct nvk_cmd_buffer *cmd,
                           struct nvk_descriptor_state *desc)
 {
@@ -63,6 +64,7 @@ nvk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    nvk_cmd_pool_free_gart_mem_list(pool, &cmd->owned_gart_mem);
    nvk_cmd_pool_free_qmd_list(pool, &cmd->owned_qmd);
    util_dynarray_fini(&cmd->pushes);
+   util_dynarray_fini(&cmd->copy_memory_indirect_temps);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
 }
@@ -132,6 +134,7 @@ nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    util_dynarray_clear(&cmd->copy_memory_indirect_temps);
 
    memset(&cmd->state, 0, sizeof(cmd->state));
+   cmd->max_slm_per_warp_size = 0;
 }
 
 VkQueueFlags
@@ -191,6 +194,7 @@ nvk_cmd_buffer_flush_push(struct nvk_cmd_buffer *cmd, bool incomplete)
          (char *)cmd->push.start - (char *)cmd->push_mem->mem->map;
 
       struct nvk_cmd_push push = {
+         .type = NVK_CMD_PUSH_PUSH,
          .map = cmd->push.start,
          .addr = cmd->push_mem->mem->va->addr + mem_offset,
          .range = nv_push_dw_count(&cmd->push) * 4,
@@ -198,7 +202,7 @@ nvk_cmd_buffer_flush_push(struct nvk_cmd_buffer *cmd, bool incomplete)
       };
       util_dynarray_append(&cmd->pushes, push);
 
-      cmd->prev_subc = NVC0_FIFO_SUBC_FROM_PKHDR(cmd->push.last_hdr_dw);
+      cmd->prev_subc = nvk_cmd_buffer_last_subchannel(cmd);
    }
 
    cmd->push.start = cmd->push.end;
@@ -236,6 +240,7 @@ nvk_cmd_buffer_push_indirect(struct nvk_cmd_buffer *cmd,
    nvk_cmd_buffer_flush_push(cmd, true);
 
    struct nvk_cmd_push push = {
+      .type = NVK_CMD_PUSH_PUSH,
       .addr = addr,
       .range = range,
       .no_prefetch = true,
@@ -364,16 +369,16 @@ nvk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
       cmd->state.inherited_pipeline_statistics =
          pBeginInfo->pInheritanceInfo->pipelineStatistics;
 
-   /* Start with a nop so we have at least something to submit */
-   struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
-   P_MTHD(p, NV90B5, NOP);
-   P_NV90B5_NOP(p, 0);
-
    if (queue_flags & VK_QUEUE_COMPUTE_BIT)
       nvk_cmd_buffer_begin_compute(cmd, pBeginInfo);
 
    if (queue_flags & VK_QUEUE_GRAPHICS_BIT)
       nvk_cmd_buffer_begin_graphics(cmd, pBeginInfo);
+
+   if (queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR)
+      nvk_cmd_buffer_begin_video_decode(cmd, pBeginInfo);
+
+   assert(!(queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR));
 
    return VK_SUCCESS;
 }
@@ -432,6 +437,8 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
        */
       util_dynarray_append_dynarray(&cmd->pushes, &other->pushes);
 
+      cmd->max_slm_per_warp_size =
+         MAX2(cmd->max_slm_per_warp_size, other->max_slm_per_warp_size);
       cmd->prev_subc = nvk_cmd_buffer_last_subchannel(other);
    }
 
@@ -601,6 +608,19 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
          barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
    }
 
+   const VkMemoryRangeBarriersInfoKHR *mem_barriers_info =
+      vk_find_struct_const(dep->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
+   if (mem_barriers_info) {
+      for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
+         const VkMemoryRangeBarrierKHR *bar = &mem_barriers_info->pMemoryRangeBarriers[i];
+         barriers |= nvk_barrier_flushes_waits(bar->srcStageMask,
+                                            bar->srcAccessMask);
+
+         if (bar->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
+            barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
+      }
+   }
+
    if (!(engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE)))
       barriers &= ~NVK_BARRIER_FLUSH_SHADER_DATA;
 
@@ -643,20 +663,25 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
          assert(!"Unknown subc");
          FALLTHROUGH;
       case SUBC_NV90B5: {
-         struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
-         P_MTHD(p, NV90B5, LINE_LENGTH_IN);
-         P_NV90B5_LINE_LENGTH_IN(p, 0);
-         P_NV90B5_LINE_COUNT(p, 0);
+         if (nvk_cmd_buffer_queue_flags(cmd) & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
+            struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+            __push_immd(p, SUBC_NV90B5, NVA16F_WFI, 0);
+         } else {
+            struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
+            P_MTHD(p, NV90B5, LINE_LENGTH_IN);
+            P_NV90B5_LINE_LENGTH_IN(p, 0);
+            P_NV90B5_LINE_COUNT(p, 0);
 
-         P_IMMD(p, NV90B5, LAUNCH_DMA, {
-            .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
-            .multi_line_enable = false,
-            .flush_enable = FLUSH_ENABLE_TRUE,
-            /* Note: FLUSH_TYPE=SYS implicitly for NVC3B5+ */
-            .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
-            .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
-            .remap_enable = REMAP_ENABLE_TRUE,
-         });
+            P_IMMD(p, NV90B5, LAUNCH_DMA, {
+               .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
+               .multi_line_enable = false,
+               .flush_enable = FLUSH_ENABLE_TRUE,
+               /* Note: FLUSH_TYPE=SYS implicitly for NVC3B5+ */
+               .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
+               .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+               .remap_enable = REMAP_ENABLE_TRUE,
+            });
+         }
          break;
       }
       }
@@ -723,6 +748,19 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
 
          if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
             barriers |= NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM;
+      }
+
+      const VkMemoryRangeBarriersInfoKHR *mem_barriers_info =
+         vk_find_struct_const(dep->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
+      if (mem_barriers_info) {
+         for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
+            const VkMemoryRangeBarrierKHR *bar = &mem_barriers_info->pMemoryRangeBarriers[i];
+            barriers |= nvk_barrier_invalidates(bar->dstStageMask,
+                                                bar->dstAccessMask);
+
+            if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
+               barriers |= NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM;
+         }
       }
    }
 
@@ -867,15 +905,14 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
                      struct vk_shader ** const shaders)
 {
    struct nvk_cmd_buffer *cmd = container_of(vk_cmd, struct nvk_cmd_buffer, vk);
-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
 
    for (uint32_t i = 0; i < stage_count; i++) {
       struct nvk_shader *shader =
          container_of(shaders[i], struct nvk_shader, vk);
 
       if (shader != NULL) {
-         nvk_device_ensure_slm(dev, shader->info.slm_size,
-                                    shader->info.crs_size);
+         uint32_t size = nak_shader_info_slm_bytes_per_warp(&shader->info);
+         cmd->max_slm_per_warp_size = MAX2(cmd->max_slm_per_warp_size, size);
       }
 
       if (stages[i] == MESA_SHADER_COMPUTE ||
@@ -884,6 +921,128 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
       else
          nvk_cmd_bind_graphics_shader(cmd, stages[i], shader);
    }
+}
+
+void
+nvk_cmd_bind_device_heaps(struct nvk_cmd_buffer *cmd)
+{
+   const bool needs_rebind =
+      cmd->state.bound_image_heap != NVK_CMD_BOUND_HEAP_DEVICE ||
+      cmd->state.bound_sampler_heap != NVK_CMD_BOUND_HEAP_DEVICE;
+
+   if (!needs_rebind)
+      return;
+
+   /* Address and size are unused in case of NVK_CMD_BOUND_HEAP_DEVICE */
+   cmd->state.bound_image_heap = NVK_CMD_BOUND_HEAP_DEVICE;
+   cmd->state.resource_heap = (struct nvk_cmd_heap_state) {
+      .addr = 0,
+      .size = 0,
+      .dirty = NVK_CMD_HEAP_DIRTY_GRAPHICS | NVK_CMD_HEAP_DIRTY_COMPUTE,
+   };
+
+   cmd->state.bound_sampler_heap = NVK_CMD_BOUND_HEAP_DEVICE;
+   cmd->state.sampler_heap = (struct nvk_cmd_heap_state) {
+      .addr = 0,
+      .size = 0,
+      .dirty = NVK_CMD_HEAP_DIRTY_GRAPHICS | NVK_CMD_HEAP_DIRTY_COMPUTE,
+   };
+}
+
+void
+nvk_cmd_flush_image_heap(struct nvk_cmd_buffer *cmd,
+                         VkPipelineBindPoint bind_point)
+{
+   struct nvk_cmd_heap_state *heap_state = &cmd->state.resource_heap;
+
+   assert(bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ||
+          bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+   const enum nvk_cmd_heap_dirty dirty_state =
+      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE
+         ? heap_state->dirty & NVK_CMD_HEAP_DIRTY_COMPUTE
+         : heap_state->dirty & NVK_CMD_HEAP_DIRTY_GRAPHICS;
+
+   if (!dirty_state)
+      return;
+
+   /* Now we are about to bind, force split pushbuf */
+   nvk_cmd_buffer_flush_push(cmd, false);
+
+   const enum nvk_cmd_push_type push_type =
+      cmd->state.bound_image_heap == NVK_CMD_BOUND_HEAP_DEVICE
+         ? NVK_CMD_PUSH_BIND_DEVICE_HEAPS
+         : NVK_CMD_PUSH_BIND_IMAGE_HEAP;
+
+   if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      struct nvk_cmd_push push = {
+         .type = push_type,
+         .bind_type = NVK_CMD_PUSH_BIND_COMPUTE,
+         .addr = heap_state->addr,
+         .range = heap_state->size,
+      };
+      util_dynarray_append(&cmd->pushes, push);
+   }
+
+   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+      struct nvk_cmd_push push = {
+         .type = push_type,
+         .bind_type = NVK_CMD_PUSH_BIND_GRAPHICS,
+         .addr = heap_state->addr,
+         .range = heap_state->size,
+      };
+      util_dynarray_append(&cmd->pushes, push);
+   }
+
+   heap_state->dirty &= ~dirty_state;
+}
+
+void
+nvk_cmd_flush_sampler_heap(struct nvk_cmd_buffer *cmd,
+                           VkPipelineBindPoint bind_point)
+{
+   struct nvk_cmd_heap_state *heap_state = &cmd->state.sampler_heap;
+
+   assert(bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ||
+          bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+   const enum nvk_cmd_heap_dirty dirty_state =
+      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE
+         ? heap_state->dirty & NVK_CMD_HEAP_DIRTY_COMPUTE
+         : heap_state->dirty & NVK_CMD_HEAP_DIRTY_GRAPHICS;
+
+   if (!dirty_state)
+      return;
+
+   /* Now we are about to bind, force split pushbuf */
+   nvk_cmd_buffer_flush_push(cmd, false);
+
+   const enum nvk_cmd_push_type push_type =
+      cmd->state.bound_sampler_heap == NVK_CMD_BOUND_HEAP_DEVICE
+         ? NVK_CMD_PUSH_BIND_DEVICE_HEAPS
+         : NVK_CMD_PUSH_BIND_SAMPLER_HEAP;
+
+   if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      struct nvk_cmd_push push = {
+         .type = push_type,
+         .bind_type = NVK_CMD_PUSH_BIND_COMPUTE,
+         .addr = heap_state->addr,
+         .range = heap_state->size,
+      };
+      util_dynarray_append(&cmd->pushes, push);
+   }
+
+   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+      struct nvk_cmd_push push = {
+         .type = push_type,
+         .bind_type = NVK_CMD_PUSH_BIND_GRAPHICS,
+         .addr = heap_state->addr,
+         .range = heap_state->size,
+      };
+      util_dynarray_append(&cmd->pushes, push);
+   }
+
+   heap_state->dirty &= ~dirty_state;
 }
 
 #define NVK_VK_GRAPHICS_STAGE_BITS (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)
@@ -1048,6 +1207,8 @@ nvk_CmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
+   nvk_cmd_bind_device_heaps(cmd);
+
    if (pBindDescriptorSetsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
       nvk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors,
                                pBindDescriptorSetsInfo);
@@ -1065,6 +1226,8 @@ nvk_CmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer,
                                 const VkDescriptorBufferBindingInfoEXT *pBindingInfos)
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+
+   nvk_cmd_bind_device_heaps(cmd);
 
    for (uint32_t i = 0; i < bufferCount; i++)
       cmd->state.descriptor_buffers[i] = pBindingInfos[i].address;
@@ -1114,6 +1277,8 @@ nvk_CmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
+   nvk_cmd_bind_device_heaps(cmd);
+
    if (pInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
       nvk_set_descriptor_buffer_offsets(cmd, &cmd->state.gfx.descriptors,
                                         pInfo);
@@ -1148,6 +1313,8 @@ nvk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
+   nvk_cmd_bind_device_heaps(cmd);
+
    if (pInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
       nvk_bind_embedded_samplers(cmd, &cmd->state.gfx.descriptors, pInfo);
    }
@@ -1173,6 +1340,8 @@ nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                          const VkPushConstantsInfoKHR *pPushConstantsInfo)
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+
+   nvk_cmd_bind_device_heaps(cmd);
 
    if (pPushConstantsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS)
       nvk_push_constants(cmd, &cmd->state.gfx.descriptors, pPushConstantsInfo);
@@ -1235,6 +1404,8 @@ nvk_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
+   nvk_cmd_bind_device_heaps(cmd);
+
    if (pPushDescriptorSetInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
       nvk_push_descriptor_set(cmd, &cmd->state.gfx.descriptors,
                               pPushDescriptorSetInfo);
@@ -1262,7 +1433,7 @@ nvk_cmd_buffer_flush_push_descriptors(struct nvk_cmd_buffer *cmd,
       struct nvk_push_descriptor_set *push_set = desc->sets[set_idx].push;
       uint64_t push_set_addr;
       result = nvk_cmd_buffer_upload_data(cmd, push_set->data,
-                                          sizeof(push_set->data),
+                                          push_set->max_buffer_size,
                                           min_cbuf_alignment,
                                           &push_set_addr);
       if (unlikely(result != VK_SUCCESS)) {
@@ -1272,10 +1443,11 @@ nvk_cmd_buffer_flush_push_descriptors(struct nvk_cmd_buffer *cmd,
 
       struct nvk_buffer_address set_addr = {
          .base_addr = push_set_addr,
-         .size = sizeof(push_set->data),
+         .size = push_set->max_buffer_size,
       };
       nvk_descriptor_state_set_root(cmd, desc, sets[set_idx], set_addr);
    }
+   desc->push_dirty = 0;
 }
 
 void
@@ -1387,6 +1559,8 @@ nvk_CmdPushDescriptorSetWithTemplate2KHR(
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout,
                   pPushDescriptorSetWithTemplateInfo->layout);
    const uint32_t set = pPushDescriptorSetWithTemplateInfo->set;
+
+   nvk_cmd_bind_device_heaps(cmd);
 
    struct nvk_descriptor_state *desc =
       nvk_get_descriptors_state(cmd, template->bind_point);

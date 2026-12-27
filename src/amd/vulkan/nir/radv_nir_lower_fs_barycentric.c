@@ -7,7 +7,6 @@
 #include "nir/nir.h"
 #include "nir/nir_builder.h"
 #include "radv_nir.h"
-#include "radv_pipeline.h"
 #include "radv_shader.h"
 
 #include "amdgfxregs.h"
@@ -15,20 +14,23 @@
 typedef struct {
    bool dynamic_rasterization_samples;
    unsigned num_rasterization_samples;
-   unsigned vgt_outprim_type;
+   unsigned num_raster_vertices_per_prim;
 } lower_fs_barycentric_state;
 
 static nir_def *
 lower_interp_center_smooth(nir_builder *b, nir_def *offset)
 {
-   nir_def *pull_model = nir_load_barycentric_model(b, 32);
+   /* ddx/ddy must execute in quad-uniform control flow. */
+   nir_builder sb = nir_builder_at(nir_before_impl(b->impl));
+
+   nir_def *pull_model = nir_load_barycentric_model(&sb, 32);
 
    nir_def *deriv_x =
-      nir_vec3(b, nir_ddx_fine(b, nir_channel(b, pull_model, 0)), nir_ddx_fine(b, nir_channel(b, pull_model, 1)),
-               nir_ddx_fine(b, nir_channel(b, pull_model, 2)));
+      nir_vec3(&sb, nir_ddx_fine(&sb, nir_channel(&sb, pull_model, 0)),
+               nir_ddx_fine(&sb, nir_channel(&sb, pull_model, 1)), nir_ddx_fine(&sb, nir_channel(&sb, pull_model, 2)));
    nir_def *deriv_y =
-      nir_vec3(b, nir_ddy_fine(b, nir_channel(b, pull_model, 0)), nir_ddy_fine(b, nir_channel(b, pull_model, 1)),
-               nir_ddy_fine(b, nir_channel(b, pull_model, 2)));
+      nir_vec3(&sb, nir_ddy_fine(&sb, nir_channel(&sb, pull_model, 0)),
+               nir_ddy_fine(&sb, nir_channel(&sb, pull_model, 1)), nir_ddy_fine(&sb, nir_channel(&sb, pull_model, 2)));
 
    nir_def *offset_x = nir_channel(b, offset, 0);
    nir_def *offset_y = nir_channel(b, offset, 1);
@@ -194,7 +196,7 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
    b->cursor = nir_after_instr(&intrin->instr);
 
    /* When the rasterization primitive isn't known at compile time (GPL), load it. */
-   if (state->vgt_outprim_type == -1) {
+   if (!state->num_raster_vertices_per_prim) {
       nir_def *vgt_outprim_type = nir_load_rasterization_primitive_amd(b);
       nir_def *res1, *res2;
 
@@ -228,17 +230,17 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
 
       new_dest = nir_if_phi(b, res1, res2);
    } else {
-      if (state->vgt_outprim_type == V_028A6C_POINTLIST) {
+      if (state->num_raster_vertices_per_prim == 1) {
          new_dest = lower_point(b);
       } else {
          interp = get_interp_param(b, state, intrin);
          p1 = nir_channel(b, interp, 0);
          p2 = nir_channel(b, interp, 1);
 
-         if (state->vgt_outprim_type == V_028A6C_LINESTRIP) {
+         if (state->num_raster_vertices_per_prim == 2) {
             new_dest = lower_line(b, p1, p2);
          } else {
-            assert(state->vgt_outprim_type == V_028A6C_TRISTRIP);
+            assert(state->num_raster_vertices_per_prim == 3);
             new_dest = lower_triangle(b, p1, p2);
          }
       }
@@ -251,12 +253,12 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
 
 bool
 radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
-                              unsigned vgt_outprim_type)
+                              unsigned num_raster_vertices_per_prim)
 {
    lower_fs_barycentric_state state = {
       .dynamic_rasterization_samples = gfx_state->dynamic_rasterization_samples,
       .num_rasterization_samples = gfx_state->ms.rasterization_samples,
-      .vgt_outprim_type = vgt_outprim_type,
+      .num_raster_vertices_per_prim = num_raster_vertices_per_prim,
    };
 
    return nir_shader_intrinsics_pass(shader, lower_load_barycentric_coord, nir_metadata_none, &state);

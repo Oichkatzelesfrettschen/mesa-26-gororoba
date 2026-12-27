@@ -76,6 +76,12 @@ vk_image_init(struct vk_device *device,
    image->usage = vk_image_usage_flags(pCreateInfo);
    image->sharing_mode = pCreateInfo->sharingMode;
 
+   /* Since VK_KHR_maintenance11, it's possible to create a concurrent image
+    * with only one queue family and this image can be considered exclusive.
+    */
+   if (pCreateInfo->queueFamilyIndexCount == 1)
+      image->sharing_mode = VK_SHARING_MODE_EXCLUSIVE;
+
    if (image->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
       const VkImageStencilUsage2CreateInfoKHR *stencil_usage2_info =
          vk_find_struct_const(pCreateInfo->pNext,
@@ -129,13 +135,13 @@ vk_image_init(struct vk_device *device,
       image->android_buffer_type = ANDROID_BUFFER_NATIVE_ALIAS;
    }
 
-   const VkExternalFormatANDROID *ext_format =
-      vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_FORMAT_ANDROID);
-   if (ext_format && ext_format->externalFormat != 0) {
+   const VkFormat external_format =
+      vk_android_get_external_format(pCreateInfo->pNext);
+   if (external_format != VK_FORMAT_UNDEFINED) {
       assert(image->format == VK_FORMAT_UNDEFINED);
       assert(image->external_handle_types &
              VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
-      vk_image_set_format(image, (VkFormat)ext_format->externalFormat);
+      vk_image_set_format(image, external_format);
    }
 
    image->ahb_format = vk_image_format_to_ahb_format(image->format);
@@ -145,6 +151,17 @@ vk_image_init(struct vk_device *device,
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_COMPRESSION_CONTROL_EXT);
    if (compr_info)
       image->compr_flags = compr_info->flags;
+
+   const VkImageAlignmentControlCreateInfoMESA *align_info =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_ALIGNMENT_CONTROL_CREATE_INFO_MESA);
+   if (align_info)
+      image->maximum_requested_alignment = align_info->maximumRequestedAlignment;
+
+   const VkImageTilingControlCreateInfoEXT *tiling_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           IMAGE_TILING_CONTROL_CREATE_INFO_EXT);
+   if (tiling_info)
+      image->tiling_control = tiling_info->tilingControl;
 }
 
 void *
@@ -1259,4 +1276,28 @@ vk_image_layout_to_usage_flags(VkImageLayout layout,
    }
 
    UNREACHABLE("Invalid image layout.");
+}
+
+bool
+vk_depth_and_stencil_layouts_equal(VkImageLayout depth_layout,
+                                   VkImageLayout stencil_layout)
+{
+   return depth_layout == stencil_layout ||
+          (depth_layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL &&
+           stencil_layout == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL) ||
+          (depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL &&
+           stencil_layout == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+}
+
+VkImageLayout
+vk_depth_to_depth_stencil_layout(VkImageLayout depth_layout)
+{
+   switch (depth_layout) {
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+      return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+      return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+   default:
+      return depth_layout;
+   }
 }

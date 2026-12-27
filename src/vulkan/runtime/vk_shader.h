@@ -45,6 +45,7 @@ struct vk_graphics_pipeline_state;
 struct vk_features;
 struct vk_physical_device;
 struct vk_pipeline;
+struct vk_pipeline_layout;
 struct vk_pipeline_robustness_state;
 struct vk_sampler_state;
 
@@ -93,6 +94,7 @@ struct vk_shader_compile_info {
     *    - VK_PIPELINE_CREATE_2_DISALLOW_OPACITY_MICROMAP_BIT_ARM
    */
    VkPipelineCreateFlags2KHR rt_flags;
+   VkShaderCreateFlagsMESA internal_flags;
    VkShaderStageFlags next_stage_mask;
    struct nir_shader *nir;
 
@@ -350,6 +352,7 @@ struct vk_device_shader_ops {
 
    /** Sets scratch size & ray query count for RT pipelines */
    void (*cmd_set_rt_state)(struct vk_command_buffer *cmd_buffer,
+                            struct vk_pipeline_layout *layout,
                             VkDeviceSize scratch_size,
                             uint32_t ray_queries,
                             const uint8_t *dynamic_descriptor_offsets);

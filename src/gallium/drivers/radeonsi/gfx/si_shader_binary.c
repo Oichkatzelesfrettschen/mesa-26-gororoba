@@ -6,6 +6,7 @@
 #include "si_shader_internal.h"
 #include "si_pipe.h"
 #include "ac_rtld.h"
+#include "ac_shader_util.h"
 
 /* Overview:
  * Helper utilities for handling radeonsi shader binaries.
@@ -198,7 +199,7 @@ static void post_upload_binary(struct si_screen *sscreen, struct si_shader *shad
       si_cp_dma_copy_buffer(upload_ctx, &shader->bo->b.b, staging, 0, staging_offset,
                             binary_size);
       si_barrier_after_simple_buffer_op(upload_ctx, 0, &shader->bo->b.b, staging);
-      si_set_barrier_flags(upload_ctx, SI_BARRIER_INV_ICACHE | SI_BARRIER_INV_L2);
+      si_set_barrier_flags(upload_ctx, AC_BARRIER_INV_ICACHE | AC_BARRIER_INV_L2);
 
 #if 0 /* debug: validate whether the copy was successful */
       uint32_t *dst_binary = malloc(binary_size);
@@ -325,7 +326,17 @@ int si_shader_binary_upload_at(struct si_screen *sscreen, struct si_shader *shad
       r = upload_binary_raw(sscreen, shader, scratch_va, dma_upload, bo_offset);
    }
 
-   shader->config.lds_size = si_calculate_needed_lds_size(sscreen->info.gfx_level, shader);
+   /* For compute/task/mesh with ACO, shader->config.lds_size is more accurate
+    * because ACO can spill using LDS. For other stages with ACO, it might be
+    * too low because ac_ngg_subgroup_info/ac_legacy_gs_subgroup_info is
+    * only initialized after compilation in si_create_shader_variant(). LLVM
+    * doesn't set shader->config.lds_size and also doesn't spill to LDS.
+    *
+    * We can select between the two depending on the stage and backend, or just
+    * MAX2() them.
+    */
+   unsigned lds_size = si_calculate_needed_lds_size(sscreen->info.gfx_level, shader);
+   shader->config.lds_size = MAX2(shader->config.lds_size, lds_size);
 
    return r;
 }
@@ -340,6 +351,10 @@ void si_shader_binary_clean(struct si_shader_binary *binary)
 {
    free((void *)binary->code_buffer);
    binary->code_buffer = NULL;
+
+   free(binary->disasm_string);
+   binary->disasm_string = NULL;
+   binary->disasm_size = 0;
 
    free(binary->llvm_ir_string);
    binary->llvm_ir_string = NULL;
@@ -383,7 +398,7 @@ static void print_disassembly(const char *disasm, size_t nbytes,
 
    if (file) {
       fprintf(file, "Shader %s disassembly:\n", name);
-      fprintf(file, "%*s", (int)nbytes, disasm);
+      fwrite(disasm, 1, nbytes, file);
    }
 }
 
@@ -502,6 +517,20 @@ static void si_shader_dump_stats(struct si_screen *sscreen, struct si_shader *sh
       ac_print_spi_ps_shader_z_format(shader->info.spi_shader_z_format, file);
       fprintf(file, "SPI_SHADER_COL_FORMAT = 0x%x\n", shader->info.spi_shader_col_format);
       ac_print_spi_ps_shader_col_format(shader->info.spi_shader_col_format, file);
+   } else if (mesa_shader_stage_is_compute(shader->selector->stage) ||
+              shader->selector->stage == MESA_SHADER_TASK) {
+      /* How many descriptors made it into user SGPRs depends on the hardware's
+       * user SGPR budget, so report the split.
+       */
+      fprintf(file,
+              "*** SHADER CONFIG ***\n"
+              "User SGPRs: %u of %u\n"
+              "Shader buffers in user SGPRs: %u\n"
+              "Images in user SGPRs: %u\n",
+              shader->info.cs_num_user_sgprs,
+              ac_get_max_user_sgprs(sscreen->info.gfx_level, true),
+              shader->info.cs_num_shaderbufs_in_user_sgprs,
+              shader->info.cs_num_images_in_user_sgprs);
    }
 
    fprintf(file,
@@ -741,6 +770,10 @@ bool si_can_dump_shader(struct si_screen *sscreen, mesa_shader_stage stage,
       [SI_DUMP_ALWAYS] = DBG(VS) | DBG(TCS) | DBG(TES) | DBG(GS) | DBG(PS) | DBG(CS) | DBG(TS) | DBG(MS),
    };
    assert(dump_type < ARRAY_SIZE(filter));
+
+   /* OpenCL kernels are created as compute shaders, so cs selects them. */
+   if (stage == MESA_SHADER_KERNEL)
+      stage = MESA_SHADER_COMPUTE;
 
    return sscreen->shader_debug_flags & (1 << stage) &&
           sscreen->shader_debug_flags & filter[dump_type];

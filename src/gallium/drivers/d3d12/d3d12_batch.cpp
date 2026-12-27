@@ -277,6 +277,8 @@ d3d12_start_batch(struct d3d12_context *ctx, struct d3d12_batch *batch)
       }
    }
 
+   batch->submit_id = ++ctx->submit_id;
+
 #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
    if (screen->max_feature_level >= D3D_FEATURE_LEVEL_11_0) {
       ID3D12DescriptorHeap* heaps[2] = { d3d12_descriptor_heap_get(batch->view_heap),
@@ -293,8 +295,6 @@ d3d12_start_batch(struct d3d12_context *ctx, struct d3d12_batch *batch)
          d3d12_enable_predication(ctx);
    }
 #endif // HAVE_GALLIUM_D3D12_GRAPHICS
-
-   batch->submit_id = ++ctx->submit_id;
 }
 
 void
@@ -315,8 +315,9 @@ d3d12_end_batch(struct d3d12_context *ctx, struct d3d12_batch *batch)
 
    mtx_lock(&screen->submit_mutex);
 
+   bool residency_ok = true;
 #ifndef _GAMING_XBOX
-   d3d12_process_batch_residency(screen, batch);
+   residency_ok = d3d12_process_batch_residency(screen, batch);
 #endif
 
    bool has_state_fixup = d3d12_context_state_resolve_submission(ctx, batch);
@@ -328,7 +329,11 @@ d3d12_end_batch(struct d3d12_context *ctx, struct d3d12_batch *batch)
       to_execute++;
       count_to_execute--;
    }
-   screen->cmdqueue->ExecuteCommandLists(count_to_execute, to_execute);
+   /* Submitting work against resources we failed to make resident would just fault */
+   if (residency_ok)
+      screen->cmdqueue->ExecuteCommandLists(count_to_execute, to_execute);
+   else
+      batch->has_errors = true;
 
    batch->fence = d3d12_create_fence(screen, true);
 
@@ -392,19 +397,25 @@ d3d12_end_batch(struct d3d12_context *ctx, struct d3d12_batch *batch)
    }
 
 #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
-   /* batch->queries is NULL when no grfx supported */
+   uint64_t fence_value = screen->fence_value;
+#endif // HAVE_GALLIUM_D3D12_GRAPHICS
+
+   mtx_unlock(&screen->submit_mutex);
+
+#ifdef HAVE_GALLIUM_D3D12_GRAPHICS
+   /* Run outside submit_mutex because d3d12_destroy_query() can lock it via
+    * d3d12_bo_unreference(). batch->queries is NULL when no grfx supported.
+    */
    if (screen->max_feature_level >= D3D_FEATURE_LEVEL_11_0) {
       set_foreach_remove(batch->queries, entry) {
          d3d12_query *query = (struct d3d12_query *)entry->key;
          if (pipe_reference(&query->reference, nullptr))
             d3d12_destroy_query(query);
          else
-            query->fence_value = screen->fence_value;
+            query->fence_value = fence_value;
       }
    }
 #endif // HAVE_GALLIUM_D3D12_GRAPHICS
-
-   mtx_unlock(&screen->submit_mutex);
 
    d3d12_screen_reclaim_completed(screen);
 }

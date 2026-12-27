@@ -46,6 +46,7 @@ typedef enum {
    nir_lower_iadd3_64 = (1 << 25),
    nir_lower_bitfield_reverse64 = (1 << 26),
    nir_lower_bitfield_extract64 = (1 << 27),
+   nir_lower_imad64 = (1 << 28),
 } nir_lower_int64_options;
 
 typedef enum {
@@ -67,7 +68,7 @@ typedef enum {
 } nir_lower_doubles_options;
 
 typedef enum {
-   nir_divergence_single_prim_per_subgroup = (1 << 0),
+   nir_divergence_single_prim_per_fs_subgroup = (1 << 0),
    nir_divergence_single_patch_per_tcs_subgroup = (1 << 1),
    nir_divergence_single_patch_per_tes_subgroup = (1 << 2),
    nir_divergence_view_index_uniform = (1 << 3),
@@ -232,6 +233,13 @@ typedef enum {
     */
    nir_io_compact_to_higher_16 = BITFIELD_BIT(13),
 
+   /**
+    * Whether nir_opt_varyings should converge non-interpolated varyings to
+    * uint type instead of float. Some hardware may not preserve bit-exact
+    * representations of float varyings even when not interpolated.
+    */
+   nir_io_non_interpolated_as_uint = BITFIELD_BIT(14),
+
    /* Options affecting the GLSL compiler or Gallium are below. */
 
    /**
@@ -313,8 +321,6 @@ typedef struct nir_shader_compiler_options {
    bool lower_ufind_msb;
    /** Lowers find_lsb to ufind_msb and logic ops */
    bool lower_find_lsb;
-   bool lower_uadd_carry;
-   bool lower_usub_borrow;
    /** Lowers imul_high/umul_high to 16-bit multiplies and carry operations. */
    bool lower_mul_high;
    bool lower_mul_high16;
@@ -351,9 +357,6 @@ typedef struct nir_shader_compiler_options {
     * implement IEEE-754-2019 semantics for signed zero.
     */
    bool lower_fminmax_signed_zero;
-
-   /* lower fdph to fdot4 */
-   bool lower_fdph;
 
    /* Does the native fdot instruction replicate its result for four
     * components?  If so, then opt_algebraic_late will turn all fdotN
@@ -521,12 +524,6 @@ typedef struct nir_shader_compiler_options {
    bool lower_iadd_sat;
 
    /**
-    * Set if imul_32x16 and umul_32x16 should be lowered to simple
-    * arithmetic.
-    */
-   bool lower_mul_32x16;
-
-   /**
     * Set if bf2f and f2bf should be lowered to arithmetic.
     */
    bool lower_bfloat16_conversions;
@@ -621,8 +618,20 @@ typedef struct nir_shader_compiler_options {
    /** Backend supports umul_16x16. */
    bool has_umul_16x16;
 
+   /** Backend supports imul_32x16. */
+   bool has_imul_32x16;
+
+   /** Backend supports umul_32x16. */
+   bool has_umul_32x16;
+
    /** Backend supports 32-bit imad */
    bool has_imad32;
+
+   /** Backend supports 16-bit imad */
+   bool has_imad16;
+
+   /** Backend supports 8-bit imad */
+   bool has_imad8;
 
    /** Backend supports umad24, if not set  umad24 will automatically be lowered
     * to imul with masked inputs and iadd */
@@ -736,6 +745,9 @@ typedef struct nir_shader_compiler_options {
    /** Backend supports load_global_bounded intrinsics. */
    bool has_load_global_bounded;
 
+   /** Backend supports store_global_bounded intrinsics. */
+   bool has_store_global_bounded;
+
    /** Backend supports load/store_global_offset*/
    bool has_global_offset;
 
@@ -747,6 +759,12 @@ typedef struct nir_shader_compiler_options {
 
    /** Backend supports atomic load/store. */
    bool has_atomic_load_store;
+
+   /** Backend supports bffmad_mixed_ir3 */
+   bool has_bffmad_mixed_ir3;
+
+   /** Backend supports fdph_replicated */
+   bool has_fdph;
 
    /**
     * Is this the Intel vec4 backend?
@@ -778,6 +796,42 @@ typedef struct nir_shader_compiler_options {
    unsigned max_unroll_iterations;
    unsigned max_unroll_iterations_aggressive;
    unsigned max_unroll_iterations_fp64;
+
+   /** Register pressure a loop can be under before nir_opt_gcm stops moving
+    * instructions out of it for free.
+    *
+    * Pressure is counted in 32-bit slots, as the number of components live at
+    * the busiest point in the loop.  A loop below this has registers going
+    * spare, so holding one more value across it costs nothing and GCM will
+    * hoist without asking what the move frees up.  Above it every move has to
+    * pay for itself out of the sources it stops keeping alive.
+    *
+    * How far below the register file this wants to sit depends on the
+    * hardware: on a target that compiles the same NIR at several SIMD widths
+    * it has to leave room for the widest one, where each component costs
+    * several registers.  It is worth measuring before turning it on.
+    *
+    * Zero, the default, leaves GCM guessing at how much room a loop has from
+    * how many instructions are in it, which is cheaper but a good deal less
+    * accurate.
+    */
+   unsigned max_gcm_loop_pressure;
+
+   /* What a value that varies between SIMD lanes costs, relative to one that
+    * doesn't, when weighing a loop against max_gcm_loop_pressure.
+    *
+    * A target that compiles the same NIR at several SIMD widths sees a
+    * divergent value take a register per lane, so its cost doubles with every
+    * step up in width, while a value that is the same in every lane costs what
+    * it costs whatever the width.  Setting this to the number of registers a
+    * divergent component takes at the widest width worth protecting is what
+    * keeps a loop that fits at the width GCM is looking at from overflowing the
+    * register file at a wider one.
+    *
+    * Zero and one both mean no scaling, which is right for a target that
+    * compiles at a single width.  Above one, GCM needs nir_metadata_divergence.
+    */
+   unsigned gcm_divergent_pressure_scale;
 
    bool lower_uniforms_to_ubo;
 
@@ -907,6 +961,9 @@ typedef struct nir_shader_compiler_options {
     */
    unsigned skip_lower_packing_ops;
 
+   /** Backend supports tanh. */
+   bool has_tanh;
+
    /** Driver callback where drivers can define how to lower mediump.
     *  Used by nir_lower_io_passes.
     */
@@ -975,6 +1032,19 @@ typedef struct nir_shader_compiler_options {
 
    /** Maximum compute shader / kernel dispatchable work size. */
    unsigned max_workgroup_count[3];
+
+   /**
+    * When set, precise OpenCL log/log2/exp2 are emitted directly as
+    * nir_op_flog2/nir_op_fexp2 (hardware transcendentals) instead of going
+    * through the libclc software polynomial implementation.
+    *
+    * Drivers should only set this when their fp32 log2/exp2 units meet the
+    * OpenCL ULP budget for these functions: 3 ULP for FULL_PROFILE and 4 ULP
+    * for EMBEDDED_PROFILE. Note that rusticl auto-selects between the two
+    * profiles based on hardware capabilities, so a driver enabling this must
+    * meet the budget of whichever profile it targets.
+    */
+   bool has_cl_log2_exp2;
 } nir_shader_compiler_options;
 
 #ifdef __cplusplus

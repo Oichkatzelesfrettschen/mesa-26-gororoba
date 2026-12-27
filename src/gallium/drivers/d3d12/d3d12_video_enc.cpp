@@ -157,6 +157,34 @@ d3d12_video_encoder_flush(struct pipe_video_codec *codec)
       }
 #endif
 
+      // Use GPU-side SignalBarrier when fence barriers tier 1+ is supported
+      bool bUsesFenceBarrierSignal = (d3d12_screen_has_fence_barriers(pD3D12Enc->m_pD3D12Screen, D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE) &&
+                                      pD3D12Enc->m_spEncodeCommandList5 &&
+                                      pD3D12Enc->m_spResolveCommandList5);
+
+      if (bUsesFenceBarrierSignal) {
+         D3D12_GLOBAL_BARRIER signalGlobalBarrier = {
+            D3D12_BARRIER_SYNC_VIDEO_ENCODE,
+            D3D12_BARRIER_SYNC_NONE,
+            D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE,
+            D3D12_BARRIER_ACCESS_GLOBAL,
+         };
+         D3D12_BARRIER_GROUP signalBarrierGroup = { D3D12_BARRIER_TYPE_GLOBAL, 1 };
+         signalBarrierGroup.pGlobalBarriers = &signalGlobalBarrier;
+
+         pD3D12Enc->m_spEncodeCommandList5->SignalBarrier(
+            1,
+            &signalBarrierGroup,
+            pD3D12Enc->m_spLastSliceFence.Get(),
+            pD3D12Enc->m_LastSliceFenceValue);
+
+         pD3D12Enc->m_spResolveCommandList5->SignalBarrier(
+            1,
+            &signalBarrierGroup,
+            pD3D12Enc->m_spFence.Get(),
+            pD3D12Enc->m_fenceValue);
+      }
+
       hr = pD3D12Enc->m_spEncodeCommandList->Close();
       if (FAILED(hr)) {
          debug_printf("[d3d12_video_encoder] d3d12_video_encoder_flush - Can't close command list with HR %x\n", (unsigned)hr);
@@ -171,11 +199,22 @@ d3d12_video_encoder_flush(struct pipe_video_codec *codec)
 
       ID3D12CommandList *ppCommandLists[1] = { pD3D12Enc->m_spEncodeCommandList.Get() };
       pD3D12Enc->m_spEncodeCommandQueue->ExecuteCommandLists(1, ppCommandLists);
-      pD3D12Enc->m_spEncodeCommandQueue->Signal(pD3D12Enc->m_spLastSliceFence.Get(), pD3D12Enc->m_LastSliceFenceValue);
+
+      if (!bUsesFenceBarrierSignal)
+      {
+         // Fallback: queue-level Signal when fence barriers not supported
+         pD3D12Enc->m_spEncodeCommandQueue->Signal(pD3D12Enc->m_spLastSliceFence.Get(), pD3D12Enc->m_LastSliceFenceValue);
+      }
+
       ID3D12CommandList *ppCommandLists2[1] = { pD3D12Enc->m_spResolveCommandList.Get() };
       pD3D12Enc->m_spResolveCommandQueue->Wait(pD3D12Enc->m_spLastSliceFence.Get(), pD3D12Enc->m_LastSliceFenceValue);
       pD3D12Enc->m_spResolveCommandQueue->ExecuteCommandLists(1, ppCommandLists2);
-      pD3D12Enc->m_spResolveCommandQueue->Signal(pD3D12Enc->m_spFence.Get(), pD3D12Enc->m_fenceValue);
+
+      if (!bUsesFenceBarrierSignal)
+      {
+         // Fallback: queue-level Signal when fence barriers not supported
+         pD3D12Enc->m_spResolveCommandQueue->Signal(pD3D12Enc->m_spFence.Get(), pD3D12Enc->m_fenceValue);
+      }
       
 #ifdef MESA_DEBUG
       // Validate device was not removed
@@ -214,6 +253,12 @@ d3d12_video_encoder_sync_completion(struct pipe_video_codec *codec,
       HRESULT hr = S_OK;
 
       auto &pool_entry = pD3D12Enc->m_inflightResourcesPool[pool_index];
+      // Command objects are NULL if destroy runs from a failed creation path
+      if (!pool_entry.m_CompletionFence ||
+          !pool_entry.m_spCommandAllocator ||
+          !pool_entry.m_spResolveCommandAllocator)
+         return false;
+
       if (!d3d12_fence_finish(pool_entry.m_CompletionFence.get(), timeout_ns))
          return false;
 
@@ -283,8 +328,13 @@ d3d12_video_encoder_destroy(struct pipe_video_codec *codec)
    if(pD3D12Enc->m_bPendingWorkNotFlushed){
       size_t pool_index = d3d12_video_encoder_pool_current_index(pD3D12Enc);
       d3d12_video_encoder_flush(codec);
-      d3d12_video_encoder_sync_completion(codec, pool_index, OS_TIMEOUT_INFINITE);
+      d3d12_fence_finish(pD3D12Enc->m_inflightResourcesPool[pool_index].m_CompletionFence.get(), OS_TIMEOUT_INFINITE);
    }
+
+   // Reset batches before destroying the encoder
+   // to avoid leaving command allocators in a non-reset state
+   for (uint32_t i = 0; i < pD3D12Enc->m_MaxQueueAsyncDepth; ++i)
+      (void) d3d12_video_encoder_sync_completion(codec, i, 0);
 
    if (pD3D12Enc->m_SliceHeaderRepackBuffer)
       pD3D12Enc->m_screen->resource_destroy(pD3D12Enc->m_screen, pD3D12Enc->m_SliceHeaderRepackBuffer);
@@ -749,8 +799,8 @@ d3d12_video_encoder_update_picparams_tracking(struct d3d12_video_encoder *pD3D12
                                               struct pipe_video_buffer *  srcTexture,
                                               struct pipe_picture_desc *  picture)
 {
-      D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1 currentPicParams =
-         d3d12_video_encoder_get_current_picture_param_settings(pD3D12Enc);
+   d3d12_video_encoder_picture_control_codec_data_mutable currentPicParams =
+      d3d12_video_encoder_get_current_picture_param_settings_mutable(pD3D12Enc);
 
    enum pipe_video_format codec = u_reduce_video_profile(pD3D12Enc->base.profile);
    bool bUsedAsReference = false;
@@ -1244,11 +1294,12 @@ d3d12_video_encoder_get_current_picture_param_settings_legacy(struct d3d12_video
    return curPicParamsData;
 }
 
-D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1
-d3d12_video_encoder_get_current_picture_param_settings(struct d3d12_video_encoder *pD3D12Enc)
+template <typename T>
+static T
+d3d12_video_encoder_get_current_picture_param_settings_impl(struct d3d12_video_encoder *pD3D12Enc)
 {
    enum pipe_video_format codec = u_reduce_video_profile(pD3D12Enc->base.profile);
-   D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1 curPicParamsData = {};
+   T curPicParamsData = {};
    switch (codec) {
 #if VIDEO_CODEC_H264ENC
       case PIPE_VIDEO_FORMAT_MPEG4_AVC:
@@ -1277,6 +1328,20 @@ d3d12_video_encoder_get_current_picture_param_settings(struct d3d12_video_encode
       } break;
    }
    return curPicParamsData;
+}
+
+D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1
+d3d12_video_encoder_get_current_picture_param_settings(struct d3d12_video_encoder *pD3D12Enc)
+{
+   return d3d12_video_encoder_get_current_picture_param_settings_impl<
+      D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1>(pD3D12Enc);
+}
+
+d3d12_video_encoder_picture_control_codec_data_mutable
+d3d12_video_encoder_get_current_picture_param_settings_mutable(struct d3d12_video_encoder *pD3D12Enc)
+{
+   return d3d12_video_encoder_get_current_picture_param_settings_impl<
+      d3d12_video_encoder_picture_control_codec_data_mutable>(pD3D12Enc);
 }
 
 D3D12_VIDEO_ENCODER_RATE_CONTROL
@@ -1838,8 +1903,25 @@ bool d3d12_video_encoder_negotiate_requested_features_and_d3d12_driver_caps(stru
 
       /* Try fallback for multi-slice/tile not supported with single subregion mode */
       if ((capEncoderSupportData.ValidationFlags & D3D12_VIDEO_ENCODER_VALIDATION_FLAG_SUBREGION_LAYOUT_MODE_NOT_SUPPORTED) != 0) {
-         pD3D12Enc->m_currentEncodeConfig.m_encoderSliceConfigMode = D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_FULL_FRAME;
-         debug_printf("[d3d12_video_encoder] WARNING: Requested slice/tile mode not supported by driver, will continue encoding with single subregion encoding.\n");
+         // First try FULL_FRAME as the natural single-subregion fallback for multi-slice/tile modes.
+         // If FULL_FRAME itself is not supported, fall back further to AUTO
+         if (d3d12_video_encoder_check_subregion_mode_support(
+               pD3D12Enc, D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_FULL_FRAME)) {
+            pD3D12Enc->m_currentEncodeConfig.m_encoderSliceConfigMode =
+               D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_FULL_FRAME;
+            debug_printf("[d3d12_video_encoder] WARNING: Requested slice/tile mode not supported by driver, "
+                         "falling back to FULL_FRAME single subregion encoding.\n");
+         } else if (d3d12_video_encoder_check_subregion_mode_support(
+                     pD3D12Enc, D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_AUTO)) {
+            pD3D12Enc->m_currentEncodeConfig.m_encoderSliceConfigMode =
+               D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_AUTO;
+            debug_printf("[d3d12_video_encoder] WARNING: Requested slice/tile mode not supported by driver, "
+                         " FULL_FRAME subregion mode not supported by driver either, "
+                         " falling back to AUTO subregion mode.\n");
+         } else {
+            debug_printf("[d3d12_video_encoder] WARNING: Neither FULL_FRAME nor AUTO subregion modes are "
+                         "supported, subregion mode fallback unavailable.\n");
+         }
       }
 
       ///
@@ -2346,6 +2428,15 @@ d3d12_video_encoder_update_current_encoder_config_state(struct d3d12_video_encod
 #if VIDEO_CODEC_AV1ENC
       case PIPE_VIDEO_FORMAT_AV1:
       {
+         d3d12_video_encoder_update_output_stats_resources(pD3D12Enc,
+                                                           ((struct pipe_av1_enc_picture_desc *)picture)->gpu_stats_qp_map,
+                                                           ((struct pipe_av1_enc_picture_desc *)picture)->gpu_stats_satd_map,
+                                                           ((struct pipe_av1_enc_picture_desc *)picture)->gpu_stats_rc_bitallocation_map,
+                                                           ((struct pipe_av1_enc_picture_desc *)picture)->gpu_stats_psnr);
+
+         d3d12_video_encoder_update_move_rects(pD3D12Enc, ((struct pipe_av1_enc_picture_desc *)picture)->move_info);
+         d3d12_video_encoder_update_dirty_rects(pD3D12Enc, ((struct pipe_av1_enc_picture_desc *)picture)->dirty_info);
+
          d3d12_video_encoder_update_qpmap_input(pD3D12Enc, ((struct pipe_av1_enc_picture_desc *) picture)->input_qpmap_info,
                                                            ((struct pipe_av1_enc_picture_desc *)picture)->roi,
                                                            ((struct pipe_av1_enc_picture_desc *)picture)->temporal_id);
@@ -2396,7 +2487,13 @@ d3d12_video_encoder_create_command_objects(struct d3d12_video_encoder *pD3D12Enc
       return false;
    }
 
-   hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&pD3D12Enc->m_spFence));
+   D3D12_FENCE_FLAGS fenceFlags = D3D12_FENCE_FLAG_NONE;
+   if (d3d12_screen_has_fence_barriers(pD3D12Enc->m_pD3D12Screen, D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE))
+   {
+      fenceFlags = (D3D12_FENCE_FLAG_ALLOW_COMMAND_LIST_BARRIERS | D3D12_FENCE_FLAG_ALLOW_QUEUE_AND_CPU_SYNC);
+   }
+
+   hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, fenceFlags, IID_PPV_ARGS(&pD3D12Enc->m_spFence));
    if (FAILED(hr)) {
       debug_printf(
          "[d3d12_video_encoder] d3d12_video_encoder_create_command_objects - Call to CreateFence failed with HR %x\n",
@@ -2404,7 +2501,7 @@ d3d12_video_encoder_create_command_objects(struct d3d12_video_encoder *pD3D12Enc
       return false;
    }
 
-   hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&pD3D12Enc->m_spResidencyFence));
+   hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&pD3D12Enc->m_spResidencyFence));
    if (FAILED(hr)) {
       debug_printf(
          "[d3d12_video_encoder] d3d12_video_encoder_create_command_objects - Call to CreateFence failed with HR %x\n",
@@ -2412,7 +2509,7 @@ d3d12_video_encoder_create_command_objects(struct d3d12_video_encoder *pD3D12Enc
       return false;
    }
 
-   hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&pD3D12Enc->m_spLastSliceFence));
+   hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, fenceFlags, IID_PPV_ARGS(&pD3D12Enc->m_spLastSliceFence));
    if (FAILED(hr)) {
       debug_printf(
          "[d3d12_video_encoder] d3d12_video_encoder_create_command_objects - Call to CreateFence failed with HR %x\n",
@@ -2488,6 +2585,14 @@ d3d12_video_encoder_create_command_objects(struct d3d12_video_encoder *pD3D12Enc
    // Cache ID3D12VideoEncodeCommandList4 interface for ResolveEncoderOutputMetadata1 optimization
    pD3D12Enc->m_spResolveCommandList->QueryInterface(IID_PPV_ARGS(pD3D12Enc->m_spResolveCommandList4.GetAddressOf()));
 
+   if (d3d12_screen_has_fence_barriers(pD3D12Enc->m_pD3D12Screen, D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE))
+   {
+      // Cache ID3D12VideoEncodeCommandList5 interfaces for SignalBarrier
+      pD3D12Enc->m_spEncodeCommandList->QueryInterface(IID_PPV_ARGS(pD3D12Enc->m_spEncodeCommandList5.GetAddressOf()));
+      pD3D12Enc->m_spResolveCommandList->QueryInterface(IID_PPV_ARGS(pD3D12Enc->m_spResolveCommandList5.GetAddressOf()));
+      assert(pD3D12Enc->m_spEncodeCommandList5 && pD3D12Enc->m_spResolveCommandList5);
+   }
+
    return true;
 }
 
@@ -2506,7 +2611,6 @@ UINT d3d12_video_encoder_calculate_max_output_compressed_bitstream_size(
 
    const UINT MIN_BUFFER_SIZE = 256 * 1024; // 256KB minimum buffer size
    const UINT MAX_BUFFER_SIZE = 20 * 1024 * 1024; // Maximum buffer size of 20MB
-   const float EXPECTED_COMPRESSION_FACTOR = 2.0f; // Assume 50% of calculated size after compression of raw pixel sizes
 
    UINT alignedWidth = (uiWidth + 15) & ~15;
    UINT alignedHeight = (uiHeight + 15) & ~15;
@@ -2529,9 +2633,6 @@ UINT d3d12_video_encoder_calculate_max_output_compressed_bitstream_size(
          bufferSize = (((alignedHeight) * (alignedWidth) * 15) >> 3);
          break;
    }
-
-   // Apply EXPECTED_COMPRESSION_FACTOR constant (% of calculated size)
-   bufferSize = static_cast<UINT>(std::ceil(bufferSize / EXPECTED_COMPRESSION_FACTOR));
 
    // Clamp buffer size between minimum and maximum limits
    bufferSize = std::max(MIN_BUFFER_SIZE, std::min(bufferSize, MAX_BUFFER_SIZE));
@@ -2944,6 +3045,10 @@ d3d12_video_encoder_begin_frame(struct pipe_video_codec * codec,
       d3d12_fence_finish(pD3D12Enc->m_inflightResourcesPool[current_pool_index].m_CompletionFence.get(), OS_TIMEOUT_INFINITE);
    }
 
+   // Opportunistically reset batches
+   for (uint32_t i = 0; i < pD3D12Enc->m_MaxQueueAsyncDepth; ++i)
+      (void) d3d12_video_encoder_sync_completion(codec, i, 0);
+
    if (!d3d12_video_encoder_reconfigure_session(pD3D12Enc, target, picture)) {
       debug_printf("[d3d12_video_encoder] d3d12_video_encoder_begin_frame - Failure on "
                       "d3d12_video_encoder_reconfigure_session\n");
@@ -3059,14 +3164,6 @@ d3d12_video_encoder_calculate_max_slices_count_in_output(
    }
 
    return maxSlices;
-}
-
-static inline bool
-d3d12_buffer_maps_directly(pipe_resource *buffer)
-{
-   return buffer->target == PIPE_BUFFER &&
-          buffer->usage != PIPE_USAGE_DEFAULT &&
-          buffer->usage != PIPE_USAGE_IMMUTABLE;
 }
 
 void
@@ -3682,8 +3779,8 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
    }
 
    // Update current frame pic params state after reconfiguring above.
-   D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1 currentPicParams =
-      d3d12_video_encoder_get_current_picture_param_settings(pD3D12Enc);
+   d3d12_video_encoder_picture_control_codec_data_mutable currentPicParams =
+      d3d12_video_encoder_get_current_picture_param_settings_mutable(pD3D12Enc);
 
    if (!pD3D12Enc->m_upDPBManager->get_current_frame_picture_control_data(currentPicParams)) {
       debug_printf("[d3d12_video_encoder_encode_bitstream] get_current_frame_picture_control_data failed!\n");
@@ -3731,16 +3828,19 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
    if (pD3D12Enc->m_spEncodeCommandList4 && pD3D12Enc->m_spResolveCommandList4) {
 
       // Update current frame pic params state after reconfiguring above.
-      D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1 currentPicParams =
-         d3d12_video_encoder_get_current_picture_param_settings(pD3D12Enc);
+      d3d12_video_encoder_picture_control_codec_data_mutable currentPicParamsMutable =
+         d3d12_video_encoder_get_current_picture_param_settings_mutable(pD3D12Enc);
 
-      if (!pD3D12Enc->m_upDPBManager->get_current_frame_picture_control_data(currentPicParams)) {
+      if (!pD3D12Enc->m_upDPBManager->get_current_frame_picture_control_data(currentPicParamsMutable)) {
          debug_printf("[d3d12_video_encoder_encode_bitstream] get_current_frame_picture_control_data failed!\n");
          pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
          pD3D12Enc->m_spEncodedFrameMetadata[d3d12_video_encoder_metadata_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
          assert(false);
          return;
       }
+
+      const D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1 currentPicParams =
+         d3d12_video_encoder_get_current_picture_param_settings(pD3D12Enc);
 
       D3D12_VIDEO_ENCODER_DIRTY_REGIONS dirtyRegions = { };
       dirtyRegions.MapSource = pD3D12Enc->m_currentEncodeConfig.m_DirtyRectsDesc.MapSource;
@@ -4192,29 +4292,6 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
                   hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionFences[i]));
                   if (FAILED(hr)) {
                      debug_printf("CreateFence failed with HR %x\n", (unsigned)hr);
-                     pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
-                     pD3D12Enc->m_spEncodedFrameMetadata[d3d12_video_encoder_metadata_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
-                     assert(false);
-                     return;
-                  }
-               }
-               else if (pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionFenceValues[i] > 0)
-               {
-                  // The ID3D12Fence objects in pspSubregionFences are reused across frames, but the
-                  // d3d12_fence wrappers (pSubregionPipeFences) are recreated each frame via
-                  // d3d12_create_fence_raw which calls SetEventOnCompletion. When a fence was never
-                  // GPU-signaled (e.g. AUTO slice mode in prev frame produced fewer slices than allocated),
-                  // the previous SetEventOnCompletion registration remains orphaned inside the ID3D12Fence.
-                  // CloseHandle on the event handle (in destroy_fence) does NOT unregister it.
-                  // CPU-signal to (new_value - 1) to flush any stale registration without
-                  // satisfying the upcoming new one.
-                  // At this point, the previous frame is guaranteed to be completed since when
-                  // reusing current_metadata_slot, we only pick slots for frames that are already
-                  // fully completed signaled (i.e. completed) as per the logic in d3d12_video_encoder_begin_frame.
-                  hr = pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionFences[i]->Signal(
-                     pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionFenceValues[i] - 1);
-                  if (FAILED(hr)) {
-                     debug_printf("ID3D12Fence::Signal failed with HR %x\n", (unsigned)hr);
                      pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
                      pD3D12Enc->m_spEncodedFrameMetadata[d3d12_video_encoder_metadata_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
                      assert(false);
@@ -5220,6 +5297,13 @@ int d3d12_video_encoder_get_encode_headers([[maybe_unused]] struct pipe_video_co
                                                       postEncodeHeadersNeeded,
                                                       preEncodeGeneratedHeadersByteSize,
                                                       pWrittenCodecUnitsSizes);
+#if VIDEO_CODEC_AV1ENC
+   if (postEncodeHeadersNeeded) {
+      preEncodeGeneratedHeadersByteSize =
+         d3d12_video_encoder_build_codec_sequence_headers_av1(pD3D12Enc, pWrittenCodecUnitsSizes);
+   }
+#endif
+
    if (preEncodeGeneratedHeadersByteSize > *bitstream_buf_size)
       return ENOMEM;
 
@@ -5288,21 +5372,14 @@ d3d12_video_encoder_update_picparams_region_of_interest_qpmap(struct d3d12_video
 }
 
 int
-d3d12_video_encoder_fence_wait(struct pipe_video_codec *codec,
+d3d12_video_encoder_fence_wait([[maybe_unused]] struct pipe_video_codec *codec,
                                struct pipe_fence_handle *_fence,
                                uint64_t timeout)
 {
-   struct d3d12_video_encoder *pD3D12Enc = (struct d3d12_video_encoder *) codec;
-   assert(pD3D12Enc);
    struct d3d12_fence *fence = (struct d3d12_fence *) _fence;
    assert(fence);
 
    bool wait_res = d3d12_fence_finish(fence, timeout);
-   if (wait_res) {
-      // Opportunistically reset batches
-      for (uint32_t i = 0; i < pD3D12Enc->m_MaxQueueAsyncDepth; ++i)
-         d3d12_video_encoder_sync_completion(codec, i, 0);
-   }
 
    // Return semantics based on p_video_codec interface
    // ret == 0 -> Encode in progress

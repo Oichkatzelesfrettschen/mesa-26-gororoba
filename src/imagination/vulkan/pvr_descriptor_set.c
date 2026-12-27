@@ -102,6 +102,9 @@ static unsigned pvr_descriptor_size(VkDescriptorType type)
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
       return sizeof(struct pvr_image_descriptor);
 
+   case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+      return 1u;
+
    default:
       mesa_loge("Unsupported descriptor type %s.\n",
                 vk_DescriptorType_to_str(type));
@@ -116,29 +119,12 @@ VkResult pvr_CreateDescriptorSetLayout(
    VkDescriptorSetLayout *pSetLayout)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
-   VkDescriptorSetLayoutBinding *bindings;
    uint32_t binding_count = 0;
    uint32_t immutable_sampler_count = 0;
    uint32_t dynamic_buffer_count = 0;
    uint32_t descriptor_count = 0;
    VkResult result = VK_SUCCESS;
-   const VkDescriptorSetLayoutBindingFlagsCreateInfo *binding_flags_create_info =
-      NULL;
-   VkDescriptorBindingFlags *binding_flags = NULL;
-
-   assert(pCreateInfo->sType ==
-          VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
-
-   vk_foreach_struct_const (ext, pCreateInfo->pNext) {
-      switch (ext->sType) {
-      case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO:
-         binding_flags_create_info =
-            (const VkDescriptorSetLayoutBindingFlagsCreateInfo *)ext;
-         break;
-      default:
-         vk_debug_ignored_stype(ext->sType);
-      }
-   }
+   struct vk_sorted_bindings *sorted;
 
    for (unsigned u = 0; u < pCreateInfo->bindingCount; ++u) {
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[u];
@@ -151,15 +137,12 @@ VkResult pvr_CreateDescriptorSetLayout(
          dynamic_buffer_count += binding->descriptorCount;
    }
 
-   result = vk_create_sorted_bindings(pCreateInfo->pBindings,
-                                      pCreateInfo->bindingCount,
-                                      &bindings,
-                                      binding_flags_create_info,
-                                      &binding_flags);
+   result = vk_create_sorted_bindings(&device->vk, pCreateInfo, pAllocator, &sorted);
 
    if (result != VK_SUCCESS)
       return vk_error(device, result);
 
+   const VkDescriptorSetLayoutBinding *bindings = sorted->bindings;
    if (bindings)
       binding_count = bindings[pCreateInfo->bindingCount - 1].binding + 1;
 
@@ -216,7 +199,7 @@ VkResult pvr_CreateDescriptorSetLayout(
 
       layout_binding->type = binding->descriptorType;
 
-      layout_binding->flags = binding_flags ? binding_flags[b] : 0;
+      layout_binding->flags = sorted->flags[b];
 
       layout_binding->descriptor_count = binding->descriptorCount;
       layout_binding->stage_flags = binding->stageFlags;
@@ -239,15 +222,14 @@ VkResult pvr_CreateDescriptorSetLayout(
 
    assert(dynamic_buffer_count == dynamic_buffer_idx);
 
-   free(bindings);
-   free(binding_flags);
+   vk_destroy_sorted_bindings(&device->vk, pAllocator, sorted);
 
    *pSetLayout = pvr_descriptor_set_layout_to_handle(layout);
 
    return VK_SUCCESS;
 
 err_free_bindings:
-   free(bindings);
+   vk_destroy_sorted_bindings(&device->vk, pAllocator, sorted);
 
    return result;
 }
@@ -309,6 +291,12 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
 
    util_vma_heap_init(&pool->heap, pool->pvr_bo->dev_addr.addr, bo_size);
 
+   pvr_address_binding_report(device,
+                              &pool->base,
+                              pool->pvr_bo->dev_addr.addr,
+                              pool->pvr_bo->size,
+                              VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+
    *pDescriptorPool = pvr_descriptor_pool_to_handle(pool);
 
    return VK_SUCCESS;
@@ -349,8 +337,14 @@ static void pvr_free_descriptor_set(struct pvr_device *device,
 {
    list_del(&set->link);
    vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
-   if (set->size > 0)
+   if (set->size > 0) {
+      pvr_address_binding_report(device,
+                                 &set->base,
+                                 set->dev_addr.addr,
+                                 set->size,
+                                 VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
       pvr_pool_free(pool, &set->dev_addr, set->size);
+   }
    vk_object_free(&device->vk, &pool->alloc, set);
 }
 
@@ -370,6 +364,12 @@ void pvr_DestroyDescriptorPool(VkDevice _device,
                              link) {
       pvr_free_descriptor_set(device, pool, set);
    }
+
+   pvr_address_binding_report(device,
+                              &pool->base,
+                              pool->pvr_bo->dev_addr.addr,
+                              pool->pvr_bo->size,
+                              VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
 
    util_vma_heap_finish(&pool->heap);
    pvr_bo_suballoc_free(pool->pvr_bo);
@@ -441,6 +441,14 @@ pvr_descriptor_set_create(struct pvr_device *device,
    enum pvr_device_arch arch = device->pdevice->dev_info.ident.arch;
    PVR_ARCH_DISPATCH(descriptor_set_write_immutable_samplers, arch, layout, set);
 
+   if (set->size > 0) {
+      pvr_address_binding_report(device,
+                                 &set->base,
+                                 set->dev_addr.addr,
+                                 set->size,
+                                 VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+   }
+
    *descriptor_set_out = set;
 
    return VK_SUCCESS;
@@ -461,8 +469,8 @@ pvr_AllocateDescriptorSets(VkDevice _device,
    VkResult result;
    uint32_t i;
 
-   vk_foreach_struct_const (ext, pAllocateInfo->pNext) {
-      vk_debug_ignored_stype(ext->sType);
+   vk_foreach_struct_const (sType, ext, pAllocateInfo->pNext) {
+      vk_debug_ignored_stype(sType);
    }
 
    for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {

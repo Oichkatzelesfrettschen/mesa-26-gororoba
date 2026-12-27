@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import struct
 import subprocess
@@ -73,7 +74,9 @@ def configured_build(tmp_path: Path) -> Path:
         optimization="2",
         valgrind="disabled",
         libunwind="disabled",
+        llvm="enabled",
     )
+    options["draw-use-llvm"] = True
     (builddir / "meson-info/intro-buildoptions.json").write_text(
         json.dumps([{"name": name, "value": value} for name, value in options.items()])
     )
@@ -94,6 +97,38 @@ def configured_build(tmp_path: Path) -> Path:
         )
     )
     return builddir
+
+
+@pytest.mark.parametrize(
+    ("option", "value"), [("llvm", "disabled"), ("draw-use-llvm", False)]
+)
+def test_release_package_needs_llvm_vertex_shaders(
+    configured_build: Path, option: str, value: object
+) -> None:
+    path = configured_build / "meson-info/intro-buildoptions.json"
+    rows = json.loads(path.read_text())
+    for row in rows:
+        if row["name"] == option:
+            row["value"] = value
+    path.write_text(json.dumps(rows))
+    with pytest.raises(ValueError, match=f"package {option} disagrees"):
+        layout.check_configuration(configured_build)
+
+
+def test_package_versions_follow_the_source_version() -> None:
+    # pacman sorts 27.0.0devel below 27.0.0, and a hyphen is not allowed.
+    version = (ROOT.parent / "VERSION").read_text().strip().replace("-", "")
+    recipes = sorted((ROOT / "packaging").glob("mesa-gororoba*/PKGBUILD"))
+    assert recipes
+    for recipe in recipes:
+        assignments = re.findall(r"^\s*pkgver\+?=(.*)$", recipe.read_text(), re.M)
+        assert assignments == [version], recipe
+
+
+def test_session_files_leave_the_vertex_backend_to_the_build() -> None:
+    for name in ("90-mesa-gororoba-r300.conf", "mesa-gororoba-env.sh"):
+        text = (ROOT / "packaging/mesa-gororoba" / name).read_text()
+        assert "DRAW_USE_LLVM" not in text
 
 
 @pytest.fixture
@@ -476,7 +511,7 @@ def test_symlink_escape(staged_payload: Path, target: str) -> None:
         ("prefix", "/opt/mesa"),
         ("build-tests", False),
         ("werror", False),
-        ("vulkan-layers", ["device-select"]),
+        ("vulkan-layers", []),
         ("gallium-drivers", ["r300"]),
         ("b_sanitize", ["address"]),
         ("valgrind", "auto"),

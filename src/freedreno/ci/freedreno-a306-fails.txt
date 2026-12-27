@@ -88,28 +88,17 @@ dEQP-GLES3.functional.shaders.derivate.fwidth.nicest.fbo_float.vec4_highp,Fail
 dEQP-GLES3.functional.state_query.rbo.renderbuffer_component_size_color,Fail
 dEQP-GLES3.functional.texture.mipmap.cube.max_level.linear_nearest,Fail
 
-shaders@glsl-predication-on-large-array,Fail
-spec@arb_shading_language_packing@execution@built-in-functions@fs-packunorm2x16,Fail
-spec@arb_shading_language_packing@execution@built-in-functions@fs-packunorm4x8,Fail
 spec@arb_shading_language_packing@execution@built-in-functions@fs-unpacksnorm4x8,Fail
 spec@arb_shading_language_packing@execution@built-in-functions@fs-unpackunorm2x16,Fail
-spec@arb_shading_language_packing@execution@built-in-functions@vs-packunorm2x16,Fail
-spec@arb_shading_language_packing@execution@built-in-functions@vs-packunorm4x8,Fail
 spec@arb_shading_language_packing@execution@built-in-functions@vs-unpacksnorm4x8,Fail
 spec@arb_shading_language_packing@execution@built-in-functions@vs-unpackunorm2x16,Fail
-spec@ext_gpu_shader4@execution@open-coded-bitfieldreverse,Fail
-spec@glsl-1.10@execution@temp-array-indexing@glsl-fs-giant-temp-array,Fail
-spec@glsl-1.10@execution@temp-array-indexing@glsl-vs-giant-temp-array,Fail
 spec@glsl-1.30@execution@fs-large-local-array,Fail
 spec@glsl-1.30@execution@fs-large-local-array-vec2,Fail
 spec@glsl-1.30@execution@fs-large-local-array-vec3,Fail
 spec@glsl-1.30@execution@fs-large-local-array-vec4,Fail
 spec@glsl-1.30@execution@fs-texturegrad-miplevels,Fail
-spec@glsl-1.30@execution@open-coded-bitfieldreverse,Fail
 spec@glsl-1.30@execution@varying-packing-mixed-types,Fail
-spec@glsl-es-3.00@execution@built-in-functions@fs-packunorm2x16,Fail
 spec@glsl-es-3.00@execution@built-in-functions@fs-unpackunorm2x16,Fail
-spec@glsl-es-3.00@execution@built-in-functions@vs-packunorm2x16,Fail
 spec@glsl-es-3.00@execution@built-in-functions@vs-unpackunorm2x16,Fail
 
 # Needs investigation, the remainder of these tests (lots) pass.
@@ -127,14 +116,6 @@ spec@glsl-1.30@execution@interpolation@interpolation-noperspective-other-smooth-
 glx@glx-make-current,Fail
 glx@glx-multi-window-single-context,Fail
 glx@glx-swap-pixmap-bad,Fail
-shaders@point-vertex-id divisor,Crash
-shaders@point-vertex-id gl_instanceid,Crash
-shaders@point-vertex-id gl_instanceid divisor,Crash
-shaders@point-vertex-id gl_vertexid,Crash
-shaders@point-vertex-id gl_vertexid divisor,Crash
-shaders@point-vertex-id gl_vertexid gl_instanceid,Crash
-shaders@point-vertex-id gl_vertexid gl_instanceid divisor,Crash
-spec@!opengl 1.0@gl-1.0-no-op-paths,Fail
 spec@!opengl 1.0@gl-1.0-user-clip-all-planes,Fail
 spec@!opengl 1.1@depthstencil-default_fb-blit,Fail
 spec@!opengl 1.1@depthstencil-default_fb-copypixels,Fail
@@ -161,8 +142,6 @@ spec@!opengl 1.1@texwrap 1d proj bordercolor,Fail
 spec@!opengl 1.1@texwrap 1d proj bordercolor@GL_RGBA8- projected- border color only,Fail
 spec@!opengl 1.4@copy-pixels,Fail
 spec@!opengl 1.4@gl-1.4-polygon-offset,Fail
-spec@!opengl 2.1@pbo,Fail
-spec@!opengl 2.1@pbo@test_polygon_stip,Fail
 spec@!opengl 3.0@bindfragdata-link-error,Fail
 spec@!opengl 3.0@bindfragdata-nonexistent-variable,Fail
 spec@!opengl 3.0@clearbuffer-mixed-format,Fail
@@ -175,7 +154,6 @@ spec@!opengl 3.1@primitive-restart-xfb flush,Fail
 spec@!opengl 3.1@primitive-restart-xfb generated,Fail
 spec@!opengl 3.1@primitive-restart-xfb written,Fail
 spec@!opengl 3.1@required-texture-attachment-formats,Fail
-spec@!opengl 3.1@vao-broken-attrib,Crash
 spec@!opengl es 3.0@minmax,Fail
 spec@amd_seamless_cubemap_per_texture@amd_seamless_cubemap_per_texture,Fail
 spec@arb_clip_control@arb_clip_control-depth-precision,Fail
@@ -185,9 +163,6 @@ spec@arb_depth_buffer_float@fbo-clear-formats stencil@GL_DEPTH32F_STENCIL8,Fail
 spec@arb_depth_buffer_float@fbo-clear-formats@GL_DEPTH32F_STENCIL8,Fail
 spec@arb_depth_buffer_float@fbo-depthstencil-gl_depth32f_stencil8-blit,Fail
 spec@arb_depth_buffer_float@fbo-depthstencil-gl_depth32f_stencil8-copypixels,Fail
-spec@arb_depth_buffer_float@fbo-generatemipmap-formats,Fail
-spec@arb_depth_buffer_float@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT32F,Fail
-spec@arb_depth_buffer_float@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT32F NPOT,Fail
 spec@arb_depth_buffer_float@fbo-stencil-gl_depth32f_stencil8-blit,Fail
 spec@arb_depth_buffer_float@fbo-stencil-gl_depth32f_stencil8-copypixels,Fail
 spec@arb_depth_buffer_float@texwrap formats bordercolor,Fail
@@ -196,15 +171,6 @@ spec@arb_depth_buffer_float@texwrap formats bordercolor-swizzled@GL_DEPTH32F_STE
 spec@arb_depth_buffer_float@texwrap formats bordercolor-swizzled@GL_DEPTH_COMPONENT32F- swizzled- border color only,Fail
 spec@arb_depth_buffer_float@texwrap formats bordercolor@GL_DEPTH32F_STENCIL8- border color only,Fail
 spec@arb_depth_buffer_float@texwrap formats bordercolor@GL_DEPTH_COMPONENT32F- border color only,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT NPOT,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT16,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT16 NPOT,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT24,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT24 NPOT,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT32,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT32 NPOT,Fail
 spec@arb_depth_texture@texwrap formats bordercolor,Fail
 spec@arb_depth_texture@texwrap formats bordercolor-swizzled,Fail
 spec@arb_depth_texture@texwrap formats bordercolor-swizzled@GL_DEPTH_COMPONENT16- swizzled- border color only,Fail
@@ -214,8 +180,6 @@ spec@arb_depth_texture@texwrap formats bordercolor@GL_DEPTH_COMPONENT16- border 
 spec@arb_depth_texture@texwrap formats bordercolor@GL_DEPTH_COMPONENT24- border color only,Fail
 spec@arb_depth_texture@texwrap formats bordercolor@GL_DEPTH_COMPONENT32- border color only,Fail
 spec@arb_direct_state_access@gettextureimage-formats init-by-rendering,Fail
-spec@arb_direct_state_access@transformfeedback-bufferbase,Fail
-spec@arb_direct_state_access@transformfeedback-bufferbase@general test,Fail
 
 spec@arb_enhanced_layouts@linker@component-layout@intrastage-vs,Fail
 spec@arb_enhanced_layouts@linker@component-layout@vs-to-fs,Fail
@@ -234,80 +198,7 @@ spec@arb_framebuffer_object@fbo-blit-stretch,Fail
 spec@arb_framebuffer_object@framebuffer-blit-levels draw stencil,Fail
 spec@arb_framebuffer_object@framebuffer-blit-levels read stencil,Fail
 spec@arb_occlusion_query@occlusion_query_meta_no_fragments,Crash
-spec@arb_point_sprite@arb_point_sprite-interactions 1.0,Fail
 spec@arb_seamless_cube_map@arb_seamless_cubemap,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 128 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 128 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 128 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 128 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 128 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 128 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 64 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 64 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 64 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 64 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 64 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 64 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 8 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 8 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 8 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 8 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 8 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 8 8 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 128 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 128 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 128 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 128 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 128 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 128 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 64 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 64 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 64 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 64 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 64 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 64 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 8 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 8 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 8 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 8 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 8 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 8 8 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 128 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 128 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 128 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 128 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 128 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 128 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 64 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 64 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 64 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 64 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 64 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 64 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 8 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 8 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 8 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 8 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 8 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 8 8 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 128 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 128 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 128 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 128 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 128 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 128 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 64 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 64 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 64 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 64 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 64 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 64 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 8 1,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 8 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 8 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 8 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 8 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 8 8 8,Fail
 spec@arb_texture_buffer_object@minmax,Fail
 spec@arb_texture_rectangle@1-1-linear-texture,Fail
 spec@arb_texture_rg@fbo-alphatest-formats,Fail
@@ -317,10 +208,6 @@ spec@arb_transform_feedback2@change objects while paused,Fail
 spec@arb_transform_feedback2@change objects while paused (gles3),Fail
 spec@arb_transform_feedback3@gl_nextbuffer-gl_nextbuffer,Fail
 spec@arb_transform_feedback_instanced@draw-auto instanced,Fail
-spec@arb_uniform_buffer_object@rendering-array,Fail
-spec@egl 1.4@eglterminate then unbind context,Fail
-spec@egl_khr_surfaceless_context@viewport,Fail
-spec@egl_mesa_configless_context@basic,Fail
 spec@ext_framebuffer_object@fbo-stencil-gl_stencil_index1-blit,Fail
 spec@ext_framebuffer_object@fbo-stencil-gl_stencil_index1-copypixels,Fail
 spec@ext_framebuffer_object@fbo-stencil-gl_stencil_index16-blit,Fail
@@ -360,7 +247,6 @@ spec@ext_transform_feedback@change-size base-shrink,Fail
 spec@ext_transform_feedback@change-size offset-shrink,Fail
 spec@ext_transform_feedback@change-size range-grow,Fail
 spec@ext_transform_feedback@change-size range-shrink,Fail
-spec@ext_transform_feedback@generatemipmap prims_generated,Fail
 spec@ext_transform_feedback@immediate-reuse-index-buffer,Fail
 spec@ext_transform_feedback@interleaved-attribs,Fail
 spec@ext_transform_feedback@intervening-read output,Fail
@@ -465,7 +351,6 @@ spec@glsl-1.40@execution@texturesize@fs-texturesize-usamplerbuffer,Fail
 spec@glsl-1.40@execution@texturesize@vs-texturesize-isamplerbuffer,Fail
 spec@glsl-1.40@execution@texturesize@vs-texturesize-samplerbuffer,Fail
 spec@glsl-1.40@execution@texturesize@vs-texturesize-usamplerbuffer,Fail
-spec@glsl-1.40@execution@tf-no-position,Fail
 spec@glsl-es-3.00@execution@varying-struct-centroid_gles3,Fail
 spec@khr_texture_compression_astc@miptree-gl srgb-fp,Fail
 spec@khr_texture_compression_astc@miptree-gl srgb-fp@sRGB decode full precision,Fail
@@ -475,11 +360,6 @@ spec@khr_texture_compression_astc@sliced-3d-miptree-gl srgb-fp,Fail
 spec@khr_texture_compression_astc@sliced-3d-miptree-gl srgb-fp@sRGB decode full precision,Fail
 spec@khr_texture_compression_astc@sliced-3d-miptree-gles srgb-fp,Fail
 spec@khr_texture_compression_astc@sliced-3d-miptree-gles srgb-fp@sRGB decode full precision,Fail
-
-spec@mesa_shader_integer_functions@execution@built-in-functions@fs-bitcount,Fail
-spec@mesa_shader_integer_functions@execution@built-in-functions@fs-bitfieldreverse,Fail
-spec@mesa_shader_integer_functions@execution@built-in-functions@vs-bitcount,Fail
-spec@mesa_shader_integer_functions@execution@built-in-functions@vs-bitfieldreverse,Fail
 
 spec@nv_conditional_render@copytexsubimage,Fail
 spec@nv_copy_image@nv_copy_image-formats,Fail
@@ -557,207 +437,8 @@ spec@arb_texture_rg@texwrap formats-float@GL_R32F- NPOT,Fail
 spec@arb_texture_rg@texwrap formats-float@GL_RG32F- NPOT,Fail
 
 # MSAA-related failures
-dEQP-GLES3.functional.fbo.invalidate.sub.unbind_blit_msaa_color,Fail
-dEQP-GLES3.functional.fbo.invalidate.sub.unbind_blit_msaa_depth,Fail
-dEQP-GLES3.functional.fbo.invalidate.sub.unbind_blit_msaa_depth_stencil,Fail
-dEQP-GLES3.functional.fbo.invalidate.sub.unbind_blit_msaa_stencil,Fail
-dEQP-GLES3.functional.fbo.invalidate.whole.unbind_blit_msaa_color,Fail
-dEQP-GLES3.functional.fbo.invalidate.whole.unbind_blit_msaa_depth,Fail
-dEQP-GLES3.functional.fbo.invalidate.whole.unbind_blit_msaa_depth_stencil,Fail
-dEQP-GLES3.functional.fbo.invalidate.whole.unbind_blit_msaa_stencil,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.depth24_stencil8,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.depth32f_stencil8,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.depth_component16,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.depth_component24,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.depth_component32f,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.r11f_g11f_b10f,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.r16f,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.r8,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.rg16f,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.rg8,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.rgb10_a2,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.rgb565,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.rgb5_a1,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.rgb8,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.rgba4,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.rgba8,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.srgb8_alpha8,Fail
-dEQP-GLES3.functional.fbo.msaa.2_samples.stencil_index8,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.depth24_stencil8,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.depth32f_stencil8,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.depth_component16,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.depth_component24,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.depth_component32f,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.r11f_g11f_b10f,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.r16f,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.r8,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.rg16f,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.rg8,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.rgb10_a2,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.rgb565,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.rgb5_a1,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.rgb8,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.rgba4,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.rgba8,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.srgb8_alpha8,Fail
-dEQP-GLES3.functional.fbo.msaa.4_samples.stencil_index8,Fail
-dEQP-GLES3.functional.multisample.fbo_max_samples.proportionality_alpha_to_coverage,Fail
-dEQP-GLES3.functional.multisample.fbo_max_samples.proportionality_sample_coverage,Fail
-dEQP-GLES3.functional.multisample.fbo_max_samples.proportionality_sample_coverage_inverted,Fail
-dEQP-GLES3.functional.multisample.fbo_max_samples.sample_coverage_invert,Fail
-dEQP-GLES3.functional.negative_api.buffer.blit_framebuffer_multisample,Fail
-dEQP-GLES3.functional.rasterization.fbo.rbo_multisample_max.interpolation.lines_wide,Fail
-dEQP-GLES3.functional.rasterization.fbo.rbo_multisample_max.primitives.lines_wide,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fastest.fbo_msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fastest.fbo_msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fastest.fbo_msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fastest.fbo_msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fastest.fbo_msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fastest.fbo_msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fastest.fbo_msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fastest.fbo_msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa2.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa2.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa2.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa2.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa2.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa2.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa2.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa2.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.fbo_msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.nicest.fbo_msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.nicest.fbo_msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.nicest.fbo_msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.nicest.fbo_msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.nicest.fbo_msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.nicest.fbo_msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.nicest.fbo_msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.nicest.fbo_msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.texture.msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.texture.msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.texture.msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.texture.msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.texture.msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.texture.msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.texture.msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdx.texture.msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fastest.fbo_msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fastest.fbo_msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fastest.fbo_msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fastest.fbo_msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fastest.fbo_msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fastest.fbo_msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fastest.fbo_msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fastest.fbo_msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa2.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa2.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa2.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa2.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa2.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa2.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa2.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa2.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.fbo_msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.nicest.fbo_msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.nicest.fbo_msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.nicest.fbo_msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.nicest.fbo_msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.nicest.fbo_msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.nicest.fbo_msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.nicest.fbo_msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.nicest.fbo_msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.texture.msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.texture.msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.texture.msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.texture.msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.texture.msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.texture.msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.texture.msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.dfdy.texture.msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fastest.fbo_msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fastest.fbo_msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fastest.fbo_msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fastest.fbo_msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fastest.fbo_msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fastest.fbo_msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fastest.fbo_msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fastest.fbo_msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa2.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa2.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa2.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa2.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa2.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa2.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa2.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa2.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.fbo_msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.nicest.fbo_msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.nicest.fbo_msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.nicest.fbo_msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.nicest.fbo_msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.nicest.fbo_msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.nicest.fbo_msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.nicest.fbo_msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.nicest.fbo_msaa4.vec4_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.texture.msaa4.float_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.texture.msaa4.float_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.texture.msaa4.vec2_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.texture.msaa4.vec2_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.texture.msaa4.vec3_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.texture.msaa4.vec3_mediump,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.texture.msaa4.vec4_highp,Fail
-dEQP-GLES3.functional.shaders.derivate.fwidth.texture.msaa4.vec4_mediump,Fail
 dEQP-GLES3.functional.state_query.integers.max_samples_getfloat,Fail
 dEQP-GLES3.functional.state_query.integers.max_samples_getinteger64,Fail
-spec@arb_framebuffer_srgb@msaa-fast-clear,Crash
-spec@arb_texture_float@multisample-fast-clear gl_arb_texture_float,Crash
-spec@arb_texture_multisample@arb_texture_multisample-dsa-texelfetch,Crash
-spec@arb_texture_multisample@arb_texture_multisample-sample-depth,Crash
-spec@arb_texture_multisample@large-float-texture,Crash
-spec@arb_texture_multisample@large-float-texture-fp16,Crash
-spec@arb_texture_multisample@texturesize@fs-texturesize-isampler2dms,Fail
-spec@arb_texture_multisample@texturesize@fs-texturesize-isampler2dmsarray,Fail
-spec@arb_texture_multisample@texturesize@fs-texturesize-sampler2dms,Fail
-spec@arb_texture_multisample@texturesize@fs-texturesize-sampler2dmsarray,Fail
-spec@arb_texture_multisample@texturesize@fs-texturesize-usampler2dms,Fail
-spec@arb_texture_multisample@texturesize@fs-texturesize-usampler2dmsarray,Fail
-spec@arb_texture_multisample@texturesize@vs-texturesize-isampler2dms,Fail
-spec@arb_texture_multisample@texturesize@vs-texturesize-isampler2dmsarray,Fail
-spec@arb_texture_multisample@texturesize@vs-texturesize-sampler2dms,Fail
-spec@arb_texture_multisample@texturesize@vs-texturesize-sampler2dmsarray,Fail
-spec@arb_texture_multisample@texturesize@vs-texturesize-usampler2dms,Fail
-spec@arb_texture_multisample@texturesize@vs-texturesize-usampler2dmsarray,Fail
-spec@arb_texture_rg@multisample-fast-clear gl_arb_texture_rg,Crash
-spec@arb_texture_rg@multisample-fast-clear gl_arb_texture_rg-float,Crash
-spec@arb_texture_rg@multisample-fast-clear gl_arb_texture_rg-int,Crash
-spec@ext_framebuffer_multisample@accuracy all_samples stencil_resolve depthstencil,Fail
-spec@ext_framebuffer_multisample@accuracy all_samples stencil_resolve small depthstencil,Fail
-spec@ext_framebuffer_multisample@fast-clear,Crash
-spec@ext_packed_float@multisample-fast-clear gl_ext_packed_float,Crash
-spec@ext_texture_integer@multisample-fast-clear gl_ext_texture_integer,Crash
-spec@ext_texture_snorm@multisample-fast-clear gl_ext_texture_snorm,Crash
-spec@ext_texture_srgb@multisample-fast-clear gl_ext_texture_srgb,Crash
 
 spec@arb_texture_buffer_object@texture-buffer-size-clamp,Fail
 spec@arb_texture_buffer_object@texture-buffer-size-clamp@r8ui_texture_buffer_size_via_sampler,Fail
@@ -765,12 +446,30 @@ spec@arb_texture_buffer_object@texture-buffer-size-clamp@rg8ui_texture_buffer_si
 spec@arb_texture_buffer_object@texture-buffer-size-clamp@rgba8ui_texture_buffer_size_via_sampler,Fail
 
 # uprev Piglit in Mesa
+glx@glx-front-flush-after-swap,Fail
 spec@arb_texture_rg@fbo-blending-formats,Fail
 spec@arb_texture_rg@fbo-blending-formats@GL_R8,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-refcount,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr16161616,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr16161616f,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr2101010,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr8888,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_argb1555,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_argb2101010,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_argb4444,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_gr1616,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_gr88,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_p010-csc-bt709-full,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_p010-csc-bt709-narrow,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_p012-csc-bt709-full,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_p012-csc-bt709-narrow,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_rgb565,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xbgr16161616f,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xbgr8888,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xrgb2101010,Fail
+spec@ext_transform_feedback2@draw-auto offset,Fail
 
 # new failures since 2023/02/08 (CTS uprevs, regressions etc.)
-spec@!opengl 1.1@line-smooth-stipple,Fail
 spec@!opengl 1.1@teximage-colors gl_alpha16@Exact upload-download of GL_ALPHA16,Fail
 spec@!opengl 1.1@texwrap 1d,Fail
 spec@!opengl 1.1@texwrap 1d proj,Fail
@@ -856,66 +555,6 @@ spec@arb_internalformat_query2@max dimensions related pname checks@GL_MAX_WIDTH,
 spec@arb_occlusion_query@occlusion_query,Fail
 spec@arb_occlusion_query@occlusion_query_conform,Fail
 spec@arb_occlusion_query@occlusion_query_conform@GetObjivAval_multi2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 128 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 128 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 128 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 128 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 128 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 64 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 64 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 64 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 64 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 64 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 8 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 8 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 8 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 8 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 1 1 8 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 128 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 128 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 128 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 128 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 128 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 64 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 64 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 64 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 64 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 64 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 8 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 8 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 8 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 8 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 32 42 1 8 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 128 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 128 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 128 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 128 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 128 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 64 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 64 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 64 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 64 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 64 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 8 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 8 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 8 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 8 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 1 1 8 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 128 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 128 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 128 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 128 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 128 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 64 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 64 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 64 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 64 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 64 8,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 8 2,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 8 3,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 8 4,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 8 7,Fail
-spec@arb_texture_barrier@arb_texture_barrier-blending-in-shader 512 42 1 8 8,Fail
 spec@arb_texture_compression@texwrap formats,Fail
 spec@arb_texture_compression@texwrap formats@GL_COMPRESSED_ALPHA- NPOT,Fail
 spec@arb_texture_compression_bptc@texwrap formats,Fail
@@ -1058,10 +697,6 @@ spec@ext_texture_srgb@texwrap formats@GL_SRGB8- NPOT,Fail
 spec@ext_texture_srgb@texwrap formats@GL_SRGB8_ALPHA8- NPOT,Fail
 spec@nv_copy_image@nv_copy_image-formats@Source: GL_ALPHA16/Destination: GL_ALPHA16,Fail
 
-# https://gitlab.freedesktop.org/mesa/mesa/-/issues/11215
-spec@glsl-1.30@execution@fs-uint-to-float-of-extract-int8,Fail
-spec@glsl-1.30@execution@fs-uint-to-float-of-extract-int16,Fail
-
 # Failing after bugfix https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/35014
 # when we stopped skipping the blend code when an inactive integer buffer was attached
 dEQP-GLES3.functional.draw_buffers_indexed.random.max_implementation_draw_buffers.9,Fail
@@ -1095,3 +730,8 @@ spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xyuv,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_y410,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_yuv420,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_yvu420,Fail
+
+# This test was hanging prior to mesa!44653, now it's failing instead.
+spec@!opengl es 3.0@gles-3.0-transform-feedback-uniform-buffer-object,Fail
+
+spec@arb_point_sprite@arb_point_sprite-interactions 1.0,Fail

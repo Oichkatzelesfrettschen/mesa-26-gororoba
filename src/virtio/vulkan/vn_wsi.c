@@ -10,6 +10,16 @@
 
 #include "vn_wsi.h"
 
+#ifdef HAVE_LIBDRM
+#include <sys/stat.h>
+#ifdef MAJOR_IN_MKDEV
+#include <sys/mkdev.h>
+#endif
+#ifdef MAJOR_IN_SYSMACROS
+#include <sys/sysmacros.h>
+#endif
+#endif
+
 #include "vk_enum_to_str.h"
 #include "wsi_common_entrypoints.h"
 
@@ -128,6 +138,34 @@ vn_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
       &physical_dev->instance->base.vk, pName);
 }
 
+static bool
+vn_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
+{
+#ifdef HAVE_LIBDRM
+   VK_FROM_HANDLE(vk_physical_device, vk_physical_dev, physicalDevice);
+
+   /* vn_wsi_init hides this extension to force prime blit. */
+   if (!vk_physical_dev->supported_extensions.EXT_physical_device_drm)
+      return false;
+
+   struct stat st;
+   if (fstat(fd, &st) || !S_ISCHR(st.st_mode))
+      return false;
+
+   const struct vk_properties *props = &vk_physical_dev->properties;
+   return (props->drmHasRender &&
+           major(st.st_rdev) == props->drmRenderMajor &&
+           minor(st.st_rdev) == props->drmRenderMinor) ||
+          (props->drmHasPrimary &&
+           major(st.st_rdev) == props->drmPrimaryMajor &&
+           minor(st.st_rdev) == props->drmPrimaryMinor);
+#else
+   (void)physicalDevice;
+   (void)fd;
+   return false;
+#endif
+}
+
 VkResult
 vn_wsi_init(struct vn_physical_device *physical_dev)
 {
@@ -163,7 +201,9 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
       props->pciDevice = 0;
       props->pciFunction = 0;
 
-      /* Fail same_gpu check on wayland. See wsi_wl_display_init. */
+      /* Fail same_gpu check on wayland and non-PCI x11. See
+       * wsi_wl_display_init and vn_wsi_can_present_on_device.
+       */
       physical_dev->base.vk.supported_extensions.EXT_physical_device_drm =
          false;
       props->drmHasPrimary = false;
@@ -185,6 +225,18 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
       });
    if (result != VK_SUCCESS)
       return result;
+
+   /* The default wsi_device_matches_drm_fd only matches PCI devices, so it
+    * fails when the guest's virtio-gpu is on virtio-mmio. Conditionally
+    * override to compare device numbers then.
+    */
+   const struct vn_renderer *renderer = physical_dev->instance->renderer;
+   if (!renderer->info.pci.has_bus_info &&
+       (renderer->info.drm.props.hasPrimary ||
+        renderer->info.drm.props.hasRender)) {
+      physical_dev->wsi_device.can_present_on_device =
+         vn_wsi_can_present_on_device;
+   }
 
    physical_dev->wsi_device.supports_scanout = false;
    physical_dev->wsi_device.supports_modifiers =
@@ -259,13 +311,13 @@ vn_wsi_memory_info_init(struct vn_device_memory *mem,
    const VkMemoryDedicatedAllocateInfo *dedicated_info = NULL;
    const struct wsi_memory_allocate_info *wsi_info = NULL;
 
-   vk_foreach_struct_const(pnext, alloc_info->pNext) {
-      switch ((uint32_t)pnext->sType) {
+   vk_foreach_struct_const(sType, pnext, alloc_info->pNext) {
+      switch ((uint32_t)sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
-         dedicated_info = (const void *)pnext;
+         dedicated_info = pnext;
          break;
       case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
-         wsi_info = (const void *)pnext;
+         wsi_info = pnext;
          break;
       default:
          break;
@@ -388,8 +440,11 @@ vn_wsi_validate_image_format_info(struct vn_physical_device *physical_dev,
 }
 
 VkResult
-vn_wsi_fence_wait(struct vn_device *dev, struct vn_queue *queue)
+vn_wsi_fence_wait(VkQueue queue_handle)
 {
+   struct vn_queue *queue = vn_queue_from_handle(queue_handle);
+   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
+
    /* External sync is supported by virtgpu backend but not vtest backend. For
     * vtest, common wsi will skip the implicit out fence installation due to
     * the lack of external SYNC_FD semaphore support. So we'll detect async
@@ -416,7 +471,6 @@ vn_wsi_fence_wait(struct vn_device *dev, struct vn_queue *queue)
          return result;
    }
 
-   VkQueue queue_handle = vn_queue_to_handle(queue);
    result = vn_QueueSubmit(queue_handle, 0, NULL, queue->async_present.fence);
    if (result != VK_SUCCESS)
       return result;
@@ -473,8 +527,10 @@ vn_wsi_sync_wait(struct vn_device *dev, int fd)
 }
 
 void
-vn_wsi_flush(struct vn_queue *queue)
+vn_wsi_flush(VkQueue queue_handle)
 {
+   struct vn_queue *queue = vn_queue_from_handle(queue_handle);
+
    /* No need to flush if there's no present. */
    if (!queue->async_present.initialized)
       return;
@@ -503,8 +559,8 @@ vn_wsi_clone_present_info(struct vn_device *dev, const VkPresentInfoKHR *pi)
    VkSwapchainPresentModeInfoKHR *spmi = NULL;
    VkPresentTimingsInfoEXT *pti = NULL;
 
-   vk_foreach_struct_const(pnext, pi->pNext) {
-      switch (pnext->sType) {
+   vk_foreach_struct_const(sType, pnext, pi->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR:
          dgpi = (void *)pnext;
          break;
@@ -516,9 +572,13 @@ vn_wsi_clone_present_info(struct vn_device *dev, const VkPresentInfoKHR *pi)
          break;
       case VK_STRUCTURE_TYPE_PRESENT_ID_KHR:
          id = (void *)pnext;
+         if (!id->pPresentIds)
+            id = NULL;
          break;
       case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR:
          id2 = (void *)pnext;
+         if (!id2->pPresentIds)
+            id2 = NULL;
          break;
       case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR:
          spfi = (void *)pnext;
@@ -528,6 +588,8 @@ vn_wsi_clone_present_info(struct vn_device *dev, const VkPresentInfoKHR *pi)
          break;
       case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT:
          pti = (void *)pnext;
+         if (!pti->pTimingInfos)
+            pti = NULL;
          break;
       default:
          break;
@@ -788,8 +850,12 @@ vn_wsi_present_async(struct vn_device *dev,
       cnd_init(&queue->async_present.cond);
 
       if (u_thread_create(&queue->async_present.thread, vn_wsi_present_thread,
-                          queue) != thrd_success)
+                          queue) != thrd_success) {
+         cnd_destroy(&queue->async_present.cond);
+         mtx_destroy(&queue->async_present.mutex);
+         simple_mtx_destroy(&queue->async_present.queue_mutex);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
    }
 
    mtx_lock(&queue->async_present.mutex);
@@ -798,8 +864,12 @@ vn_wsi_present_async(struct vn_device *dev,
    result = queue->async_present.result;
    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
       queue->async_present.info = vn_wsi_clone_present_info(dev, pi);
-      queue->async_present.pending = true;
-      cnd_signal(&queue->async_present.cond);
+      if (queue->async_present.info) {
+         queue->async_present.pending = true;
+         cnd_signal(&queue->async_present.cond);
+      } else {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
    }
    queue->async_present.result = VK_SUCCESS;
    mtx_unlock(&queue->async_present.mutex);

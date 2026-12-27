@@ -16,6 +16,7 @@
 #include "common/pvr_limits.h"
 #include "compiler/shader_enums.h"
 #include "nir/nir_lower_blend.h"
+#include "nir/nir_xfb_info.h"
 #include "util/format/u_format.h"
 
 #include <stdbool.h>
@@ -48,6 +49,8 @@ typedef struct _pco_vs_data {
 
    unsigned clip_count;
    unsigned cull_count;
+
+   nir_xfb_info *xfb_info;
 
    unsigned f32_smooth; /** Number of F32 linear varyings. */
    unsigned f32_flat; /** Number of F32 flat varyings. */
@@ -108,6 +111,8 @@ typedef struct _pco_fs_data {
 
    gl_varying_slot view_index_slot;
 
+   pco_range depth_clamp;
+
    struct {
       bool w; /** Whether the shader uses pos.w. */
       bool z; /** Whether the shader uses pos.z */
@@ -115,8 +120,8 @@ typedef struct _pco_fs_data {
       bool phase_change; /** Whether the shader does a phase change. */
       bool fbfetch; /** Whether the shader fetches from the framebuffer. */
       bool depth_feedback;
+      bool depth_clamp;
       bool discard;
-      bool early_frag;
       bool sample_shading;
       bool sample_locations;
       bool alpha_to_coverage;
@@ -164,6 +169,9 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is a combined image sampler. */
    bool is_img_smp;
+
+   /** Whether the descriptor binding is an inline uniform block. */
+   bool is_inline_ubo;
 } pco_binding_data;
 
 /** PCO descriptor set data. */
@@ -184,6 +192,20 @@ typedef struct _pco_push_const_data {
    unsigned used;
 } pco_push_const_data;
 
+/** PCO shader compile profiled time segments. */
+enum pco_prof_time {
+   PCO_PROF_TIME_PREPROCESS_NIR,
+   PCO_PROF_TIME_LINK_NIR,
+   PCO_PROF_TIME_REV_LINK_NIR,
+   PCO_PROF_TIME_LOWER_NIR,
+   PCO_PROF_TIME_POSTPROCESS_NIR,
+   PCO_PROF_TIME_TRANS_NIR,
+   PCO_PROF_TIME_PROCESS_IR,
+   PCO_PROF_TIME_ENCODE_IR,
+
+   _PCO_PROF_TIME_COUNT
+};
+
 /** PCO common data. */
 typedef struct _pco_common_data {
    /** System value mappings. */
@@ -198,9 +220,13 @@ typedef struct _pco_common_data {
    pco_range point_sampler;
    pco_range ia_sampler;
 
+   /** Shader compile times in microseconds. */
+   int64_t compile_times[_PCO_PROF_TIME_COUNT];
+
    unsigned temps; /** Number of allocated temp registers. */
    unsigned vtxins; /** Number of allocated vertex input registers. */
    unsigned interns; /** Number of allocated internal registers. */
+   unsigned preamble_temps; /** Number of allocated temps for preamble func. */
 
    unsigned spilled_temps;
    pco_range spill_info; /* addr_lo, addr_hi, block_size */
@@ -212,6 +238,9 @@ typedef struct _pco_common_data {
    unsigned shareds; /** Number of allocated shared registers. */
 
    unsigned entry_offset; /** Offset of the shader entrypoint. */
+   unsigned preamble_offset; /** Offset of the shader preamble. */
+
+   pco_range preamble; /** Preamble shared register info. */
 
    struct {
       bool atomics; /** Whether the shader uses atomics. */
@@ -221,11 +250,14 @@ typedef struct _pco_common_data {
       bool point_sampler; /** Whether the shader uses a point sampler. */
       bool ia_sampler; /** Does the shader use an input attachment sampler? */
       bool usclib; /** Does the shader use usclib functions? */
+      bool preamble; /** Does the shader have a preamble shader? */
    } uses;
 
    bool robust_buffer_access;
    bool null_descriptor;
    bool image_2d_view_of_3d;
+   bool sampler_2d_view_of_3d;
+   bool image_sliced_view_of_3d;
    bool multiview;
 } pco_common_data;
 

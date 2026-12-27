@@ -31,7 +31,7 @@ kk_get_buffer_format_features(struct kk_physical_device *pdev,
       return 0;
 
    const struct kk_va_format *format = kk_get_va_format(p_format);
-   if (format) {
+   if (format && pdev->info.gpu_apple_family >= format->gpu_family) {
       if (format->texel_buffer.read)
          features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
 
@@ -100,7 +100,8 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    struct kk_buffer *buffer =
       container_of(view->vk.buffer, struct kk_buffer, vk);
    view->mtl_texel_buffer_handle = mtl_new_texture_with_descriptor_linear(
-      buffer->mtl_handle, &layout, view->vk.offset);
+      buffer->metal.handle, &layout,
+      kk_buffer_mtl_offset(buffer, view->vk.offset));
    if (!view->mtl_texel_buffer_handle) {
       vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -125,4 +126,11 @@ kk_DestroyBufferView(VkDevice _device, VkBufferView bufferView,
 
    mtl_release(view->mtl_texel_buffer_handle);
    vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
+}
+
+void
+kk_buffer_view_set_label(struct kk_buffer_view *bview, const char *label)
+{
+   if (bview->mtl_texel_buffer_handle)
+      mtl_resource_set_label(bview->mtl_texel_buffer_handle, label);
 }

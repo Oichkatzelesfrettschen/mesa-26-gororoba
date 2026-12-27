@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "util/macros.h"
+#include "util/mesa-blake3.h"
 
 #include "nir.h"
 #include "nir_builder.h"
@@ -395,6 +396,40 @@ struct fs_program {
    bool emit_us_budget;
    uint32_t golden_us_alu_instructions;
    uint32_t golden_us_temporaries;
+   /* Set when the checked-in block is a silicon-qualified program that the
+    * compiler no longer emits; --check then compares the compiler with this
+    * record and the checked-in block with its digest. */
+   const uint32_t *compiler_output;
+   unsigned compiler_output_size;
+   const char *qualified_blake3;
+};
+
+/* The retained RS485M receipts of these two cells qualify the checked-in
+ * blocks, so the driver keeps those words and --check holds them to a digest.
+ * The compiler emits different words for the same shaders, pinned here.
+ */
+static const uint32_t noperspective_q_lane_compiler_output[] = {
+   0x00001180, 0x00000000, 0x00001181, 0x00000001,
+   0x00001182, 0x00000080, 0x00031184, 0x00000000,
+   0x00000000, 0x00000000, 0x00400080, 0x00021230,
+   0x00004081, 0x00050600, 0x02804000, 0x000211b0,
+   0x00000000, 0x03800000, 0x1c000000, 0x00021270,
+   0x05000009, 0x00000000, 0x01800891, 0x000211f0,
+   0x00840000, 0x00000001, 0x01000000, 0x000012f6,
+   0x00000000, 0x000011ad, 0x00000000,
+};
+
+static const uint32_t noperspective_mixed_carrier_compiler_output[] = {
+   0x00001180, 0x00000000, 0x00001181, 0x00000002,
+   0x00001182, 0x000000c0, 0x00031184, 0x00000000,
+   0x00000000, 0x00000000, 0x004000c0, 0x00031230,
+   0x00004081, 0x00050600, 0x04020201, 0x02804000,
+   0x000311b0, 0x00000002, 0x01840001, 0x03820001,
+   0x1c000000, 0x00031270, 0x05000000, 0x00000000,
+   0x03024881, 0x01800489, 0x000311f0, 0x00800000,
+   0x00000000, 0x00800020, 0x01000000, 0x00031300,
+   0x00bf0000, 0x00bf0000, 0x00000000, 0x00000000,
+   0x000012f6, 0x00000000, 0x000011ad, 0x00000000,
 };
 
 static const struct fs_program fs_programs[] = {
@@ -462,6 +497,10 @@ static const struct fs_program fs_programs[] = {
       .golden_size = ARRAY_SIZE(r300_noperspective_q_lane_fs_block),
       .golden_fg_depth_src = R300_NOPERSPECTIVE_Q_LANE_FS_FG_DEPTH_SRC,
       .golden_us_out_w = R300_NOPERSPECTIVE_Q_LANE_FS_US_OUT_W,
+      .compiler_output = noperspective_q_lane_compiler_output,
+      .compiler_output_size = ARRAY_SIZE(noperspective_q_lane_compiler_output),
+      .qualified_blake3 =
+         "d52b5e1bb6cbca629b781de1f0cf483bdca214caf8520f7045cc7587166b2d08",
    },
    {
       .option = "noperspective-mixed-carrier",
@@ -481,6 +520,11 @@ static const struct fs_program fs_programs[] = {
          R300_NOPERSPECTIVE_MIXED_CARRIER_FS_US_ALU_INSTRUCTIONS,
       .golden_us_temporaries =
          R300_NOPERSPECTIVE_MIXED_CARRIER_FS_US_TEMPORARIES,
+      .compiler_output = noperspective_mixed_carrier_compiler_output,
+      .compiler_output_size =
+         ARRAY_SIZE(noperspective_mixed_carrier_compiler_output),
+      .qualified_blake3 =
+         "b4ce165226c2abc484b7ae6ca1ef8edbdee62c7fce9e7b9c25263594691e8b60",
    },
 };
 
@@ -576,13 +620,35 @@ main(int argc, char **argv)
       return 0;
    }
 
-   if (shader.cb_code_size != program->golden_size ||
-       memcmp(shader.cb_code, program->golden,
-              program->golden_size * sizeof(uint32_t)) != 0) {
+   const bool qualified_block = program->compiler_output != NULL;
+   if (qualified_block) {
+      blake3_hash hash;
+      char hex[BLAKE3_HEX_LEN];
+      _mesa_blake3_compute(program->golden,
+                           program->golden_size * sizeof(uint32_t), hash);
+      _mesa_blake3_format(hex, hash);
+      if (strcmp(hex, program->qualified_blake3) != 0) {
+         fprintf(stderr,
+                 "FAIL: the checked-in %s block differs from the words its "
+                 "RS485M receipts qualify\n",
+                 program->option);
+         return 1;
+      }
+   }
+   const uint32_t *expected =
+      qualified_block ? program->compiler_output : program->golden;
+   const unsigned expected_size =
+      qualified_block ? program->compiler_output_size : program->golden_size;
+   if (shader.cb_code_size != expected_size ||
+       memcmp(shader.cb_code, expected,
+              expected_size * sizeof(uint32_t)) != 0) {
       fprintf(stderr,
               "FAIL: regenerated %s block (%u dwords) differs from the "
-              "checked-in golden (%u dwords); rerun --emit=%s and review\n",
-              program->option, shader.cb_code_size, program->golden_size,
+              "checked-in %s (%u dwords); %s --emit=%s and review\n",
+              program->option, shader.cb_code_size,
+              qualified_block ? "compiler record" : "golden", expected_size,
+              qualified_block ? "keep the header, update the record from"
+                              : "rerun",
               program->option);
       return 1;
    }
@@ -597,7 +663,10 @@ main(int argc, char **argv)
               program->option);
       return 1;
    }
-   printf("r300_tcl_bypass_fs_tool --check=%s: golden block regenerates\n",
-          program->option);
+   printf("r300_tcl_bypass_fs_tool --check=%s: %s\n", program->option,
+          qualified_block
+             ? "compiler record regenerates; the driver keeps the "
+               "silicon-qualified block"
+             : "golden block regenerates");
    return 0;
 }

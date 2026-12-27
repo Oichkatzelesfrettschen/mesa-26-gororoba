@@ -365,6 +365,7 @@ iris_init_screen_caps(struct iris_screen *screen)
    caps->alpha_to_coverage_dither_control = true;
    caps->map_unsynchronized_thread_safe = true;
    caps->has_const_bw = true;
+   caps->polygon_stipple = true;
    caps->cl_gl_sharing = true;
    caps->uma = iris_bufmgr_vram_size(screen->bufmgr) == 0;
    caps->query_memory_info = iris_bufmgr_vram_size(screen->bufmgr) != 0;
@@ -390,6 +391,7 @@ iris_init_screen_caps(struct iris_screen *screen)
    caps->max_stream_output_interleaved_components = IRIS_MAX_SOL_BINDINGS;
    caps->glsl_feature_level =
    caps->glsl_feature_level_compatibility = 460;
+   caps->fs_sample_variables = true;
    /* 3DSTATE_CONSTANT_XS requires the start of UBOs to be 32B aligned */
    caps->constant_buffer_offset_alignment = 32;
    caps->min_map_buffer_alignment = IRIS_MAP_BUFFER_ALIGNMENT;
@@ -481,13 +483,17 @@ iris_init_screen_caps(struct iris_screen *screen)
     * The easy way to go about this is to take the highest address and simply
     * shift it right by one, so the highest valid address bit gets unset.
     */
-   caps->max_vma = intel_48b_address(UINT64_MAX) >> 1;
+   caps->max_vma = intel_uncanonical_address(screen->devinfo, UINT64_MAX) >> 1;
 
    /* We could implement two-sided color via SBE attribute swizzling but
     * opt to use common NIR lowering instead of maintaining the complexity
     * for a minor improvement for a long deprecated feature.
     */
    caps->two_sided_color = false;
+
+   caps->device_type = devinfo->has_local_mem
+      ? PIPE_DEVICE_TYPE_DISCRETE_GPU
+      : PIPE_DEVICE_TYPE_INTEGRATED_GPU;
 
    if (devinfo->ver >= 9) {
       caps->shader_subgroup_size = 32;
@@ -521,6 +527,14 @@ iris_get_timestamp(struct pipe_screen *pscreen)
    return result;
 }
 
+static uint64_t
+iris_convert_timestamp(struct pipe_screen *pscreen, uint64_t raw_timestamp)
+{
+   struct iris_screen *screen = (struct iris_screen *) pscreen;
+
+   return intel_device_info_timebase_scale(screen->devinfo, raw_timestamp);
+}
+
 void
 iris_screen_destroy(struct iris_screen *screen)
 {
@@ -530,6 +544,8 @@ iris_screen_destroy(struct iris_screen *screen)
    glsl_type_singleton_decref();
    iris_bo_unreference(screen->workaround_bo);
    iris_bo_unreference(screen->breakpoint_bo);
+   iris_scratch_buffer_reference(&screen->scratch_buffer, NULL);
+   simple_mtx_destroy(&screen->scratch_buffer_mutex);
    u_transfer_helper_destroy(screen->base.transfer_helper);
    iris_bufmgr_unref(screen->bufmgr);
    disk_cache_destroy(screen->disk_cache);
@@ -683,7 +699,7 @@ iris_screen_create(int fd, const struct pipe_screen_config *config)
 
    process_intel_debug_variable();
 
-   screen->bufmgr = iris_bufmgr_get_for_fd(fd, bo_reuse);
+   screen->bufmgr = iris_bufmgr_get_for_fd(fd, bo_reuse, config->options);
    if (!screen->bufmgr)
       return NULL;
 
@@ -716,7 +732,7 @@ iris_screen_create(int fd, const struct pipe_screen_config *config)
    if (!screen->workaround_bo)
       return NULL;
 
-   screen->breakpoint_bo = iris_bo_alloc(screen->bufmgr, "breakpoint", 4, 4,
+   screen->breakpoint_bo = iris_bo_alloc(screen->bufmgr, "breakpoint", 8, 8,
                                          IRIS_MEMZONE_OTHER, BO_ALLOC_ZEROED);
    if (!screen->breakpoint_bo)
       return NULL;
@@ -745,6 +761,10 @@ iris_screen_create(int fd, const struct pipe_screen_config *config)
    screen->driconf.force_compute_surface_prefetch =
       driQueryOptionb(config->options, "intel_force_compute_surface_prefetch");
    screen->driconf.enable_tbimr =
+      /* Keep TBIMR disabled until HSDs 14024498401, 14022484703 and 14020415808
+       * are implemented.
+       */
+      (screen->devinfo->verx10 < 350) &&
       driQueryOptionb(config->options, "intel_tbimr");
    screen->driconf.enable_vf_distribution =
       driQueryOptionb(config->options, "intel_vf_distribution");
@@ -754,6 +774,12 @@ iris_screen_create(int fd, const struct pipe_screen_config *config)
       driQueryOptioni(config->options, "generated_indirect_threshold");
    screen->driconf.disable_threaded_context =
       driQueryOptionb(config->options, "intel_disable_threaded_context");
+   screen->driconf.sample_d_performance =
+      driQueryOptioni(config->options, "intel_sample_d_performance");
+   screen->driconf.intel_tbimr_poly_trigger_width =
+      driQueryOptioni(config->options, "intel_tbimr_poly_trigger_width");
+   screen->driconf.intel_tbimr_poly_trigger_height =
+      driQueryOptioni(config->options, "intel_tbimr_poly_trigger_height");
 
    screen->precompile = debug_get_bool_option("shader_precompile", true);
 
@@ -795,6 +821,7 @@ iris_screen_create(int fd, const struct pipe_screen_config *config)
    pscreen->is_format_supported = iris_is_format_supported;
    pscreen->context_create = iris_create_context;
    pscreen->get_timestamp = iris_get_timestamp;
+   pscreen->convert_timestamp = iris_convert_timestamp;
    pscreen->query_memory_info = iris_query_memory_info;
    pscreen->get_driver_query_group_info = iris_get_monitor_group_info;
    pscreen->get_driver_query_info = iris_get_monitor_info;

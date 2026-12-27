@@ -1,6 +1,6 @@
 [wrap-file]
 directory = roxmltree-0.21.1
-source_url = https://crates.io/api/v1/crates/roxmltree/0.21.1/download
+source_url = https://static.crates.io/crates/roxmltree/0.21.1/download
 source_filename = roxmltree-0.21.1.tar.gz
 source_hash = f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9f1cacbb
 patch_directory = roxmltree-0.20-rs

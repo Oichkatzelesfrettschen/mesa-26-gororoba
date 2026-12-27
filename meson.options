@@ -85,8 +85,8 @@ option(
   value : ['auto'],
   choices : [
     'all', 'auto',
-    'asahi', 'crocus', 'd3d12', 'ethosu', 'etnaviv', 'freedreno', 'i915', 'iris',
-    'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
+    'asahi', 'crocus', 'd3d12', 'earthqaic_experimental', 'ethosu', 'etnaviv', 'freedreno',
+    'i915', 'iris', 'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
     'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
   ],
   description : 'List of gallium drivers to build. If this is set to auto ' +
@@ -127,13 +127,6 @@ option(
   type : 'string',
   value : '',
   description : 'path to put va libraries. defaults to $libdir/dri.'
-)
-
-option(
-  'gallium-d3d10umd',
-  type : 'boolean',
-  value : false,
-  description : 'build gallium D3D10 WDDM UMD frontend.',
 )
 
 option(
@@ -196,13 +189,6 @@ option(
 )
 
 option(
-  'd3d-drivers-path',
-  type : 'string',
-  value : '',
-  description : 'Location of D3D drivers. Default: $libdir/d3d',
-)
-
-option(
   'vulkan-drivers',
   type : 'array',
   value : ['auto'],
@@ -210,6 +196,7 @@ option(
              'intel_hasvk', 'panfrost', 'swrast', 'virtio', 'imagination',
              'microsoft-experimental', 'nouveau', 'asahi', 'gfxstream',
              'kosmickrisp', 'all'],
+  deprecated : ['gfxstream'],
   description : 'List of vulkan drivers to build. If this is set to auto ' +
                 'all drivers applicable to the target OS/architecture ' +
                 'will be built'
@@ -228,11 +215,29 @@ option(
 )
 
 option(
+  'amd-options',
+  type : 'array',
+  value : ['use-llvm'],
+  choices : ['use-llvm', 'virtio', 'rdp'],
+  description : 'List of options that apply to radv and radeonsi',
+)
+
+# Remove after 27.1 branchpoint
+option(
   'amdgpu-virtio',
   type : 'boolean',
   value : false,
+  deprecated : 'amd-options',
   description : 'use experimental virtio backend for radeonsi/radv',
 )
+
+option(
+  'panfrost-virtio',
+  type : 'boolean',
+  value : false,
+  description : 'use experimental virtio backend for panfrost',
+)
+
 option(
   'imagination-srv',
   type : 'boolean',
@@ -303,7 +308,8 @@ option(
   'moltenvk-dir',
   type : 'string',
   value : '',
-  description : 'Location of the MoltenVk SDK. Default: '
+  description : 'Location of the MoltenVK SDK, macOS only. ' +
+                'Also enables MoltenVK-specific configuration.'
 )
 
 option(
@@ -319,7 +325,7 @@ option(
   type : 'array',
   value : [],
   choices : [
-    'device-select', 'intel-nullhw', 'overlay', 'screenshot', 'anti-lag',
+    'device-select', 'intel-nullhw', 'overlay', 'screenshot',
     'vram-report-limit',
   ],
   description : 'List of vulkan layers to build'
@@ -379,7 +385,7 @@ option(
   'glx',
   type : 'combo',
   value : 'auto',
-  choices : ['auto', 'disabled', 'dri', 'xlib'],
+  choices : ['auto', 'disabled', 'dri'],
   description : 'Build support for GLX platform'
 )
 
@@ -448,10 +454,12 @@ option(
                 'is included.'
 )
 
+# Remove after 27.1 branchpoint
 option(
   'amd-use-llvm',
   type : 'boolean',
   value : true,
+  deprecated : 'amd-options',
   description : 'Whether to use LLVM for the AMD drivers, if LLVM ' +
                 'is included.'
 )
@@ -643,6 +651,13 @@ option(
 )
 
 option(
+  'apitrace',
+  type : 'boolean',
+  value : false,
+  description : 'Build in apitrace GL call tracing, enabled at run time with MESA_APITRACE=1. Default: false'
+)
+
+option(
   'perfetto',
   type : 'boolean',
   value : false,
@@ -664,6 +679,13 @@ option(
   type : 'boolean',
   value : false,
   description : 'Enable TensorFlow Lite delegate. Default: false'
+)
+
+option(
+  'torx',
+  type : 'boolean',
+  value : false,
+  description : 'Enable Torx (PyTorch backend). Default: false'
 )
 
 option(
@@ -886,6 +908,7 @@ option(
   'virtgpu_kumquat',
   type : 'boolean',
   value : false,
+  deprecated : true,
   description : 'Build virtgpu_kumquat (only useful with gfxstream currently)'
 )
 
@@ -912,7 +935,7 @@ option(
 option(
   'panfrost-rust',
   type : 'boolean',
-  value : false,
+  value : true,
   description : 'Build panfrost Rust components.'
 )
 

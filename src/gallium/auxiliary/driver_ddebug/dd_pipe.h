@@ -231,7 +231,10 @@ struct dd_state
          struct pipe_vertex_element velems[PIPE_MAX_ATTRIBS];
          unsigned count;
       } velems;
-      struct pipe_shader_state shader;
+      struct {
+         struct pipe_shader_state cso;
+         bool uses_multiple_viewports;
+      } shader;
    } state;
 };
 
@@ -265,6 +268,8 @@ struct dd_draw_state
    struct pipe_stencil_ref stencil_ref;
    unsigned sample_mask;
    unsigned min_samples;
+   float sample_coverage;
+   bool sample_coverage_invert;
    struct pipe_clip_state clip_state;
    struct pipe_framebuffer_state framebuffer_state;
    struct pipe_poly_stipple polygon_stipple;
@@ -348,6 +353,9 @@ dd_context_create(struct dd_screen *dscreen, struct pipe_context *pipe);
 
 void
 dd_init_draw_functions(struct dd_context *dctx);
+
+bool
+dd_shader_uses_multiple_viewports(const struct pipe_shader_state *state);
 
 void
 dd_thread_join(struct dd_context *dctx);

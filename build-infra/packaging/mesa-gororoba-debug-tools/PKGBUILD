@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Instrumentation tools install independently of the selected Mesa system variant.
 pkgname=mesa-gororoba-debug-tools
-pkgver=26.2.0
-pkgrel=3
+pkgver=27.0.0devel
+pkgrel=1
 epoch=2
 replaces=('mesa-gororoba-gpu-debug-stack')
 conflicts=('mesa-gororoba-gpu-debug-stack')

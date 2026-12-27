@@ -618,6 +618,7 @@ vir_compile_init(const struct v3d_compiler *compiler,
                                             _mesa_key_pointer_equal);
 
         c->tmu.outstanding_regs = _mesa_pointer_set_create(c);
+        c->nonuniform_tmu_defs = _mesa_pointer_set_create(c);
         c->flags_temp = -1;
 
         return c;
@@ -816,16 +817,16 @@ v3d_lower_nir(struct v3d_compile *c)
 
         if (c->s->info.zero_initialize_shared_memory &&
             c->s->info.shared_size > 0) {
-                /* All our BOs allocate full pages, so the underlying allocation
-                 * for shared memory will always be a multiple of 4KB. This
-                 * ensures that we can do an exact number of full chunk_size
-                 * writes to initialize the memory independently of the actual
-                 * shared_size used by the shader, which is a requirement of
-                 * the initialization pass.
+                /* The initialization pass writes whole chunks and workgroups
+                 * in flight are laid out at a stride of shared_size, so round
+                 * the size up to the chunk size: the stride and the allocation
+                 * then cover the clear.
                  */
                 const unsigned chunk_size = 16; /* max single store size */
+                c->s->info.shared_size = align(c->s->info.shared_size,
+                                               chunk_size);
                 NIR_PASS(_, c->s, nir_zero_initialize_shared_memory,
-                         align(c->s->info.shared_size, chunk_size), chunk_size);
+                         c->s->info.shared_size, chunk_size);
         }
 
         NIR_PASS(_, c->s, nir_lower_compute_system_values, NULL);
@@ -1075,8 +1076,10 @@ v3d_return_qpu_insts(struct v3d_compile *c, uint32_t *final_assembly_size)
         *final_assembly_size = c->qpu_inst_count * sizeof(uint64_t);
 
         uint64_t *qpu_insts = malloc(*final_assembly_size);
-        if (!qpu_insts)
+        if (!qpu_insts) {
+                vir_compile_destroy(c);
                 return NULL;
+        }
 
         memcpy(qpu_insts, c->qpu_insts, *final_assembly_size);
 
@@ -1222,7 +1225,8 @@ static bool
 lower_16bit_norm(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
         if (intr->intrinsic != nir_intrinsic_load_output &&
-            intr->intrinsic != nir_intrinsic_store_output)
+            intr->intrinsic != nir_intrinsic_store_output &&
+            intr->intrinsic != nir_intrinsic_load_tile_image)
                 return false;
 
         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
@@ -1232,6 +1236,9 @@ lower_16bit_norm(nir_builder *b, nir_intrinsic_instr *intr, void *data)
         struct v3d_compile *c = data;
 
         unsigned rt = sem.location - FRAG_RESULT_DATA0;
+        if (intr->intrinsic == nir_intrinsic_load_tile_image)
+                rt += nir_src_as_uint(intr->src[0]);
+
         bool norm = c->fs_key->norm_16 & (1 << rt);
 
         if (!norm)
@@ -1286,8 +1293,6 @@ v3d_nir_lower_fs_early(struct v3d_compile *c)
 
         if (c->fs_key->software_blend) {
                 if (c->fs_key->sample_alpha_to_coverage) {
-                        assert(c->fs_key->msaa);
-
                         NIR_PASS(_, c->s, nir_lower_alpha_to_coverage,
                                  true, NULL);
                 }
@@ -1300,7 +1305,7 @@ v3d_nir_lower_fs_early(struct v3d_compile *c)
 
         NIR_PASS(_, c->s, v3d_nir_lower_logic_ops, c);
         NIR_PASS(_, c->s, v3d_nir_lower_16bit_norm, c);
-        NIR_PASS(_, c->s, v3d_nir_lower_load_output, c);
+        NIR_PASS(_, c->s, v3d_nir_lower_tlb_loads, c);
 }
 
 static void
@@ -1333,29 +1338,44 @@ v3d_nir_lower_fs_late(struct v3d_compile *c)
         NIR_PASS(_, c->s, nir_lower_io_to_scalar, nir_var_shader_in, NULL, NULL);
 }
 
-static uint32_t
+uint32_t
 vir_get_max_temps(struct v3d_compile *c)
 {
         int max_ip = 0;
         vir_for_each_inst_inorder(inst, c)
                 max_ip++;
 
-        uint32_t *pressure = rzalloc_array(NULL, uint32_t, max_ip);
+        /* Count peak register pressure with a difference array instead of
+         * walking every temp's whole live range: +1 where a range starts and
+         * -1 just past where it ends, then a prefix sum gives the number of
+         * temps live at each ip.  The live range is the half-open
+         * [temp_start, temp_end) that interferes() uses, so a temp does not
+         * count at temp_end (its register is reused there); this reproduces
+         * the previous histogram's value exactly.
+         */
+        int *delta = rzalloc_array(NULL, int, max_ip + 1);
 
         for (int t = 0; t < c->num_temps; t++) {
-                for (int i = c->temp_start[t]; (i < c->temp_end[t] &&
-                                                i < max_ip); i++) {
-                        if (i > max_ip)
-                                break;
-                        pressure[i]++;
-                }
+                int start = c->temp_start[t];
+                if (start < 0 || start >= max_ip)
+                        continue;
+                int end = c->temp_end[t];
+                if (end > max_ip)
+                        end = max_ip;
+                if (end <= start)
+                        continue;
+                delta[start]++;
+                delta[end]--;
         }
 
         uint32_t max_temps = 0;
-        for (int i = 0; i < max_ip; i++)
-                max_temps = MAX2(max_temps, pressure[i]);
+        int live = 0;
+        for (int i = 0; i < max_ip; i++) {
+                live += delta[i];
+                max_temps = MAX2(max_temps, (uint32_t)live);
+        }
 
-        ralloc_free(pressure);
+        ralloc_free(delta);
 
         return max_temps;
 }
@@ -1452,9 +1472,9 @@ v3d_instr_delay_cb(nir_instr *instr, void *data)
       case nir_op_ushr: {
          nir_scalar s = nir_get_scalar(alu->src[1].src.ssa, 0);
          if (!nir_scalar_is_const(s))
-            return false;
+            return 1;
 
-         return nir_scalar_as_uint(s) == 16u;
+         return nir_scalar_as_uint(s) != 16u;
       }
 
       default:
@@ -1519,11 +1539,30 @@ nir_instr_as_constant_ubo_load(nir_instr *inst)
         if (intr->intrinsic != nir_intrinsic_load_ubo)
                 return NULL;
 
-        assert(nir_src_is_const(intr->src[0]));
         if (!nir_src_is_const(intr->src[1]))
                 return NULL;
 
         return intr;
+}
+
+/* Two UBO loads read the same buffer if they have the same constant buffer
+ * index or the same buffer address (see v3d_nir_set_buffer_address()).
+ *
+ * Addresses are compared by SSA value. The drivers build a select of
+ * addresses for each access, but those of accesses with the same index are
+ * identical and CSE has merged them by now.
+ *
+ * FIXME: an address that goes through a phi is a register here, and each load
+ * reads it with its own load_reg, so the SSA values won't match in that case
+ * and those loads are not sorted together.
+ */
+static bool
+ubo_loads_same_buffer(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
+{
+        if (nir_src_is_const(a->src[0]) && nir_src_is_const(b->src[0]))
+                return nir_src_as_uint(a->src[0]) == nir_src_as_uint(b->src[0]);
+
+        return a->src[0].ssa == b->src[0].ssa;
 }
 
 static bool
@@ -1533,7 +1572,6 @@ v3d_nir_sort_constant_ubo_load(nir_block *block, nir_intrinsic_instr *ref)
 
         nir_instr *ref_inst = &ref->instr;
         uint32_t ref_offset = nir_src_as_uint(ref->src[1]);
-        uint32_t ref_index = nir_src_as_uint(ref->src[0]);
 
         /* Go through all instructions after ref searching for constant UBO
          * loads for the same UBO index.
@@ -1573,9 +1611,7 @@ v3d_nir_sort_constant_ubo_load(nir_block *block, nir_intrinsic_instr *ref)
                 }
                 uint32_t offset = nir_src_as_uint(intr->src[1]);
 
-                assert(nir_src_is_const(intr->src[0]));
-                uint32_t index = nir_src_as_uint(intr->src[0]);
-                if (index != ref_index) {
+                if (!ubo_loads_same_buffer(intr, ref)) {
                        seq_break = true;
                        continue;
                 }
@@ -1632,7 +1668,7 @@ v3d_nir_sort_constant_ubo_load(nir_block *block, nir_intrinsic_instr *ref)
                         if (!nir_src_is_const(tmp_intr->src[1]))
                                 break;
 
-                        if (nir_src_as_uint(tmp_intr->src[0]) != index)
+                        if (!ubo_loads_same_buffer(tmp_intr, intr))
                                 break;
 
                         uint32_t tmp_offset = nir_src_as_uint(tmp_intr->src[1]);
@@ -1661,7 +1697,8 @@ v3d_nir_sort_constant_ubo_load(nir_block *block, nir_intrinsic_instr *ref)
                  * We don't care about the UBO index definition because that
                  * is optimized to be reused by all UBO loads for the same
                  * index and therefore is certain to be defined before the
-                 * first UBO load that uses it.
+                 * first UBO load that uses it. The same goes for a buffer
+                 * address, which is the same definition for all of them.
                  */
                 nir_instr *offset_inst = NULL;
                 tmp = inst;
@@ -1981,6 +2018,9 @@ v3d_attempt_compile(struct v3d_compile *c)
 
         NIR_PASS(_, c->s, v3d_nir_lower_io, c);
         NIR_PASS(_, c->s, v3d_nir_lower_txf_ms);
+        NIR_PASS(_, c->s, v3d_nir_lower_txf_buffer_rgb32,
+                 c->key->sampler_buffer_rgb32);
+
         /* On V3D 4.2, txf instructions with an out-of-bounds LOD do not
          * return robust values (zero) as required by robustImageAccess2.
          * This pass rewrites the fetch to a guaranteed out-of-bounds
@@ -2003,18 +2043,28 @@ v3d_attempt_compile(struct v3d_compile *c)
 
         if (c->key->robust_uniform_access || c->key->robust_storage_access ||
             c->key->robust_image_access || c->key->robust_image_access_2) {
-                /* nir_lower_robust_access assumes constant buffer
-                 * indices on ubo/ssbo intrinsics so run copy propagation and
-                 * constant folding passes before we run the lowering to warrant
-                 * this. We also want to run the lowering before v3d_optimize to
-                 * clean-up redundant get_buffer_size calls produced in the pass.
+                /* nir_lower_robust_access queries the size of the buffers
+                 * with the buffer index of the ubo/ssbo intrinsics, which
+                 * must be a constant or a buffer address (see
+                 * v3d_nir_lower_buffer_address_size), so run copy
+                 * propagation and constant folding passes before we run the
+                 * lowering to warrant this. We also want to run the lowering
+                 * before v3d_optimize to clean-up redundant get_buffer_size
+                 * calls produced in the pass.
                  */
                 NIR_PASS(_, c->s, nir_opt_copy_prop);
                 NIR_PASS(_, c->s, nir_opt_constant_folding);
 
                 NIR_PASS(_, c->s, nir_lower_robust_access,
                          should_lower_robustness, c->key);
+                c->robust_access_lowered = true;
         }
+
+        /* v3d_nir_lower_null_descriptors and nir_lower_robust_access query
+         * the size of the buffers of the accesses they lower, so this
+         * lowering needs to run after them.
+         */
+        NIR_PASS(_, c->s, v3d_nir_lower_buffer_address_size);
 
         NIR_PASS(_, c->s, nir_lower_vars_to_scratch,
                  0,
@@ -2054,6 +2104,12 @@ v3d_attempt_compile(struct v3d_compile *c)
 
         v3d_optimize_nir(c, c->s);
 
+        /* Done after the last v3d_optimize_nir so that
+         * nir_opt_load_store_vectorize sees imul rather than umul24.
+         */
+        nir_opt_uub_options uub_options = {.opt_imul = true};
+        NIR_PASS(_, c->s, nir_opt_uub, &uub_options);
+
         const unsigned lower_flrp =
                 (c->s->options->lower_flrp16 ? 16 : 0) |
                 (c->s->options->lower_flrp32 ? 32 : 0) |
@@ -2077,7 +2133,26 @@ v3d_attempt_compile(struct v3d_compile *c)
                 NIR_PASS(_, c->s, nir_opt_cse);
         }
 
+        NIR_PASS(_, c->s, nir_opt_uadd_carry, 32);
+
         NIR_PASS(_, c->s, nir_lower_bool_to_int32);
+
+        /* The lanes can leave a loop in different iterations, so a value
+         * that is the same for all of them inside the loop can be different
+         * in each lane after it. The divergence analysis only tells this at
+         * the use of the value, which is lost when out-of-SSA turns the
+         * value into a register. With the shader in LCSSA form every use
+         * after the loop goes through a phi at the exit of the loop, which
+         * is divergent on its own, and so is its register.
+         *
+         * Nothing that removes these phis can run between this and
+         * nir_convert_from_ssa().
+         */
+        bool lcssa_progress = false;
+        NIR_PASS(lcssa_progress, c->s, nir_convert_to_lcssa, true, true);
+        if (lcssa_progress)
+                NIR_PASS(_, c->s, nir_lower_all_phis_to_scalar);
+
         nir_divergence_analysis(c->s);
 
         if (c->s->info.stage == MESA_SHADER_FRAGMENT) {
@@ -2088,6 +2163,14 @@ v3d_attempt_compile(struct v3d_compile *c)
                 NIR_PASS(_, c->s, nir_opt_load_skip_helpers,
                          &skip_helper_options);
         }
+
+        /* A buffer index that is neither a constant nor a buffer address
+         * (a dynamic index that the driver did not lower) would be used as
+         * the address of the buffer. The drivers must not get here with one.
+         * Check it while the shader is in SSA, as a phi of buffer addresses
+         * becomes a register.
+         */
+        assert(v3d_nir_buffer_indices_are_valid(c->s));
 
         NIR_PASS(_, c->s, nir_convert_from_ssa, true, true);
 
@@ -2173,10 +2256,14 @@ int v3d_shaderdb_dump(struct v3d_compile *c,
  * that will be used to try to compile the shader successfully. The
  * default strategy is to enable all optimizations which will have
  * the highest register pressure but is expected to produce most
- * optimal code. Following strategies incrementally disable specific
- * optimizations that are known to contribute to register pressure
- * in order to be able to compile the shader successfully while meeting
- * thread count requirements.
+ * optimal code. Following strategies disable optimizations that are known
+ * to contribute to register pressure in order to be able to compile the
+ * shader successfully while meeting thread count requirements.
+ *
+ * Note that strategies 4 ("disable TMU pipelining") and 5 ("fallback
+ * scheduler") are kept as separate entries: 4 uses the normal scheduler and
+ * is the best result for a number of shaders, while 5 (the last entry, which
+ * vir_compile_init flags as the fallback scheduler) is the last resort.
  *
  * V3D 4.1+ has a min thread count of 2, but we can use 1 here to also
  * cover previous hardware as well (meaning that we are not limiting
@@ -2184,19 +2271,12 @@ int v3d_shaderdb_dump(struct v3d_compile *c,
  * because v3d_nir_to_vir will cap this to the actual minimum.
  */
 static const struct v3d_compiler_strategy strategies[] = {
-        /*0*/  { "default",                        4, 4, false, false, false, false, false, false,  0 },
-        /*1*/  { "disable general TMU sched",      4, 4, true,  false, false, false, false, false,  0 },
-        /*2*/  { "disable gcm",                    4, 4, true,  true,  false, false, false, false,  0 },
-        /*3*/  { "disable loop unrolling",         4, 4, true,  true,  true,  false, false, false,  0 },
-        /*4*/  { "disable UBO load sorting",       4, 4, true,  true,  true,  true,  false, false,  0 },
-        /*5*/  { "disable TMU pipelining",         4, 4, true,  true,  true,  true,  false, true,   0 },
-        /*6*/  { "lower thread count",             2, 1, false, false, false, false, false, false, -1 },
-        /*7*/  { "disable general TMU sched (2t)", 2, 1, true,  false, false, false, false, false, -1 },
-        /*8*/  { "disable gcm (2t)",               2, 1, true,  true,  false, false, false, false, -1 },
-        /*9*/  { "disable loop unrolling (2t)",    2, 1, true,  true,  true,  false, false, false, -1 },
-        /*10*/ { "Move buffer loads (2t)",         2, 1, true,  true,  true,  true,  true,  false, -1 },
-        /*11*/ { "disable TMU pipelining (2t)",    2, 1, true,  true,  true,  true,  true,  true,  -1 },
-        /*12*/ { "fallback scheduler",             2, 1, true,  true,  true,  true,  true,  true,  -1 }
+        /*0*/ { "default",                        4, 4, false, false, false, false, false, false,  0 },
+        /*1*/ { "disable 4t pressure opts",       4, 4, true,  true,  true,  true,  false, false,  0 },
+        /*2*/ { "lower thread count",             2, 1, false, false, false, false, false, false, -1 },
+        /*3*/ { "disable 2t pressure opts",       2, 1, true,  true,  true,  true,  true,  false, -1 },
+        /*4*/ { "disable TMU pipelining (2t)",    2, 1, true,  true,  true,  true,  true,  true,  -1 },
+        /*5*/ { "fallback scheduler",             2, 1, true,  true,  true,  true,  true,  true,  -1 }
 };
 
 /**
@@ -2223,36 +2303,29 @@ skip_compile_strategy(struct v3d_compile *c, uint32_t idx)
    }
 
    switch (idx) {
-   /* General TMU sched.: skip if we didn't emit any TMU loads */
-   case 1:
-   case 7:
-           return !c->has_general_tmu_load;
-   /* Global code motion: skip if nir_opt_gcm didn't make any progress */
-   case 2:
-   case 8:
-           return !c->gcm_progress;
-   /* Loop unrolling: skip if we didn't unroll any loops */
-   case 3:
-   case 9:
-           return !c->unrolled_any_loops;
-   /* UBO load sorting: skip if we didn't sort any loads */
-   case 4:
-           return !c->sorted_any_ubo_loads;
-   /* Move buffer loads: we assume any shader with difficult RA
-    * most likely has UBO / SSBO loads so we never try to skip.
-    * For now, we only try this for 2-thread compiles since it
-    * is expected to impact instruction counts and latency.
+   /* "disable 4t pressure opts": disables general TMU scheduling, GCM,
+    * loop unrolling and UBO load sorting at once. Only worth trying if at
+    * least one of those optimizations actually did something; otherwise the
+    * result would be identical to the previous attempt.
     */
-   case 10:
+   case 1:
+           return !c->has_general_tmu_load && !c->gcm_progress &&
+                  !c->unrolled_any_loops && !c->sorted_any_ubo_loads;
+   /* "disable 2t pressure opts": disables the same four optimizations as
+    * strategy 1 and additionally moves buffer loads, all at 2 threads. We
+    * assume any shader with difficult RA most likely has UBO / SSBO loads so
+    * we never try to skip it.
+    */
+   case 3:
           assert(c->threads < 4);
           return false;
    /* TMU pipelining: skip if we didn't pipeline any TMU ops */
-   case 5:
-   case 11:
+   case 4:
            return !c->pipelined_any_tmu;
-   /* Lower thread count: skip if we already tried less that 4 threads */
-   case 6:
-          return c->threads < 4;
+   /* Strategy 2 ("lower thread count") changes spilling behaviour and is
+    * handled by the max_tmu_spills guard above; strategy 5 (fallback
+    * scheduler) is the last resort and is never skipped.
+    */
    default:
            return false;
    };
@@ -2266,6 +2339,328 @@ set_best_compile(struct v3d_compile **best, struct v3d_compile *c)
    *best = c;
 }
 
+/* Emits a compile-strategy message through the compile's debug_output
+ * callback and the log, only with V3D_DEBUG=perf.
+ */
+static void PRINTFLIKE(2, 3)
+log_strategy(struct v3d_compile *c, const char *fmt, ...)
+{
+        if (!V3D_DBG(PERF))
+                return;
+
+        va_list args;
+        char *msg;
+
+        va_start(args, fmt);
+        int ret = vasprintf(&msg, fmt, args);
+        va_end(args);
+        if (ret < 0)
+                return;
+
+        mesa_logi("%s", msg);
+        c->debug_output(msg, c->debug_output_data);
+        free(msg);
+}
+
+static void
+log_strategy_fallback(struct v3d_compile *c)
+{
+        log_strategy(c, "Falling back to strategy '%s' for %s prog %d/%d",
+                     strategies[c->compile_strategy_idx].name,
+                     vir_get_stage_name(c),
+                     c->program_id, c->variant_id);
+}
+
+static void
+log_compile_failed(struct v3d_compile *c)
+{
+        mesa_loge("Failed to compile %s prog %d/%d with strategy %d",
+                  vir_get_stage_name(c), c->program_id,
+                  c->variant_id, c->compile_strategy_idx);
+}
+
+/* A 2-thread compile has an allocation budget of ~64 registers and the
+ * pre-spill pressure (max simultaneously-live temps) is an accurate
+ * predictor: shaders at/under the budget allocate with little or no spilling,
+ * while shaders far above it spill on every 2-thread strategy. The latter are
+ * routed to the pressure-probe (one spill loop instead of one per strategy);
+ * the rest take the normal ladder, which is cheap for them and stops at the
+ * first 0-spill compile. The cutoff is set well above the budget so only
+ * heavily-spilling shaders, where the probe actually pays off, are diverted.
+ */
+#define V3D_PROBE_HEAVY_PRESSURE (2 * 64)
+
+/* In the heavy path, besides the lowest-pressure strategy we also finish any
+ * whose pressure is within this margin of it: a small tie in pre-spill pressure
+ * does not reliably predict which strategy spills least.
+ */
+#define V3D_PROBE_PRESSURE_MARGIN 8
+
+static struct v3d_compile *
+probe_strategy(const struct v3d_compiler *compiler, struct v3d_key *key,
+               nir_shader *s,
+               void (*debug_output)(const char *, void *),
+               void *debug_output_data, int program_id, int variant_id,
+               int32_t strategy)
+{
+        struct v3d_compile *p =
+                vir_compile_init(compiler, key, s, debug_output,
+                                 debug_output_data, program_id, variant_id,
+                                 strategy, &strategies[strategy],
+                                 strategy == ARRAY_SIZE(strategies) - 1);
+        p->probe_only = true;
+        v3d_attempt_compile(p);
+        return p;
+}
+
+static void
+finish_strategy(struct v3d_compile *p)
+{
+        assert(p->probe_only);
+        p->probe_only = false;
+        v3d_nir_to_vir_finish(p);
+}
+
+/* qsort comparator: order by pre-spill pressure, breaking ties on the strategy
+ * index so the pressure-order walk below selects the same strategy the ladder
+ * (which tries them in index order) would.
+ */
+static int
+cmp_candidate_pressure(const void *pa, const void *pb)
+{
+        const struct v3d_compile *a = *(const struct v3d_compile **)pa;
+        const struct v3d_compile *b = *(const struct v3d_compile **)pb;
+        if (a->max_pressure != b->max_pressure)
+                return a->max_pressure < b->max_pressure ? -1 : 1;
+        if (a->compile_strategy_idx != b->compile_strategy_idx)
+                return a->compile_strategy_idx < b->compile_strategy_idx ? -1 : 1;
+        return 0;
+}
+
+/* Compile with the 2-thread strategies, from index "first" on, and return
+ * the best compile (callers must check its compilation_result).
+ *
+ * The first strategy is probed (VIR built up to the point of register
+ * allocation, measuring the pre-spill pressure) to route between two paths:
+ *
+ * "Light" shaders: compile all 2-thread strategies assuming the full RA loop
+ * is relatively cheap, choose the one with the least spills. Skip early if we
+ * find one which doesn't spill.
+ *
+ * "Heavy" shaders (which will spill on every strategy, paying a full spill
+ * loop per attempt) probe every strategy first and run the spill loop only
+ * on the lowest-pressure candidate(s).
+ */
+static struct v3d_compile *
+compile_2t_strategies(const struct v3d_compiler *compiler,
+                      struct v3d_key *key,
+                      nir_shader *s,
+                      void (*debug_output)(const char *msg,
+                                           void *debug_output_data),
+                      void *debug_output_data,
+                      int program_id, int variant_id,
+                      int32_t first)
+{
+        const int nstrat = ARRAY_SIZE(strategies);
+        struct v3d_compile *candidates[ARRAY_SIZE(strategies)] = { NULL };
+        int num_candidates = 0;
+        struct v3d_compile *chosen = NULL;
+
+        assert(first > 0 && first < nstrat);
+        /* Route on the first 2-thread strategy's pre-spill pressure. */
+        assert(strategies[first].max_threads == 2);
+        struct v3d_compile *p0 =
+                probe_strategy(compiler, key, s, debug_output,
+                               debug_output_data, program_id, variant_id,
+                               first);
+
+        if (p0->max_pressure <= V3D_PROBE_HEAVY_PRESSURE) {
+                /* Light register pressure: compile all 2-thread strategies
+                 * assuming full RA loop is relatively cheap, choose the one
+                 * with the least spills.
+                 */
+                uint32_t best_spill_fill_count = UINT32_MAX;
+                struct v3d_compile *prev = NULL;
+                for (int32_t strat = first; strat < nstrat; strat++) {
+                        assert(strategies[strat].max_threads == 2);
+                        struct v3d_compile *c;
+                        if (strat == first) {
+                                c = p0;
+                                finish_strategy(c);
+                        } else {
+                                if (skip_compile_strategy(prev, strat))
+                                        continue;
+                                c = vir_compile_init(compiler, key, s,
+                                                     debug_output,
+                                                     debug_output_data,
+                                                     program_id, variant_id,
+                                                     strat, &strategies[strat],
+                                                     strat == nstrat - 1);
+                                /* Cap the spill budget at the best result so
+                                 * far so a strictly-worse spill loop aborts
+                                 * early. best_spill_fill_count is UINT32_MAX
+                                 * until a strategy succeeds, so this is a
+                                 * no-op until then.
+                                 */
+                                c->max_tmu_spills = best_spill_fill_count;
+                                v3d_attempt_compile(c);
+                        }
+                        candidates[num_candidates++] = c;
+                        log_strategy_fallback(c);
+                        prev = c;
+
+                        /* Broken shader or driver bug */
+                        if (c->compilation_result == V3D_COMPILATION_FAILED) {
+                                log_compile_failed(c);
+                                continue;
+                        }
+                        if (c->compilation_result != V3D_COMPILATION_SUCCEEDED)
+                                continue;
+                        if (c->spills == 0) {
+                                chosen = c;
+                                break;
+                        }
+                        if (c->spills + c->fills < best_spill_fill_count) {
+                                best_spill_fill_count = c->spills + c->fills;
+                                chosen = c;
+                        }
+
+                        log_strategy(c, "Compiled %s prog %d/%d with %d "
+                                     "spills and %d fills. Will try more "
+                                     "strategies.",
+                                     vir_get_stage_name(c),
+                                     c->program_id, c->variant_id,
+                                     c->spills, c->fills);
+                }
+        } else {
+                /* Heavy path: probe the remaining strategies, then run
+                 * the spill loop only on a small candidate set and keep
+                 * the minimum spill+fill:
+                 *  - the lowest-pressure strategy and any within
+                 *    V3D_PROBE_PRESSURE_MARGIN of it (pre-spill pressure
+                 *    ties don't reliably predict the min-spill strategy),
+                 *  - the fallback scheduler also within a wider band (up to
+                 *    2x the minimum pressure): its pressure runs higher for
+                 *    comparable spilling, but far beyond the band its spill
+                 *    loop is the most expensive of all strategies and never
+                 *    wins.
+                 * Escalate to the remaining strategies in pressure order if
+                 * every candidate failed register allocation.
+                 */
+                candidates[num_candidates++] = p0;
+                for (int32_t strat = first + 1; strat < nstrat; strat++) {
+                        if (skip_compile_strategy(candidates[num_candidates - 1], strat))
+                                continue;
+                        candidates[num_candidates++] =
+                                probe_strategy(compiler, key, s, debug_output,
+                                               debug_output_data, program_id,
+                                               variant_id, strat);
+                }
+
+                /* Sort candidates by pre-spill pressure */
+                qsort(candidates, num_candidates, sizeof(*candidates),
+                      cmp_candidate_pressure);
+
+                uint32_t min_pressure = candidates[0]->max_pressure;
+                bool finished[ARRAY_SIZE(strategies)] = { false };
+                for (int rank = 0; rank < num_candidates; rank++) {
+                        struct v3d_compile *p = candidates[rank];
+                        /* The fallback scheduler optimises its own NIR-level
+                         * pressure estimate, which diverges from the pre-spill
+                         * pressure measured on the VIR, so its probe runs high
+                         * for comparable spilling; give it a wider, relative
+                         * band (up to 2x the minimum) rather than the small
+                         * fixed margin the other strategies use. Measured over
+                         * fossilize captures, shader-db and CTS, every fallback
+                         * win was below 1.6x the minimum probed pressure, while
+                         * from ~2.4x on it always lost with the most expensive
+                         * spill loop of all strategies (up to ~50x slower).
+                         */
+                        if (p->compile_strategy_idx == nstrat - 1) {
+                                if (p->max_pressure > 2 * min_pressure)
+                                        continue;
+                        } else if (p->max_pressure >
+                                   min_pressure + V3D_PROBE_PRESSURE_MARGIN) {
+                                continue;
+                        }
+                        /* A candidate that spills more than the best result
+                         * so far can never be selected, so cap its spill
+                         * budget at that count: register allocation aborts
+                         * (reported as a spill failure) once it is exceeded,
+                         * skipping the rest of the unsuccessful spill loop. The
+                         * budget is the exact count, so a candidate can still
+                         * tie it and win the strategy-index tie-break below;
+                         * only strictly-worse spilling is cut short.
+                         */
+                        if (chosen)
+                                p->max_tmu_spills = chosen->spills + chosen->fills;
+                        log_strategy_fallback(p);
+                        finish_strategy(p);
+                        finished[rank] = true;
+
+                        /* Broken shader or driver bug */
+                        if (p->compilation_result == V3D_COMPILATION_FAILED) {
+                                log_compile_failed(p);
+                                continue;
+                        }
+                        if (p->compilation_result != V3D_COMPILATION_SUCCEEDED)
+                                continue;
+                        /* Keep the minimum spill+fill; break ties on the
+                         * strategy index so we select the same strategy the
+                         * ladder (which tries them in index order) would.
+                         */
+                        if (!chosen ||
+                            p->spills + p->fills <
+                            chosen->spills + chosen->fills ||
+                            (p->spills + p->fills ==
+                             chosen->spills + chosen->fills &&
+                             p->compile_strategy_idx <
+                             chosen->compile_strategy_idx)) {
+                                chosen = p;
+                                /* Nothing can beat a 0-spill compile */
+                                if (p->spills == 0)
+                                        break;
+                        }
+                }
+                /* If no candidate succeeded, escalate through the remaining
+                 * strategies in pressure order (this is a register allocation
+                 * failure: spilling is unrestricted in 2-thread strategies,
+                 * but RA can still fail).
+                 */
+                for (int rank = 0; rank < num_candidates && !chosen; rank++) {
+                        if (finished[rank])
+                                continue;
+                        struct v3d_compile *p = candidates[rank];
+                        log_strategy_fallback(p);
+                        finish_strategy(p);
+                        finished[rank] = true;
+                        /* Stop at the first success. A hard failure (broken
+                         * shader or driver bug) is logged but, like a register
+                         * allocation failure, keeps escalating.
+                         */
+                        if (p->compilation_result == V3D_COMPILATION_SUCCEEDED) {
+                                chosen = p;
+                                break;
+                        }
+                        if (p->compilation_result == V3D_COMPILATION_FAILED)
+                                log_compile_failed(p);
+                }
+        }
+        /* No strategy succeeded (all failed register allocation, or hit a
+         * broken shader / driver bug). It doesn't matter which one we return;
+         * every candidate has been finished by now, so return the last one.
+         */
+        if (!chosen)
+                chosen = candidates[num_candidates - 1];
+
+        for (int i = 0; i < num_candidates; i++) {
+                if (candidates[i] != chosen)
+                        vir_compile_destroy(candidates[i]);
+        }
+
+        return chosen;
+}
+
 uint64_t *v3d_compile(const struct v3d_compiler *compiler,
                       struct v3d_key *key,
                       struct v3d_prog_data **out_prog_data,
@@ -2277,34 +2672,41 @@ uint64_t *v3d_compile(const struct v3d_compiler *compiler,
                       uint32_t *final_assembly_size)
 {
         struct v3d_compile *c = NULL;
-        uint32_t best_spill_fill_count = UINT32_MAX;
         struct v3d_compile *best_c = NULL;
 
         MESA_TRACE_FUNC();
 
         for (int32_t strat = 0; strat < ARRAY_SIZE(strategies); strat++) {
-                /* Fallback strategy */
+                /* Once the 4-thread strategies are exhausted
+                 * compile_2t_strategies() will choose the best 2-thread
+                 * strategy.
+                 */
+                if (strategies[strat].min_threads != 4) {
+                        /* All previous strategies failed register allocation
+                         * (a success breaks out of the loop and best_c is
+                         * only set then), so the last 4-thread compile is no
+                         * longer needed.
+                         */
+                        assert(!best_c);
+                        if (c)
+                                vir_compile_destroy(c);
+
+                        c = compile_2t_strategies(compiler, key, s,
+                                                  debug_output,
+                                                  debug_output_data,
+                                                  program_id, variant_id,
+                                                  strat);
+                        set_best_compile(&best_c, c);
+                        break;
+                }
+
+                /* 4-thread strategy: no spilling allowed, so it either
+                 * succeeds with 0 spills or fails register allocation.
+                 */
                 if (strat > 0) {
                         assert(c);
                         if (skip_compile_strategy(c, strat))
                                 continue;
-
-                        char *debug_msg;
-                        int ret = asprintf(&debug_msg,
-                                           "Falling back to strategy '%s' "
-                                           "for %s prog %d/%d",
-                                           strategies[strat].name,
-                                           vir_get_stage_name(c),
-                                           c->program_id, c->variant_id);
-
-                        if (ret >= 0) {
-                                if (V3D_DBG(PERF))
-                                        mesa_logi("%s", debug_msg);
-
-                                c->debug_output(debug_msg, c->debug_output_data);
-                                free(debug_msg);
-                        }
-
                         if (c != best_c)
                                 vir_compile_destroy(c);
                 }
@@ -2315,78 +2717,27 @@ uint64_t *v3d_compile(const struct v3d_compiler *compiler,
                                      strat, &strategies[strat],
                                      strat == ARRAY_SIZE(strategies) - 1);
 
+                if (strat > 0)
+                        log_strategy_fallback(c);
+
                 v3d_attempt_compile(c);
 
                 /* Broken shader or driver bug */
-                if (c->compilation_result == V3D_COMPILATION_FAILED)
-                        break;
-
-                /* If we compiled without spills, choose this.
-                 * Otherwise if this is a 4-thread compile, choose this (these
-                 * have a very low cap on the allowed TMU spills so we assume
-                 * it will be better than a 2-thread compile without spills).
-                 * Otherwise, keep going while tracking the strategy with the
-                 * lowest spill count.
-                 */
-                if (c->compilation_result == V3D_COMPILATION_SUCCEEDED) {
-                        if (c->spills == 0 ||
-                            strategies[strat].min_threads == 4 ||
-                            V3D_DBG(OPT_COMPILE_TIME)) {
-                                set_best_compile(&best_c, c);
-                                break;
-                        } else if (c->spills + c->fills <
-                                   best_spill_fill_count) {
-                                set_best_compile(&best_c, c);
-                                best_spill_fill_count = c->spills + c->fills;
-                        }
-
-                        if (V3D_DBG(PERF)) {
-                                char *debug_msg;
-                                int ret = asprintf(&debug_msg,
-                                                   "Compiled %s prog %d/%d with %d "
-                                                   "spills and %d fills. Will try "
-                                                   "more strategies.",
-                                                   vir_get_stage_name(c),
-                                                   c->program_id, c->variant_id,
-                                                   c->spills, c->fills);
-                                if (ret >= 0) {
-                                        mesa_logi("%s", debug_msg);
-                                        c->debug_output(debug_msg, c->debug_output_data);
-                                        free(debug_msg);
-                                }
-                        }
+                if (c->compilation_result == V3D_COMPILATION_FAILED) {
+                        log_compile_failed(c);
+                        continue;
                 }
-
-                /* Only try next streategy if we failed to register allocate
-                 * or we had to spill.
-                 */
+                if (c->compilation_result == V3D_COMPILATION_SUCCEEDED) {
+                        set_best_compile(&best_c, c);
+                        break;
+                }
                 assert(c->compilation_result ==
-                       V3D_COMPILATION_FAILED_REGISTER_ALLOCATION ||
-                       c->spills > 0);
+                       V3D_COMPILATION_FAILED_REGISTER_ALLOCATION);
         }
 
         /* If the best strategy was not the last, choose that */
         if (best_c && c != best_c)
                 set_best_compile(&c, best_c);
-
-        if (V3D_DBG(PERF) &&
-            c->compilation_result !=
-            V3D_COMPILATION_FAILED_REGISTER_ALLOCATION &&
-            c->spills > 0) {
-                char *debug_msg;
-                int ret = asprintf(&debug_msg,
-                                   "Compiled %s prog %d/%d with %d "
-                                   "spills and %d fills",
-                                   vir_get_stage_name(c),
-                                   c->program_id, c->variant_id,
-                                   c->spills, c->fills);
-                mesa_logi("%s", debug_msg);
-
-                if (ret >= 0) {
-                        c->debug_output(debug_msg, c->debug_output_data);
-                        free(debug_msg);
-                }
-        }
 
         if (c->compilation_result != V3D_COMPILATION_SUCCEEDED) {
                 mesa_loge("Failed to compile %s prog %d/%d with any strategy",
@@ -2394,6 +2745,14 @@ uint64_t *v3d_compile(const struct v3d_compiler *compiler,
 
                 vir_compile_destroy(c);
                 return NULL;
+        }
+
+        if (c->spills > 0) {
+                log_strategy(c, "Compiled %s prog %d/%d with %d spills "
+                             "and %d fills",
+                             vir_get_stage_name(c),
+                             c->program_id, c->variant_id,
+                             c->spills, c->fills);
         }
 
         struct v3d_prog_data *prog_data;

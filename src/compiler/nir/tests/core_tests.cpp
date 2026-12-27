@@ -22,6 +22,7 @@
  */
 
 #include "nir_test.h"
+#include "nir_constant_expressions.h"
 
 namespace {
 
@@ -115,6 +116,76 @@ TEST_F(nir_core_test, nir_instr_free_and_dce_multiple_src_test)
    ASSERT_TRUE(nir_cursors_equal(c, nir_before_impl(b->impl)));
 
    nir_validate_shader(b->shader, "after remove_and_dce");
+}
+
+TEST(nir_constant_expressions_test, float_to_int_range)
+{
+   static const struct {
+      nir_op op;
+      unsigned src_bit_size;
+      double value;
+      bool poison;
+      int64_t result;
+   } cases[] = {
+      {nir_op_f2i8, 32, -128.9, false, INT8_MIN},
+      {nir_op_f2i8, 32, -129.0, true},
+      {nir_op_f2i8, 32, 127.9, false, INT8_MAX},
+      {nir_op_f2i8, 32, 128.0, true},
+      {nir_op_f2i32, 64, -2147483648.9, false, INT32_MIN},
+      {nir_op_f2u8, 32, -0.9, false, 0},
+      {nir_op_f2u8, 32, -1.0, true},
+   };
+
+   for (const auto &c : cases) {
+      const unsigned dst_bit_size = nir_alu_type_get_type_size(nir_op_infos[c.op].output_type);
+      nir_const_value src = nir_const_value_for_float(c.value, c.src_bit_size);
+      nir_const_value *srcs[] = {&src};
+      nir_const_value dst = {};
+      uint16_t poison = 0;
+
+      nir_eval_const_opcode(c.op, &dst, &poison, 1, c.src_bit_size, srcs, 0);
+
+      SCOPED_TRACE(testing::Message() << nir_op_infos[c.op].name << "(" << c.value << ")");
+      EXPECT_EQ(poison != 0, c.poison);
+      if (!c.poison) {
+         EXPECT_EQ(nir_const_value_as_int(dst, dst_bit_size), c.result);
+      }
+   }
+}
+
+/* A Vulkan shader can declare a texture and a sampler on their own, so a
+ * binding array has one of four opaque types.
+ */
+TEST_F(nir_core_test, chase_binding_keeps_array_index)
+{
+   const struct {
+      const char *name;
+      const glsl_type *type;
+      nir_variable_mode mode;
+   } cases[] = {
+      {"texture", glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), nir_var_uniform},
+      {"sampler", glsl_bare_sampler_type(), nir_var_uniform},
+      {"combined", glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+       nir_var_uniform},
+      {"image", glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), nir_var_image},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.name);
+      nir_variable *var =
+         nir_variable_create(b->shader, c.mode, glsl_array_type(c.type, 4, 0), c.name);
+      var->data.descriptor_set = 1;
+      var->data.binding = 3;
+      nir_deref_instr *deref =
+         nir_build_deref_array_imm(b, nir_build_deref_var(b, var), 2);
+
+      nir_binding binding = nir_chase_binding(nir_src_for_ssa(&deref->def));
+      ASSERT_TRUE(binding.success);
+      EXPECT_EQ(binding.desc_set, 1u);
+      EXPECT_EQ(binding.binding, 3u);
+      ASSERT_EQ(binding.num_indices, 1u);
+      EXPECT_EQ(nir_src_as_uint(binding.indices[0]), 2u);
+   }
 }
 
 }

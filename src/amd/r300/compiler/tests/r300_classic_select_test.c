@@ -283,6 +283,66 @@ case_tex_targets(void)
    }
 }
 
+/* An NPOT 3D sampler draws both its texscale factor and the factor's upper
+ * bound from the state table.  Every texture unit in use needs 32 entries,
+ * and each coordinate rewrite has to find its constant. */
+static void
+case_npot_3d_state_constants(void)
+{
+   enum { NUM_SAMPLERS = R300_MAX_TEXTURE_UNITS };
+   void *ctx = ralloc_context(NULL);
+   nir_builder b = fs_builder("classic_npot_3d");
+   nir_variable *in = add_varying(&b, "in_uvw");
+   nir_variable *out = add_color_output(&b);
+   nir_def *coord = nir_trim_vector(&b, nir_load_var(&b, in), 3);
+   nir_def *sum = NULL;
+   struct r300_fragment_program_external_state ext = {
+      .sampler_state_count = NUM_SAMPLERS,
+   };
+
+   for (unsigned s = 0; s < NUM_SAMPLERS; s++) {
+      nir_variable *sampler = nir_variable_create(
+         b.shader, nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_3D, false, false, GLSL_TYPE_FLOAT),
+         "tex");
+      sampler->data.binding = s;
+      nir_deref_instr *deref = nir_build_deref_var(&b, sampler);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      tex->coord_components = 3;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      sum = sum ? nir_fadd(&b, sum, &tex->def) : &tex->def;
+
+      ext.unit[s].clamp_and_scale_before_fetch = 1;
+      ext.unit[s].clamp_to_edge_s = 1;
+      ext.unit[s].clamp_to_edge_t = 1;
+      ext.unit[s].clamp_to_edge_r = 1;
+   }
+   nir_store_var(&b, out, sum, 0xf);
+
+   static struct r300_screen screen;
+   struct pipe_screen *ps = fake_r300_screen(&screen);
+   r300_optimize_nir(b.shader, &r300_screen(ps)->caps);
+
+   const struct r300_classic_target *t = r300_classic_target_get(false, false);
+   struct r300_classic_select_result r;
+   CHECK(r300_classic_select(ctx, b.shader, t, &ext, 0,
+                             R300_FS_INPUT_INTERPOLATED, NULL, &r),
+         "selection ran");
+   CHECK(r.program != NULL, "NPOT 3D samplers select");
+   if (r.reject_reason)
+      fprintf(stderr, "  rejected: %s\n", r.reject_reason);
+   CHECK(r.states.count == 2 * NUM_SAMPLERS,
+         "each NPOT 3D sampler holds a factor and an upper bound");
+   ralloc_free(ctx);
+}
+
 /* WPOS and FACE record into the semantics table; the shared post-frontend
  * machinery (wpos varying routing, rc_transform_fragment_face) consumes
  * them identically for both front ends. */
@@ -506,6 +566,25 @@ case_mrt_data1_export(void)
    ralloc_free(ctx);
 }
 
+/* Draw delivers gl_FrontFacing through a texture coordinate on a part without
+ * hardware TCL, so eight varyings and the face exceed the eight units. */
+static void
+case_face_counts_as_coordinate(void)
+{
+   nir_builder b = fs_builder("face_coordinate_limit");
+   b.shader->info.inputs_read =
+      BITFIELD64_RANGE(VARYING_SLOT_VAR0, 8) | VARYING_BIT_FACE;
+   CHECK(r300_check_fs_inputs(b.shader, false) == NULL,
+         "eight varyings and a color-routed face fit");
+   CHECK(r300_check_fs_inputs(b.shader, true) != NULL,
+         "eight varyings and a coordinate-routed face are refused");
+   b.shader->info.inputs_read =
+      BITFIELD64_RANGE(VARYING_SLOT_VAR0, 7) | VARYING_BIT_FACE;
+   CHECK(r300_check_fs_inputs(b.shader, true) == NULL,
+         "seven varyings and a coordinate-routed face fit");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -515,6 +594,8 @@ main(void)
    case_flrp_lowers_before_selection();
    case_tex();
    case_tex_targets();
+   case_npot_3d_state_constants();
+   case_face_counts_as_coordinate();
    case_wpos_face_semantics();
    case_wpos_reconstruction();
    case_mrt_data1_export();

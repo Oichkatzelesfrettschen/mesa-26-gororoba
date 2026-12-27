@@ -50,6 +50,7 @@ DEPS=(
     libexpat1-dev
     libglfw3-dev
     "libllvm${LLVM_VERSION}"
+    "libllvmspirvlib-${LLVM_VERSION}-dev"
     libpciaccess-dev
     libsdl3-dev
     libunwind-dev
@@ -65,6 +66,7 @@ DEPS=(
     libxxf86vm-dev
     libwayland-egl-backend-dev
     "llvm-${LLVM_VERSION}-dev"
+    "llvm-spirv-${LLVM_VERSION}"
     make
     ninja-build
     openssh-server
@@ -92,8 +94,6 @@ apt-get update
 apt-get install -y --no-remove "${DEPS[@]}" "${EPHEMERAL[@]}" \
         $EXTRA_LOCAL_PACKAGES
 
-. .gitlab-ci/container/build-llvm-spirv.sh
-
 . .gitlab-ci/container/build-libclc.sh
 
 # Needed for ci-fairy s3cp
@@ -102,6 +102,8 @@ pip3 install --break-system-packages "ci-fairy[s3] @ git+https://gitlab.freedesk
 . .gitlab-ci/container/install-meson.sh
 
 . .gitlab-ci/container/build-rust.sh build
+
+. .gitlab-ci/container/build-sccache.sh
 
 ############### Uninstall ephemeral packages
 

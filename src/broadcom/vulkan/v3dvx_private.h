@@ -84,9 +84,9 @@ void
 v3dX(job_emit_enable_double_buffer)(struct v3dv_job *job);
 
 void
-v3dX(job_patch_resume_address)(struct v3dv_job *first_suspend,
-                               struct v3dv_job *suspend,
-                               struct v3dv_job *resume);
+v3dX(job_patch_resume)(struct v3dv_job *first_suspend,
+                       struct v3dv_job *suspend,
+                       struct v3dv_job *resume);
 
 void
 v3dX(cmd_buffer_execute_inside_pass)(struct v3dv_cmd_buffer *primary,
@@ -148,14 +148,6 @@ v3dX(pack_sampler_state)(const struct v3dv_device *device,
                          struct v3dv_sampler *sampler,
                          const VkSamplerCreateInfo *pCreateInfo,
                          const VkSamplerCustomBorderColorCreateInfoEXT *bc_info);
-
-void
-v3dX(framebuffer_compute_internal_bpp_msaa)(const struct v3dv_framebuffer *framebuffer,
-                                            const struct v3dv_cmd_buffer_attachment_state *attachments,
-                                            const struct v3dv_subpass *subpass,
-                                            uint8_t *max_internal_bpp,
-                                            uint8_t *total_color_bpp,
-                                            bool *msaa);
 
 #if MESA_DEBUG
 void
@@ -285,9 +277,6 @@ void
 v3dX(pipeline_pack_compile_state)(struct v3dv_pipeline *pipeline,
                                   const VkPipelineVertexInputStateCreateInfo *vi_info,
                                   const VkPipelineVertexInputDivisorStateCreateInfoEXT *vd_info);
-
-bool
-v3dX(pipeline_needs_default_attribute_values)(struct v3dv_pipeline *pipeline);
 
 struct v3dv_bo *
 v3dX(create_default_attribute_values)(struct v3dv_device *device,

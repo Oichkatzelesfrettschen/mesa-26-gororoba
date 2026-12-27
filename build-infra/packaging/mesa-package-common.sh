@@ -8,7 +8,10 @@ url='https://github.com/Oichkatzelesfrettschen/mesa-26-gororoba'
 license=('MIT')
 depends=(expat glibc libdrm libelf libgcc libglvnd libstdc++ libx11 libxcb libxext
          libxdamage libxshmfence libxxf86vm libva lm_sensors spirv-tools
-         wayland zlib zstd vulkan-icd-loader)
+         wayland xcb-util-keysyms zlib zstd vulkan-icd-loader
+         # libvulkan_r3v links this library. makepkg adds the version of the
+         # shared object, so pacman refuses an update that would break it.
+         libdisplay-info.so)
 makedepends=(clang llvm meson ninja glslang python-mako python-ply wayland-protocols
              libxrandr xorgproto libxml2 lld git make ccache sccache python-pytest)
 if [[ $_variant != release ]]; then
@@ -34,7 +37,7 @@ install=mesa-gororoba.install
 _package_paths() {
   _source_root=${MESA_PACKAGE_SRCROOT:-${srcdir}/mesa-source}
   _control_root=${MESA_PACKAGE_CONTROL_ROOT:-${_source_root}}
-  local fetched_commit selected_commit
+  local fetched_commit selected_commit source_version
   if [[ -z ${PYTHON:-} ]]; then
     echo 'Mesa packaging requires caller-selected PYTHON.' >&2
     return 1
@@ -46,6 +49,12 @@ _package_paths() {
   selected_commit=$(git -c core.fsmonitor=false -C "${_source_root}" rev-parse HEAD) || return 1
   if [[ $fetched_commit != "$selected_commit" ]]; then
     echo 'Mesa package source differs from the fetched recipe revision; pin MESA_COMMIT to the qualified source.' >&2
+    return 1
+  fi
+  # pkgver allows no hyphen, so 27.0.0-devel becomes 27.0.0devel.
+  source_version=$(tr -d '[:space:]-' <"${_source_root}/VERSION") || return 1
+  if [[ $pkgver != "$source_version" ]]; then
+    echo "Mesa package version ${pkgver} differs from the source version ${source_version}; set pkgver to it." >&2
     return 1
   fi
   if [[ ${1:-} == from-receipt ]]; then

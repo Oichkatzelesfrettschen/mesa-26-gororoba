@@ -228,7 +228,11 @@ widepoint_first_point(struct draw_stage *stage,
       stage->point = draw_pipe_passthrough_point;
    }
 
-   draw_remove_extra_vertex_attribs(draw);
+   /* The unfilled stage ahead of this one has already written an injected face
+    * into its slot.  Keep the slots then, so the sprite coordinates below land
+    * after the face rather than on top of it. */
+   if (!draw_injects_frontface(draw))
+      draw_remove_extra_vertex_attribs(draw);
 
    if (rast->point_quad_rasterization) {
       const struct draw_fragment_shader *fs = draw->fs.fragment_shader;

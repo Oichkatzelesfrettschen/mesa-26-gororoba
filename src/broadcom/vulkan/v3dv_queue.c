@@ -306,8 +306,7 @@ handle_reset_query_cpu_job(struct v3dv_queue *queue,
     * submitted work to complete before executing (which we accomplish by using
     * V3DV_BARRIER_ALL on them) and that includes reset jobs submitted to the CPU queue.
     */
-   int ret = v3d_ioctl(device->pdevice->render_fd,
-                        DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
+   int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
 
    free(syncs);
    free(kperfmon_ids);
@@ -334,21 +333,19 @@ export_perfmon_last_job_sync(struct v3dv_queue *queue, struct v3dv_job *job, int
       enum v3dv_queue_type queue_type = queues_to_sync[i];
       int tmp_fd = -1;
 
-      err = drmSyncobjExportSyncFile(job->device->pdevice->render_fd,
+      err = drmSyncobjExportSyncFile(job->device->fd,
                                      queue->last_job_syncs.syncs[queue_type],
                                      &tmp_fd);
 
       if (err) {
-         close(*fd);
          return vk_errorf(queue, VK_ERROR_UNKNOWN,
                           "sync file export failed: %m");
       }
 
       err = sync_accumulate("v3dv", fd, tmp_fd);
+      close(tmp_fd);
 
       if (err) {
-         close(tmp_fd);
-         close(*fd);
          return vk_errorf(queue, VK_ERROR_UNKNOWN,
                           "failed to accumulate sync files: %m");
       }
@@ -358,7 +355,7 @@ export_perfmon_last_job_sync(struct v3dv_queue *queue, struct v3dv_job *job, int
 }
 
 static VkResult
-handle_end_query_cpu_job(struct v3dv_queue *queue, struct v3dv_job *job, uint32_t counter_pass_idx)
+handle_end_query_cpu_job(struct v3dv_queue *queue, struct v3dv_job *job)
 {
    MESA_TRACE_FUNC();
    VkResult result = VK_SUCCESS;
@@ -372,36 +369,29 @@ handle_end_query_cpu_job(struct v3dv_queue *queue, struct v3dv_job *job, uint32_
 
    assert(info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR);
 
-   if (info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR) {
-      result = export_perfmon_last_job_sync(queue, job, &fd);
+   result = export_perfmon_last_job_sync(queue, job, &fd);
+   if (result != VK_SUCCESS)
+      goto fail;
 
-      if (result != VK_SUCCESS)
-         goto fail;
-
-      assert(fd >= 0);
-   }
+   assert(fd >= 0);
 
    for (uint32_t i = 0; i < info->count; i++) {
       assert(info->query + i < info->pool->query_count);
       struct v3dv_query *query = &info->pool->queries[info->query + i];
+      uint32_t syncobj = vk_sync_as_drm_syncobj(query->perf.last_job_sync)->syncobj;
 
-      if (info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR) {
-         uint32_t syncobj = vk_sync_as_drm_syncobj(query->perf.last_job_sync)->syncobj;
-         err = drmSyncobjImportSyncFile(job->device->pdevice->render_fd,
-                                        syncobj, fd);
-
-         if (err) {
-            result = vk_errorf(queue, VK_ERROR_UNKNOWN,
-                               "sync file import failed: %m");
-            goto fail;
-         }
+      err = drmSyncobjImportSyncFile(job->device->fd, syncobj, fd);
+      if (err) {
+         result = vk_errorf(queue, VK_ERROR_UNKNOWN,
+                            "sync file import failed: %m");
+         goto fail;
       }
 
       query->maybe_available = true;
    }
 
 fail:
-   if (info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR)
+   if (fd >= 0)
       close(fd);
 
    cnd_broadcast(&job->device->query_ended);
@@ -540,8 +530,7 @@ handle_copy_query_results_cpu_job(struct v3dv_queue *queue,
    submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
    submit.extensions = (uintptr_t)(void *)&ms;
 
-   int ret = v3d_ioctl(device->pdevice->render_fd,
-                        DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
+   int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
 
    free(kperfmon_ids);
    free(bo_handles);
@@ -568,17 +557,6 @@ handle_timestamp_query_cpu_job(struct v3dv_queue *queue,
    assert(job->type == V3DV_JOB_TYPE_CPU_TIMESTAMP_QUERY);
    struct v3dv_timestamp_query_cpu_job_info *info = &job->cpu.query_timestamp;
 
-   struct drm_v3d_submit_cpu submit = {0};
-
-   submit.bo_handle_count = 1;
-   submit.bo_handles = (uintptr_t)(void *)&info->pool->timestamp.bo->handle;
-
-   struct drm_v3d_timestamp_query timestamp = {0};
-
-   v3d_submit_ext_set(&timestamp.base, NULL, DRM_V3D_EXT_ID_CPU_TIMESTAMP_QUERY, 0);
-
-   timestamp.count = info->count;
-
    uint32_t *offsets =
       (uint32_t *) malloc(sizeof(uint32_t) * info->count);
    uint32_t *syncs =
@@ -593,9 +571,6 @@ handle_timestamp_query_cpu_job(struct v3dv_queue *queue,
       syncs[i] = vk_sync_as_drm_syncobj(query->timestamp.sync)->syncobj;
    }
 
-   timestamp.offsets = (uintptr_t)(void *)offsets;
-   timestamp.syncs = (uintptr_t)(void *)syncs;
-
    struct v3d_multisync ms = {0};
 
    /* The CPU job should be serialized so it only executes after all previously
@@ -603,18 +578,17 @@ handle_timestamp_query_cpu_job(struct v3dv_queue *queue,
     */
    job->serialize = V3DV_BARRIER_ALL;
 
-   if (!set_multisync(&ms, sync_info, NULL, 0, (void *)&timestamp, queue, job,
+   if (!set_multisync(&ms, sync_info, NULL, 0, NULL, queue, job,
                      V3DV_QUEUE_CPU, V3DV_QUEUE_CPU, V3D_CPU)) {
       free(offsets);
       free(syncs);
       return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
-   submit.extensions = (uintptr_t)(void *)&ms.ext;
-
-   int ret = v3d_ioctl(device->pdevice->render_fd,
-			DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
+   int ret = v3d_submit_timestamp_query_ioctl(device->fd,
+                                              info->pool->timestamp.bo->handle,
+                                              offsets, syncs,
+                                              info->count, &ms.ext.base);
 
    free(offsets);
    free(syncs);
@@ -694,8 +668,7 @@ handle_csd_indirect_cpu_job(struct v3dv_queue *queue,
    submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
    submit.extensions = (uintptr_t)(void *)&ms.ext;
 
-   int ret = v3d_ioctl(device->pdevice->render_fd,
-			DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
+   int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
 
    free(bo_handles);
    v3d_multisync_free(&ms);
@@ -838,8 +811,7 @@ handle_cl_job(struct v3dv_queue *queue,
    submit.out_sync = 0;
 
    v3dv_clif_dump(device, job, &submit);
-   int ret = v3d_ioctl(device->pdevice->render_fd,
-                       DRM_IOCTL_V3D_SUBMIT_CL, &submit);
+   int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CL, &submit);
 
    static bool warned = false;
    if (ret && !warned) {
@@ -884,8 +856,7 @@ handle_tfu_job(struct v3dv_queue *queue,
    job->tfu.in_sync = 0;
    job->tfu.out_sync = 0;
 
-   int ret = v3d_ioctl(device->pdevice->render_fd,
-                       DRM_IOCTL_V3D_SUBMIT_TFU, &job->tfu);
+   int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_TFU, &job->tfu);
 
    v3d_multisync_free(&ms);
    queue->last_job_syncs.first[V3DV_QUEUE_TFU] = false;
@@ -945,8 +916,7 @@ handle_csd_job(struct v3dv_queue *queue,
    device->last_perfmon_id = submit->perfmon_id;
    mtx_unlock(&device->queue_mutex);
 
-   int ret = v3d_ioctl(device->pdevice->render_fd,
-                       DRM_IOCTL_V3D_SUBMIT_CSD, submit);
+   int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CSD, submit);
 
    static bool warned = false;
    if (ret && !warned) {
@@ -1008,7 +978,7 @@ queue_handle_job(struct v3dv_queue *queue,
    case V3DV_JOB_TYPE_CPU_RESET_QUERIES:
       return handle_reset_query_cpu_job(queue, job, sync_info);
    case V3DV_JOB_TYPE_CPU_END_QUERY:
-      return handle_end_query_cpu_job(queue, job, counter_pass_idx);
+      return handle_end_query_cpu_job(queue, job);
    case V3DV_JOB_TYPE_CPU_COPY_QUERY_RESULTS:
       return handle_copy_query_results_cpu_job(queue, job, sync_info);
    case V3DV_JOB_TYPE_CPU_CSD_INDIRECT:
@@ -1027,20 +997,19 @@ merge_syncobjs(struct v3dv_device *device,
                     uint32_t src_count,
                     uint32_t dst_syncobj)
 {
-   int drm_fd = device->pdevice->render_fd;
    int accum_fd = -1;
 
    if (src_count == 0) {
       /* If there are no jobs and no wait dependencies, the signal semaphores/fences
        * must trigger immediately to satisfy the Vulkan spec.
        */
-      drmSyncobjSignal(drm_fd, &dst_syncobj, 1);
+      drmSyncobjSignal(device->fd, &dst_syncobj, 1);
       return VK_SUCCESS;
    }
 
    for (uint32_t i = 0; i < src_count; i++) {
       int queue_fd = -1;
-      if (drmSyncobjExportSyncFile(drm_fd, src_syncobjs[i], &queue_fd) != 0)
+      if (drmSyncobjExportSyncFile(device->fd, src_syncobjs[i], &queue_fd) != 0)
          goto ioctl_error;
 
       if (accum_fd == -1) {
@@ -1058,8 +1027,7 @@ merge_syncobjs(struct v3dv_device *device,
    }
 
    /* Import the final accumulated fence fd back into the destination syncobj */
-   assert(accum_fd != -1);
-   if (drmSyncobjImportSyncFile(drm_fd, dst_syncobj, accum_fd) != 0)
+   if (drmSyncobjImportSyncFile(device->fd, dst_syncobj, accum_fd) != 0)
       goto ioctl_error;
 
    close(accum_fd);
@@ -1090,7 +1058,7 @@ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
    for (int i = 0; i < V3DV_QUEUE_COUNT; i++)
       queue->last_job_syncs.first[i] = true;
 
-   struct v3dv_barrier_state pending_barrier = { 0 };
+   struct v3dv_barrier_state pending_barrier = queue->pending_barrier;
    struct v3dv_job *first_suspend_job = NULL;
    struct v3dv_job *current_suspend_job = NULL;
    bool has_jobs = false;
@@ -1115,9 +1083,9 @@ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
          if (job->resuming) {
             assert(first_suspend_job);
             assert(current_suspend_job);
-            v3d_X((&job->device->devinfo), job_patch_resume_address)(first_suspend_job,
-                                                          current_suspend_job,
-                                                          job);
+            v3d_X((&job->device->devinfo), job_patch_resume)(first_suspend_job,
+                                                             current_suspend_job,
+                                                             job);
             current_suspend_job = NULL;
          }
 
@@ -1181,6 +1149,8 @@ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
             return result;
       }
    }
+
+   queue->pending_barrier = pending_barrier;
 
    return VK_SUCCESS;
 }

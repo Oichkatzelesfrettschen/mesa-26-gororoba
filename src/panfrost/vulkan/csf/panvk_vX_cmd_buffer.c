@@ -37,6 +37,7 @@
 #include "pan_samples.h"
 
 #include "util/bitscan.h"
+#include "poly/geometry.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_synchronization.h"
@@ -275,7 +276,8 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 }
 
 static void
-add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
+add_execution_dependency(struct panvk_device *dev,
+                         uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
                          VkPipelineStageFlags2 src_stages,
                          VkPipelineStageFlags2 dst_stages)
 {
@@ -283,7 +285,8 @@ add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
    uint32_t src_subqueues = 0;
    uint32_t dst_subqueues = 0;
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
-      const VkPipelineStageFlags2 subqueue_stages = panvk_get_subqueue_stages(i);
+      const VkPipelineStageFlags2 subqueue_stages =
+         panvk_get_subqueue_stages(dev, i);
       if (src_stages & subqueue_stages)
          src_subqueues |= BITFIELD_BIT(i);
       if (dst_stages & subqueue_stages)
@@ -306,7 +309,7 @@ add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
           * load/store operations are synchronized with the LS scoreboard
           * immediately after the read, so no need to wait in that case.
           */
-         if ((src_stages & panvk_get_subqueue_stages(i)) ==
+         if ((src_stages & panvk_get_subqueue_stages(dev, i)) ==
              VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT)
             wait_mask &= ~BITFIELD_BIT(i);
          break;
@@ -367,7 +370,8 @@ add_memory_dependency(struct panvk_cache_flush_info *cache_flush,
       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
       VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
-      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
 
    /* visibility op */
    if (dst_access & ro_l1_access)
@@ -388,13 +392,14 @@ add_memory_dependency(struct panvk_cache_flush_info *cache_flush,
 }
 
 static void
-collect_cache_flush_info(enum panvk_subqueue_id subqueue,
+collect_cache_flush_info(struct panvk_device *dev,
+                         enum panvk_subqueue_id subqueue,
                          struct panvk_cache_flush_info *cache_flush,
                          VkAccessFlags2 src_access, VkAccessFlags2 dst_access)
 {
    /* limit access to the subqueue and host */
    const VkPipelineStageFlags2 subqueue_stages =
-      panvk_get_subqueue_stages(subqueue) | VK_PIPELINE_STAGE_2_HOST_BIT;
+      panvk_get_subqueue_stages(dev, subqueue) | VK_PIPELINE_STAGE_2_HOST_BIT;
    src_access = vk_filter_src_access_flags2(subqueue_stages, src_access);
    dst_access = vk_filter_dst_access_flags2(subqueue_stages, dst_access);
 
@@ -408,7 +413,7 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    uint32_t wait_masks[PANVK_SUBQUEUE_COUNT] = {0};
-   add_execution_dependency(wait_masks, src.stages, dst.stages);
+   add_execution_dependency(dev, wait_masks, src.stages, dst.stages);
 
    if (cmdbuf->state.gfx.render.tiler || inherits_render_ctx(cmdbuf)) {
       if (info->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT) {
@@ -435,8 +440,23 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
       /* skip the tiler subqueue self-wait because we use the same
        * scoreboard slot for the idvs jobs
        */
-      wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &=
-         ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+      if (wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &
+          BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER)) {
+         /* the self-wait is still needed to synchronize across subqueues
+          * though, so we can't drop it if any other subqueues wait on the
+          * tiler subqueue
+          */
+         bool self_wait_needed = false;
+         for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+            if (i != PANVK_SUBQUEUE_VERTEX_TILER)
+               self_wait_needed |=
+                  wait_masks[i] & BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+         }
+
+         if (!self_wait_needed)
+            wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &=
+               ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+      }
    }
 
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
@@ -448,7 +468,7 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
          deps->src[i].wait_sb_mask |= dev->csf.sb.all_iters_mask;
       }
 
-      collect_cache_flush_info(i, &deps->src[i].cache_flush, src.access,
+      collect_cache_flush_info(dev, i, &deps->src[i].cache_flush, src.access,
                                dst.access);
 
       deps->dst[i].wait_subqueue_mask |= wait_masks[i];
@@ -576,9 +596,8 @@ emit_barrier_insert_waits(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
-void
-panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
-                             struct panvk_cs_deps deps)
+static void
+emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
 {
    uint32_t wait_subqueue_mask = 0;
    uint32_t utrace_subqueue_mask = 0;
@@ -670,11 +689,59 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+void
+panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
+                             struct panvk_cs_deps deps)
+{
+   /* Execute CRC invalidation after all source work and before releasing any
+    * destination subqueue. One subqueue performs the state writes.
+    */
+   if (deps.crc.count) {
+      struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+      uint32_t mask = deps.crc.dst_subqueue_mask;
+      enum panvk_subqueue_id exec = panvk_crc_exec_subqueue(mask);
+
+      u_foreach_bit(src, deps.crc.src_subqueue_mask) {
+         deps.src[src].wait_sb_mask |= dev->csf.sb.all_iters_mask;
+
+         if (src != exec) {
+            deps.dst[exec].wait_subqueue_mask |= BITFIELD_BIT(src);
+         }
+      }
+
+      struct panvk_cs_crc_deps crc = deps.crc;
+      memset(&deps.crc, 0, sizeof(deps.crc));
+      emit_barrier_csf(cmdbuf, deps);
+
+      struct cs_builder *b = panvk_get_cs_builder(cmdbuf, exec);
+      for (uint32_t i = 0; i < crc.count; i++) {
+         panvk_per_arch(cmd_invalidate_crc)(b, crc.addrs[i]);
+      }
+
+      uint32_t other_dst = crc.dst_subqueue_mask & ~BITFIELD_BIT(exec);
+      if (other_dst) {
+         struct panvk_cs_deps post = {0};
+         post.src[exec].wait_sb_mask = SB_MASK(LS);
+
+         u_foreach_bit(dst, other_dst) {
+            post.dst[dst].wait_subqueue_mask = BITFIELD_BIT(exec);
+         }
+
+         emit_barrier_csf(cmdbuf, post);
+      }
+
+      return;
+   }
+
+   emit_barrier_csf(cmdbuf, deps);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cs_deps deps = {0};
 
    panvk_per_arch(add_cs_deps)(cmdbuf, pDependencyInfo, &deps, false);
@@ -682,7 +749,58 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    if (deps.needs_fb_barrier)
       panvk_per_arch(cmd_fb_barrier)(cmdbuf);
 
+   uint32_t max_crc_count = pDependencyInfo->imageMemoryBarrierCount;
+   STACK_ARRAY(uint64_t, crc_addrs, max_crc_count);
+
+   if (!crc_addrs) {
+      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   panvk_per_arch(collect_crc_invalidation_deps)(dev, pDependencyInfo, &deps,
+                                                 crc_addrs);
+
    panvk_per_arch(emit_barrier)(cmdbuf, deps);
+
+   STACK_ARRAY_FINISH(crc_addrs);
+}
+
+VkResult
+panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+
+   /* The first time poly_heap is used in a primary command buffer, we need to
+    * reset the heap bottom position.
+    *
+    * For secondary command buffers, the heap may already have been
+    * initialized in the primary, so we don't want to reset it again. If not,
+    * it will be initialized in the primary before executing the secondary. */
+   if (cmdbuf->state.uses_poly_heap)
+      return VK_SUCCESS;
+
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      cmdbuf->state.uses_poly_heap = true;
+      return VK_SUCCESS;
+   }
+
+   VkResult result = panvk_per_arch(device_init_poly_heap)(dev);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+
+   struct cs_index addr = cs_scratch_reg64(b, 0);
+   struct cs_index zero = cs_scratch_reg32(b, 2);
+
+   cs_move64_to(b, addr, panvk_priv_mem_dev_addr(dev->poly_heap.state));
+   cs_move32_to(b, zero, 0);
+   cs_store32(b, zero, addr, offsetof(struct poly_heap, bottom));
+   cs_flush_stores(b);
+
+   cmdbuf->state.uses_poly_heap = true;
+
+   return VK_SUCCESS;
 }
 
 static struct cs_buffer
@@ -771,8 +889,6 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
 {
    struct panvk_cmd_buffer *cmdbuf =
       container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
-   struct panvk_cmd_pool *pool =
-      container_of(vk_cmdbuf->pool, struct panvk_cmd_pool, vk);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 
    vk_command_buffer_reset(&cmdbuf->vk);
@@ -780,8 +896,6 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    panvk_pool_reset(&cmdbuf->cs_pool);
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
-   list_splicetail(&cmdbuf->push_sets, &pool->push_sets);
-   list_inithead(&cmdbuf->push_sets);
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->utrace.uts); i++) {
       struct u_trace *ut = &cmdbuf->utrace.uts[i];
@@ -801,8 +915,6 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
 {
    struct panvk_cmd_buffer *cmdbuf =
       container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
-   struct panvk_cmd_pool *pool =
-      container_of(vk_cmdbuf->pool, struct panvk_cmd_pool, vk);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->utrace.uts); i++)
@@ -814,7 +926,6 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
    panvk_pool_cleanup(&cmdbuf->cs_pool);
    panvk_pool_cleanup(&cmdbuf->desc_pool);
    panvk_pool_cleanup(&cmdbuf->tls_pool);
-   list_splicetail(&cmdbuf->push_sets, &pool->push_sets);
    vk_command_buffer_finish(&cmdbuf->vk);
    vk_free(&dev->vk.alloc, cmdbuf);
 }
@@ -841,7 +952,6 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       return result;
    }
 
-   list_inithead(&cmdbuf->push_sets);
    cmdbuf->vk.dynamic_graphics_state.vi = &cmdbuf->state.gfx.dynamic.vi;
    cmdbuf->vk.dynamic_graphics_state.ms.sample_locations =
       &cmdbuf->state.gfx.dynamic.sl;
@@ -965,6 +1075,14 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < commandBufferCount; i++) {
       VK_FROM_HANDLE(panvk_cmd_buffer, secondary, pCommandBuffers[i]);
 
+      if (secondary->state.uses_poly_heap) {
+         VkResult result = panvk_per_arch(cmd_init_poly_heap)(primary);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&primary->vk, result);
+            break;
+         }
+      }
+
       /* make sure the CS context is setup properly
        * to inherit the primary command buffer state
        */
@@ -1084,4 +1202,128 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
     * GPU state if we don't invalidate all our internal tracking.
     */
    panvk_cmd_invalidate_state(primary);
+}
+
+static bool
+image_barrier_invalidates_crc(const VkImageMemoryBarrier2 *barrier,
+                              const struct panvk_image *image)
+{
+   if (barrier->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED)
+      return true;
+
+   const bool external_acquire =
+      barrier->srcQueueFamilyIndex != barrier->dstQueueFamilyIndex &&
+      (barrier->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+       barrier->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT);
+
+   if (!external_acquire)
+      return false;
+
+   if (image->crc_safe_external)
+      return false;
+
+   const VkExternalMemoryAcquireUnmodifiedEXT *unmodified =
+      vk_find_struct_const(barrier->pNext,
+                           EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXT);
+
+   return !unmodified || !unmodified->acquireUnmodifiedMemory;
+}
+
+static uint64_t
+panvk_per_arch(image_barrier_crc_header_addr)(
+   const VkImageMemoryBarrier2 *barrier)
+{
+   const VkImageSubresourceRange *range = &barrier->subresourceRange;
+   if (range->baseMipLevel != 0)
+      return 0;
+
+   if (!(range->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT))
+      return 0;
+
+   VK_FROM_HANDLE(panvk_image, image, barrier->image);
+
+   if (!image_barrier_invalidates_crc(barrier, image))
+      return 0;
+
+   return panvk_image_plane_crc_header_addr(image);
+}
+
+void
+panvk_per_arch(collect_crc_invalidation_deps)(struct panvk_device *dev,
+                                              const VkDependencyInfo *info,
+                                              struct panvk_cs_deps *deps,
+                                              uint64_t *crc_addrs)
+{
+   assert(!deps->crc.addrs);
+   assert(!deps->crc.count);
+
+   deps->crc.addrs = crc_addrs;
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *barrier = &info->pImageMemoryBarriers[i];
+      uint64_t addr = panvk_per_arch(image_barrier_crc_header_addr)(barrier);
+
+      if (!addr)
+         continue;
+
+      bool duplicate = false;
+      for (uint32_t j = 0; j < deps->crc.count; j++) {
+         duplicate |= crc_addrs[j] == addr;
+      }
+
+      if (!duplicate) {
+         crc_addrs[deps->crc.count++] = addr;
+      }
+
+      struct panvk_sync_scope src = {
+         barrier->srcStageMask,
+         barrier->srcAccessMask,
+      };
+      struct panvk_sync_scope dst = {
+         barrier->dstStageMask,
+         barrier->dstAccessMask,
+      };
+
+      normalize_dependency(&src, &dst, barrier->srcQueueFamilyIndex,
+                           barrier->dstQueueFamilyIndex);
+
+      deps->crc.src_subqueue_mask |=
+         vk_stages_to_subqueue_mask(dev, src.stages, SYNC_SCOPE_FIRST);
+      deps->crc.dst_subqueue_mask |=
+         vk_stages_to_subqueue_mask(dev, dst.stages, SYNC_SCOPE_SECOND);
+   }
+}
+
+void
+panvk_per_arch(cmd_invalidate_crc)(struct cs_builder *b,
+                                   uint64_t crc_header_addr)
+{
+   if (!crc_header_addr)
+      return;
+
+#if PAN_ARCH == 10
+   struct cs_index addr = cs_scratch_reg64(b, 0);
+   struct cs_index valid = cs_scratch_reg32(b, 2);
+
+   cs_move64_to(b, addr, crc_header_addr);
+   cs_move32_to(b, valid, 0);
+
+   cs_store32(b, valid, addr, PAN_CRC_VALID_OFFSET);
+#elif PAN_ARCH >= 11
+   struct cs_index addr = cs_scratch_reg64(b, 0);
+   struct cs_index init = cs_scratch_reg32(b, 2);
+   struct cs_index mask = cs_scratch_reg32(b, 3);
+
+   cs_move64_to(b, addr, crc_header_addr);
+   cs_load32_to(b, init, addr, PAN_CRC_INIT_OFFSET);
+
+   cs_add_imm32(b, init, init, 1);
+
+   cs_move32_to(b, mask, PAN_CRC_INIT_MASK);
+   cs_and32(b, init, init, mask);
+
+   cs_store32(b, init, addr, PAN_CRC_INIT_OFFSET);
+#endif
+
+   cs_flush_stores(b);
 }

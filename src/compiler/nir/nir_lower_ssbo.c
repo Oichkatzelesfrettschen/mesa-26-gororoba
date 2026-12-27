@@ -25,13 +25,14 @@ calc_address(nir_builder *b, nir_intrinsic_instr *intr,
 {
    unsigned index_src = intr->intrinsic == nir_intrinsic_store_ssbo ? 1 : 0;
    bool lower_offset = !opts || !opts->native_offset;
+   unsigned addr_bit_size = (opts && opts->addr_bit_size) ? opts->addr_bit_size : 64;
    nir_def *offset = get_offset(b, intr);
    nir_def *addr =
-      nir_load_ssbo_address(b, 1, 64, intr->src[index_src].ssa,
+      nir_load_ssbo_address(b, 1, addr_bit_size, intr->src[index_src].ssa,
                             lower_offset ? nir_imm_int(b, 0) : offset);
 
    if (lower_offset)
-      addr = nir_iadd(b, addr, nir_u2u64(b, offset));
+      addr = nir_iadd(b, addr, nir_u2uN(b, offset, addr_bit_size));
 
    return addr;
 }
@@ -101,14 +102,16 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       def = nir_global_atomic(b, intr->def.bit_size,
                               calc_address(b, intr, opts),
                               intr->src[2].ssa,
-                              .atomic_op = nir_intrinsic_atomic_op(intr));
+                              .atomic_op = nir_intrinsic_atomic_op(intr),
+                              .access = nir_intrinsic_access(intr));
       break;
 
    case nir_intrinsic_ssbo_atomic_swap:
       def = nir_global_atomic_swap(b, intr->def.bit_size,
                                    calc_address(b, intr, opts),
                                    intr->src[2].ssa, intr->src[3].ssa,
-                                   .atomic_op = nir_intrinsic_atomic_op(intr));
+                                   .atomic_op = nir_intrinsic_atomic_op(intr),
+                                   .access = nir_intrinsic_access(intr));
       break;
 
    default:

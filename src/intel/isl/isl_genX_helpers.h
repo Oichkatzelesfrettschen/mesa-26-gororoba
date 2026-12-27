@@ -89,7 +89,7 @@ isl_get_image_alignment(const struct isl_surf *surf)
    }
 
    if (GFX_VERx10 >= 125) {
-      if (isl_tiling_is_64(surf->tiling)) {
+      if (isl_tiling_is_standard(surf->tiling)) {
          /* The hardware ignores the alignment values. Anyway, the surface's
           * true alignment is likely outside the enum range of HALIGN* and
           * VALIGN*.
@@ -110,7 +110,7 @@ isl_get_image_alignment(const struct isl_surf *surf)
                              surf->image_alignment_el.d);
       }
    } else if (GFX_VER >= 9) {
-      if (isl_tiling_is_std_y(surf->tiling) ||
+      if (isl_tiling_is_standard(surf->tiling) ||
           surf->dim_layout == ISL_DIM_LAYOUT_GFX9_1D) {
          /* The hardware ignores the alignment values. Anyway, the surface's
           * true alignment is likely outside the enum range of HALIGN* and
@@ -227,7 +227,6 @@ isl_get_render_compression_format(enum isl_format format)
    case ISL_FORMAT_R8_SNORM:
    case ISL_FORMAT_R8_SINT:
    case ISL_FORMAT_A8_UNORM:
-   case ISL_FORMAT_R24_UNORM_X8_TYPELESS:
       return CMF_R8;
    case ISL_FORMAT_R8G8_UNORM:
    case ISL_FORMAT_R8G8_UINT:
@@ -290,6 +289,13 @@ isl_get_render_compression_format(enum isl_format format)
    case ISL_FORMAT_R32_UINT:
    case ISL_FORMAT_R32_SNORM:
    case ISL_FORMAT_R32_SINT:
+   /* Testing showed that R24 depth performed better with R32 format for CMF,
+    * contradicting the defined value for R24 depth in Bspec 63919.
+    * This format also aligns with Intel gmmlib:
+    * https://github.com/intel/gmmlib/blob/9aa48bdf86c3f482f28d9f9d747b93629a95d750/Source/GmmLib/inc/External/Common/GmmFormatTable.h#L259
+    * https://github.com/intel/gmmlib/blob/9aa48bdf86c3f482f28d9f9d747b93629a95d750/Source/GmmLib/inc/External/Common/GmmPlatformExt.h#L166-L170
+    */
+   case ISL_FORMAT_R24_UNORM_X8_TYPELESS:
    case ISL_FORMAT_R32_FLOAT:
       return CMF_R32;
    case ISL_FORMAT_R32G32_UNORM:
@@ -477,6 +483,18 @@ isl_get_render_compression_format(enum isl_format format)
    case ISL_FORMAT_R8_SNORM:
    case ISL_FORMAT_R8_SINT:
       return 0x19;
+
+   /* These formats are not in the Enumeration_RenderCompressionFormat section
+    * in Bspec 53726. So, we align our mappings with the Xe2+ version of this
+    * function.
+    */
+   case ISL_FORMAT_L8A8_UNORM_SRGB:
+      return 0xA;  /* R8G8_UNORM */
+   case ISL_FORMAT_L8_UNORM_SRGB:
+      return 0x18; /* R8_UNORM */
+   case ISL_FORMAT_R9G9B9E5_SHAREDEXP:
+      return 0xD;  /* R11G11B10_FLOAT */
+
    default:
       UNREACHABLE("Unsupported render compression format!");
       return 0;

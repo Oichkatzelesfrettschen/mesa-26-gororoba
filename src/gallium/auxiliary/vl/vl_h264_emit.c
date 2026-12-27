@@ -88,6 +88,14 @@ struct vl_h264_emit {
    bool skip_deblock;
 };
 
+/* Added to an integer sample before a UNORM store.  A quarter step returns to the
+ * integer from a store that floors and from one that rounds to nearest, as
+ * float_to_ubyte() in util/u_math.h does for softpipe.  The scale by 1/255 rounds
+ * twice, in the constant and in the product.  With the 16-bit mantissa of an R300
+ * fragment float, each rounding is at most 2^-16 of the value, so the error stays
+ * below 255 * 2^-15 = 0.008 of a step. */
+#define UNORM_STORE_BIAS 0.25f
+
 /* Integer-pel prediction kernel: sample the reference at the fragment's
  * texcoord and pass it through.  The half-pel and quarter-pel positions use the
  * six-tap kernels; this covers the integer position, where the prediction is the
@@ -130,9 +138,9 @@ build_scale_channel(struct vl_nir_fs *fs, unsigned channel)
     * H.264 reconstruction produces, so the UNORM round-trip is lossless rather
     * than dropping a least-significant bit through the FP24 scale.  Pre-scale to
     * the integer domain (par.x: 255 reading a UNORM reference, 1 writing a recon
-    * plane already in 0..255), round to nearest, add the bias (par.z: 0.5 on the
-    * write so a flooring UNORM store lands on the integer, 0 on the read), then
-    * post-scale (par.y: 1 to an integer plane, 1/255 to a UNORM target). */
+    * plane already in 0..255), round to nearest, add the bias (par.z:
+    * UNORM_STORE_BIAS on the write, 0 on the read), then post-scale (par.y: 1 to
+    * an integer plane, 1/255 to a UNORM target). */
    nir_def *v = nir_fmul(b, sample, nir_channel(b, par, 0));
    v = nir_ffloor(b, nir_fadd(b, v, nir_imm_float(b, 0.5f)));
    v = nir_fadd(b, v, nir_channel(b, par, 2));
@@ -1271,8 +1279,8 @@ vl_h264_emit_deblock_chroma(struct vl_h264_emit *emit, struct pipe_resource *rec
  * whole dst, round in the integer 0..255 domain, and convert to the target
  * domain.  The three factors ride in the second varying's first three lanes:
  * pre_scale to the integer domain, post_scale out of it, and bias added after
- * rounding (0.5 on a UNORM write so a flooring store lands on the integer).  fs
- * selects which source channel is read (luma/Cb on channel 0, Cr on channel 1). */
+ * rounding (UNORM_STORE_BIAS on a UNORM write).  fs selects which source channel
+ * is read (luma/Cb on channel 0, Cr on channel 1). */
 static void
 scale_copy(struct vl_h264_emit *emit, void *fs, struct pipe_surface *dst,
            unsigned width, unsigned height, struct pipe_sampler_view *src,
@@ -1347,7 +1355,7 @@ vl_h264_emit_luma_inter_unorm(struct vl_h264_emit *emit,
    }
 
    scale_copy(emit, emit->fs_scale, dst_luma, width, height, recon_view,
-              1.0f, 1.0f / 255.0f, 0.5f);
+              1.0f, 1.0f / 255.0f, UNORM_STORE_BIAS);
    pipe->flush(pipe, NULL, 0);
 
    pipe_sampler_view_reference(&ref_scaled_view, NULL);
@@ -1440,9 +1448,9 @@ vl_h264_emit_chroma_inter_unorm(struct vl_h264_emit *emit,
    if (planar) {
       /* Write each reconstructed component to its own R8 plane (lane 0). */
       scale_copy(emit, emit->fs_scale, dst_cb, width, height, recon_cb_view,
-                 1.0f, 1.0f / 255.0f, 0.5f);
+                 1.0f, 1.0f / 255.0f, UNORM_STORE_BIAS);
       scale_copy(emit, emit->fs_scale, dst_cr, width, height, recon_cr_view,
-                 1.0f, 1.0f / 255.0f, 0.5f);
+                 1.0f, 1.0f / 255.0f, UNORM_STORE_BIAS);
    } else {
       interleave_copy(emit, dst_cb, width, height, recon_cb_view, recon_cr_view,
                       1.0f / 255.0f);

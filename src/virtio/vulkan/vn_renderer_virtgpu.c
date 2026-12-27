@@ -34,6 +34,10 @@
 #ifndef VIRTGPU_BLOB_MEM_GUEST_VRAM
 #define VIRTGPU_BLOB_MEM_GUEST_VRAM 0x0004
 #endif
+/* Device alignment requirement for blob sizes. */
+#ifndef VIRTGPU_PARAM_BLOB_ALIGNMENT
+#define VIRTGPU_PARAM_BLOB_ALIGNMENT 9
+#endif
 
 #define VIRTGPU_PCI_VENDOR_ID 0x1af4
 #define VIRTGPU_PCI_DEVICE_ID 0x1050
@@ -75,6 +79,8 @@ struct virtgpu {
 
    uint32_t shmem_blob_mem;
    uint32_t bo_blob_mem;
+   /* blob sizes must be multiples of this (a power of two) */
+   uint32_t blob_alignment;
 
    /* note that we use gem_handle instead of res_id to index because
     * res_id is monotonically increasing by default (see
@@ -164,10 +170,15 @@ virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
                                    uint64_t blob_id,
                                    uint32_t *res_id)
 {
+   /* The kernel rejects sizes that are not multiples of the blob alignment,
+    * which hosts with pages larger than the guest's (e.g. 16K on macOS) need
+    * to map blobs into the host visible region.  Mappings still use the
+    * requested size.
+    */
    struct drm_virtgpu_resource_create_blob args = {
       .blob_mem = blob_mem,
       .blob_flags = blob_flags,
-      .size = blob_size,
+      .size = align64(blob_size, gpu->blob_alignment),
       .cmd_size = batch ? batch->cs_size : 0,
       .cmd = batch ? (uintptr_t)batch->cs_data : 0,
       .blob_id = blob_id,
@@ -304,25 +315,25 @@ virtgpu_sync_read(struct vn_renderer *renderer,
 {
    struct virtgpu *gpu = (struct virtgpu *)renderer;
 
-   int ret = gpu->sync->query(gpu->sync, &sync->syncobj_handle, val, 1, 0);
+   int ret;
+   if (renderer->info.has_timeline_sync) {
+      ret = gpu->sync->query(gpu->sync, &sync->syncobj_handle, val, 1, 0);
+   } else {
+      ret = gpu->sync->wait(gpu->sync, &sync->syncobj_handle, 1, 0, 0, NULL);
+      *val = !ret;
+      ret = 0;
+   }
 
    return ret ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
 }
 
 static VkResult
 virtgpu_sync_reset(struct vn_renderer *renderer,
-                   struct vn_renderer_sync *sync,
-                   uint64_t initial_val)
+                   struct vn_renderer_sync *sync)
 {
    struct virtgpu *gpu = (struct virtgpu *)renderer;
 
-   assert(renderer->info.has_timeline_sync || initial_val == 0);
    int ret = gpu->sync->reset(gpu->sync, &sync->syncobj_handle, 1);
-   if (!ret && renderer->info.has_timeline_sync) {
-      ret = gpu->sync->timeline_signal(gpu->sync, &sync->syncobj_handle,
-                                       &initial_val, 1);
-   }
-
    return ret ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
 }
 
@@ -391,14 +402,9 @@ virtgpu_sync_create_from_syncobj(struct vn_renderer *renderer,
 static VkResult
 virtgpu_sync_create(struct vn_renderer *renderer,
                     uint64_t initial_val,
-                    uint32_t flags,
                     struct vn_renderer_sync **out_sync)
 {
    struct virtgpu *gpu = (struct virtgpu *)renderer;
-
-   /* TODO */
-   if (flags & VN_RENDERER_SYNC_SHAREABLE)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    uint32_t syncobj_handle;
    if (renderer->info.has_timeline_sync) {
@@ -406,8 +412,8 @@ virtgpu_sync_create(struct vn_renderer *renderer,
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
       /* add a signaled fence chain with seqno initial_val */
-      if (gpu->sync->timeline_signal(gpu->sync, &syncobj_handle, &initial_val,
-                                     1)) {
+      if (initial_val && gpu->sync->timeline_signal(
+                            gpu->sync, &syncobj_handle, &initial_val, 1)) {
          gpu->sync->destroy(gpu->sync, syncobj_handle);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
@@ -489,9 +495,11 @@ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
    mtx_lock(&gpu->dma_buf_import_mutex);
 
    /* Check the refcount again after the import lock is grabbed.  Yes, we use
-    * the double-checked locking anti-pattern.
+    * the double-checked locking anti-pattern. bo->gem_handle can be zero if
+    * another thread has imported and unref to destroy the bo first before the
+    * bo_destroy wakes up on this thread.
     */
-   if (vn_refcount_is_valid(&bo->base.refcount)) {
+   if (vn_refcount_is_valid(&bo->base.refcount) || !bo->gem_handle) {
       mtx_unlock(&gpu->dma_buf_import_mutex);
       return false;
    }
@@ -786,7 +794,7 @@ virtgpu_wait(struct vn_renderer *renderer,
    abs_timeout_ns = MIN2(abs_timeout_ns, (uint64_t)INT64_MAX);
 
    int ret;
-   if (gpu->base.info.has_timeline_sync) {
+   if (renderer->info.has_timeline_sync) {
       ret = gpu->sync->timeline_wait(
          gpu->sync, syncobj_handles, (uint64_t *)wait->sync_values,
          wait->sync_count, abs_timeout_ns, flags, NULL);
@@ -824,7 +832,7 @@ virtgpu_submit(struct vn_renderer *renderer,
       .command = (uintptr_t)batch->cs_data,
       .ring_idx = batch->ring_idx,
    };
-   if (gpu->base.info.has_timeline_sync) {
+   if (renderer->info.has_timeline_sync) {
       args.syncobj_stride = sizeof(struct drm_virtgpu_execbuffer_syncobj);
       args.num_out_syncobjs = batch->sync_count;
       args.out_syncobjs = (uintptr_t)out_syncobjs;
@@ -834,7 +842,7 @@ virtgpu_submit(struct vn_renderer *renderer,
 
    int ret = virtgpu_ioctl(gpu, DRM_IOCTL_VIRTGPU_EXECBUFFER, &args);
 
-   if (!gpu->base.info.has_timeline_sync && !ret && batch->sync_count) {
+   if (!renderer->info.has_timeline_sync && !ret && batch->sync_count) {
       for (uint32_t i = 0; i < batch->sync_count; i++) {
          ret = gpu->sync->import_sync_file(
             gpu->sync, batch->syncs[i]->syncobj_handle, args.fence_fd);
@@ -884,7 +892,8 @@ virtgpu_init_renderer_info(struct virtgpu *gpu)
    info->has_external_sync = true;
 
    assert(gpu->sync);
-   info->has_timeline_sync = !!gpu->sync->timeline_signal;
+   info->has_timeline_sync =
+      !VN_PERF(NO_TIMELINE_SYNC) && !!gpu->sync->timeline_signal;
 
    info->has_implicit_fencing = false;
 
@@ -1048,9 +1057,18 @@ virtgpu_init_params(struct virtgpu *gpu)
       }
    }
 
+   gpu->blob_alignment = 1;
    val = virtgpu_ioctl_getparam(gpu, VIRTGPU_PARAM_HOST_VISIBLE);
    if (val) {
       gpu->bo_blob_mem = VIRTGPU_BLOB_MEM_HOST3D;
+
+      /* VIRTGPU_PARAM_GUEST_VRAM is a downstream param that shares the value
+       * of VIRTGPU_PARAM_BLOB_ALIGNMENT, so only query it with HOST_VISIBLE.
+       */
+      const uint32_t blob_alignment =
+         virtgpu_ioctl_getparam(gpu, VIRTGPU_PARAM_BLOB_ALIGNMENT);
+      if (util_is_power_of_two_nonzero(blob_alignment))
+         gpu->blob_alignment = blob_alignment;
    } else {
       val = virtgpu_ioctl_getparam(gpu, VIRTGPU_PARAM_GUEST_VRAM);
       if (val) {
@@ -1139,6 +1157,18 @@ virtgpu_open_device(struct virtgpu *gpu, const drmDevicePtr dev)
    }
 
    gpu->fd = fd;
+
+   /* Skip virtio-gpu devices without 3D, such as a 2D-only display device
+    * next to the one Venus should use.
+    */
+   if (!virtgpu_ioctl_getparam(gpu, VIRTGPU_PARAM_3D_FEATURES)) {
+      if (VN_DEBUG(INIT))
+         vn_log(gpu->instance, "skipping %s without 3D features", node_path);
+      drmFreeVersion(version);
+      close(fd);
+      gpu->fd = -1;
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
 
    struct stat st;
    if (stat(primary_path, &st) == 0) {
@@ -1265,6 +1295,9 @@ vn_renderer_create_virtgpu(struct vn_instance *instance,
    }
 
    *renderer = &gpu->base;
+
+   if (VN_DEBUG(INIT))
+      vn_log(gpu->instance, "virtgpu backend initialized");
 
    return VK_SUCCESS;
 }

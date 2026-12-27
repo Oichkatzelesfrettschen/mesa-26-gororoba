@@ -20,8 +20,8 @@
   "authority": {
     "registry": {
       "path": "src/vulkan/registry/vk.xml",
-      "header_version": 354,
-      "sha256": "80e7394d0e787d6ec78b67aa324add6f96129fdd042ba640cc336a5481a208ee"
+      "header_version": 370,
+      "sha256": "c063bcdbd06e9df7285044913bee4ac1588246141ababe7dec7028e89aa68b09"
     },
     "spec": {
       "repository": "https://github.com/KhronosGroup/Vulkan-Docs",

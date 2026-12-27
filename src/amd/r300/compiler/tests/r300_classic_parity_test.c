@@ -138,8 +138,8 @@ eval_program(struct rc_eval *e, struct radeon_compiler *c)
          for (unsigned ch = 0; ch < 4; ch++)
             r[ch] = s[0][ch] * s[1][ch] + s[2][ch];
          break;
-      case RC_OPCODE_DP2: {
-         const float d = s[0][0] * s[1][0] + s[0][1] * s[1][1];
+      case RC_OPCODE_DP2A: {
+         const float d = s[0][0] * s[1][0] + s[0][1] * s[1][1] + s[2][2];
          for (unsigned ch = 0; ch < 4; ch++) r[ch] = d;
          break;
       }
@@ -220,9 +220,9 @@ eval_program(struct rc_eval *e, struct radeon_compiler *c)
          eval_tex(inst->U.I.TexSrcUnit, s[0], r);
          break;
       case RC_OPCODE_TXP: {
-         /* 2D projective: the packed source carries the projector in the
-          * lane after the coordinate. */
-         const float q = s[0][2] != 0.0f ? s[0][2] : 1.0f;
+         /* 2D projective: nir_to_rc_lower_tex packs the projector in W,
+          * the lane the hardware divides by, and leaves Z undefined. */
+         const float q = s[0][3] != 0.0f ? s[0][3] : 1.0f;
          const float c[4] = {s[0][0] / q, s[0][1] / q, 0.0f, 1.0f};
          eval_tex(inst->U.I.TexSrcUnit, c, r);
          break;
@@ -944,8 +944,8 @@ build_floor_round(void)
    return b.shader;
 }
 
-/* Projective sampling: the entry packing carries the projector in the
- * lane after the coordinate and selection picks TXP by the width rule. */
+/* Projective sampling: the entry packing carries the projector in W
+ * with Z undefined, and selection picks TXP by the width rule. */
 static nir_shader *
 build_txp_modulate(void)
 {

@@ -83,6 +83,7 @@ struct r300_blend_state {
     struct pipe_blend_state state;
 
     uint32_t cb_clamp[COLORMASK_NUM_SWIZZLES][8];
+    uint32_t cb_clamp_masked_write[COLORMASK_NUM_SWIZZLES][8];
     uint32_t cb_noclamp[8];
     uint32_t cb_noclamp_noalpha[8];
     uint32_t cb_no_readwrite[8];
@@ -215,6 +216,15 @@ struct r300_sampler_view {
 
     /* The texture cache region for this texture. */
     uint32_t texcache_region;
+
+    /* A power-of-two copy that supplies the mipmaps of an NPOT texture, and
+     * the write count of the texture when the copy was drawn. */
+    struct pipe_sampler_view *padded_view;
+    unsigned padded_write_count;
+
+    /* Set on the view of such a copy: the texture fills only this part of it. */
+    bool scale_coords;
+    float coord_scale[2];
 };
 
 struct r300_texture_sampler_state {
@@ -235,6 +245,9 @@ struct r300_textures_state {
     /* Textures. */
     struct r300_sampler_view *sampler_views[16];
     int sampler_view_count;
+    /* The padded copy that replaces a view in the next draw, or NULL. Each
+     * entry belongs to the view in the same slot. */
+    struct r300_sampler_view *padded_views[16];
     /* Sampler states. */
     struct r300_sampler_state *sampler_states[16];
     int sampler_state_count;
@@ -244,6 +257,14 @@ struct r300_textures_state {
     uint32_t tx_enable;         /* R300_TX_ENABLE: 0x4101 */
     struct r300_texture_sampler_state regs[16];
 };
+
+/* The view that the hardware samples on a texture unit. */
+static inline struct r300_sampler_view *
+r300_unit_view(const struct r300_textures_state *state, unsigned unit)
+{
+    return state->padded_views[unit] ? state->padded_views[unit]
+                                     : state->sampler_views[unit];
+}
 
 struct r300_vertex_stream_state {
     /* R300_VAP_PROG_STREAK_CNTL_[0-7] */
@@ -343,9 +364,8 @@ struct r300_surface {
 struct r300_texture_desc {
     /* Width, height, and depth.
      * Most of the time, these are equal to pipe_texture::width0, height0,
-     * and depth0. However, NPOT 3D textures must have dimensions aligned
-     * to POT, and this is the only case when these variables differ from
-     * pipe_texture. */
+     * and depth0. However, NPOT 3D and cube textures must have dimensions
+     * aligned to POT. */
     unsigned width0, height0, depth0;
 
     /* Buffer tiling.
@@ -420,7 +440,18 @@ struct r300_resource
     /* This is the level tiling flags were last time set for.
      * It's used to prevent redundant tiling-flags changes from happening.*/
     unsigned surface_level;
+
+    /* Counts the writes that can change a texel, so that a padded copy knows
+     * when it is out of date. Contexts share a texture, so access is atomic. */
+    unsigned write_count;
 };
+
+static inline void
+r300_count_texture_write(struct pipe_resource *texture)
+{
+    if (texture)
+        p_atomic_inc(&((struct r300_resource *)texture)->write_count);
+}
 
 struct r300_vertex_element_state {
     unsigned count;
@@ -632,9 +663,10 @@ struct r300_context {
      * r300_render_get_vertex_info. */
     bool in_swtcl_layout_rebuild;
     /* SWTCL gl_FrontFacing delivery on R300-class parts: the rasterizer has no
-     * RS WRITE_BACKFACE encoding (an R500 addition), so the draw module computes
-     * the face per filled triangle and the RS routes it as a vertex texcoord
-     * into the FS face input. Set per draw at draw entry. */
+     * RS WRITE_BACKFACE encoding (an R500 addition), so the draw module supplies
+     * the winding of a triangle or the front-facing constant of a point or line,
+     * and the RS routes it as a vertex texcoord into the FS face input. Set per
+     * draw at draw entry. */
     bool frontface_via_draw;
     /* SWTCL analytic-derivative delivery on R300-class parts: the FS has no
      * dFdx/dFdy hardware, so the draw module solves the per-triangle gradient of
@@ -988,6 +1020,7 @@ void r300_set_clip_discard_distance(struct r300_context *r300, float distance);
 
 /* r300_blit.c */
 void r300_decompress_zmask(struct r300_context *r300);
+void r300_update_padded_views(struct r300_context *r300);
 void r300_decompress_zmask_locked_unsafe(struct r300_context *r300);
 void r300_decompress_zmask_locked(struct r300_context *r300);
 bool r300_is_blit_supported(enum pipe_format format);
@@ -1050,6 +1083,7 @@ enum r300_fb_state_change {
 void r300_mark_fb_state_dirty(struct r300_context *r300,
                               enum r300_fb_state_change change);
 void r300_mark_vs_code_dirty(struct r300_context *r300);
+void r300_bind_vertex_shader_variant(struct r300_context *r300);
 void r300_mark_fs_code_dirty(struct r300_context *r300);
 
 struct pipe_sampler_view *

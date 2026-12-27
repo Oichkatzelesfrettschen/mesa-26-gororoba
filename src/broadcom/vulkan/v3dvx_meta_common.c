@@ -1415,7 +1415,7 @@ v3dX(meta_copy_buffer)(struct v3dv_cmd_buffer *cmd_buffer,
       uint32_t cur_dst = dst_offset + region->dstOffset;
 
       while (num_pixels > 0) {
-         uint32_t width = MIN2(num_pixels, V3D_TFU_MAX_DIM);
+         uint32_t width = v3d_tfu_raster_job_width(num_pixels, cpp);
          uint32_t height = MAX2(1, MIN2(num_pixels / width, V3D_TFU_MAX_DIM));
          uint32_t pixels_this_job = width * height;
          assert(pixels_this_job <= num_pixels);
@@ -1490,7 +1490,7 @@ v3dX(meta_copy_buffer)(struct v3dv_cmd_buffer *cmd_buffer,
       framebuffer_size_for_pixel_count(num_items, &width, &height);
 
       v3dv_job_start_frame(job, width, height, 1, true, 1, internal_bpp,
-                           4 * v3d_internal_bpp_words(internal_bpp), false);
+                           4 * v3d_internal_bpp_words(internal_bpp), false, NULL);
 
       struct v3dv_meta_framebuffer framebuffer;
       v3dX(meta_framebuffer_init)(&framebuffer, vk_format, internal_type,
@@ -1551,16 +1551,18 @@ meta_fill_buffer_tfu_stride0(struct v3dv_cmd_buffer *cmd_buffer,
     *      cmd buffer). On miss, a fresh BO is allocated, mapped, filled
     *      with the pattern, and cached.
     */
-   const uint32_t src_size = V3D_TFU_MAX_DIM * cpp;
+   const uint32_t src_size = V3D_TFU_RASTER_SINGLE_ROW_MAX * cpp;
    struct v3dv_bo *src_bo = NULL;
 
    if (data == 0) {
       mtx_lock(&device->meta.mtx);
       struct v3dv_bo *zero_bo = device->meta.tfu_fill_zero.src_bo;
       if (!zero_bo) {
-         zero_bo = v3dv_bo_alloc(device, src_size, "tfu_fill_zero", true);
+         zero_bo = v3dv_bo_alloc(device, src_size, "tfu_fill_zero", true,
+                                 VK_OBJECT_TYPE_DEVICE,
+                                 vk_object_to_u64_handle(&device->vk.base));
          if (zero_bo && !v3dv_bo_map(device, zero_bo, src_size)) {
-            v3dv_bo_free(device, zero_bo);
+            v3dv_bo_free(device, zero_bo, 0);
             zero_bo = NULL;
          }
          if (zero_bo) {
@@ -1577,18 +1579,20 @@ meta_fill_buffer_tfu_stride0(struct v3dv_cmd_buffer *cmd_buffer,
    } else {
       src_bo = cmd_buffer->meta.tfu_fill.src_bo;
       if (!src_bo || cmd_buffer->meta.tfu_fill.data != data) {
-         src_bo = v3dv_bo_alloc(device, src_size, "tfu_fill_src", true);
+         src_bo = v3dv_bo_alloc(device, src_size, "tfu_fill_src", true,
+                                VK_OBJECT_TYPE_COMMAND_BUFFER,
+                                vk_object_to_u64_handle(&cmd_buffer->vk.base));
          if (!src_bo) {
             v3dv_flag_oom(cmd_buffer, NULL);
             return;
          }
          if (!v3dv_bo_map(device, src_bo, src_size)) {
-            v3dv_bo_free(device, src_bo);
+            v3dv_bo_free(device, src_bo, 0);
             v3dv_flag_oom(cmd_buffer, NULL);
             return;
          }
          uint32_t *map = (uint32_t *)src_bo->map;
-         for (uint32_t i = 0; i < V3D_TFU_MAX_DIM; i++)
+         for (uint32_t i = 0; i < V3D_TFU_RASTER_SINGLE_ROW_MAX; i++)
             map[i] = data;
 
          v3dv_cmd_buffer_add_private_obj(
@@ -1600,7 +1604,7 @@ meta_fill_buffer_tfu_stride0(struct v3dv_cmd_buffer *cmd_buffer,
 
    uint32_t remaining = num_pixels;
    while (remaining > 0) {
-      uint32_t width = MIN2(remaining, V3D_TFU_MAX_DIM);
+      uint32_t width = v3d_tfu_raster_job_width(remaining, cpp);
       uint32_t height = MAX2(1, MIN2(remaining / width, V3D_TFU_MAX_DIM));
       uint32_t pixels_this_job = width * height;
       assert(pixels_this_job <= remaining);
@@ -1627,6 +1631,51 @@ meta_fill_buffer_tfu_stride0(struct v3dv_cmd_buffer *cmd_buffer,
 
 #endif
 
+#if V3D_VERSION >= 71
+static void
+meta_fill_buffer_tfu_ccol(struct v3dv_cmd_buffer *cmd_buffer,
+                          struct v3dv_bo *bo,
+                          uint32_t offset,
+                          uint32_t size,
+                          uint32_t data)
+{
+   const uint32_t cpp = 4;
+   uint32_t num_pixels = size / cpp;
+
+   const struct v3dv_format *format =
+      v3dX(get_format)(VK_FORMAT_R8G8B8A8_UINT);
+   assert(format && format->plane_count == 1);
+
+   const uint32_t icfg =
+      (V3D71_TFU_ICFG_FORMAT_CONSTANT_COLOUR << V3D71_TFU_ICFG_IFORMAT_SHIFT) |
+      (format->planes[0].tex_type << V3D71_TFU_ICFG_OTYPE_SHIFT);
+
+   uint32_t remaining = num_pixels;
+   while (remaining > 0) {
+      uint32_t width = v3d_tfu_raster_job_width(remaining, cpp);
+      uint32_t height = MAX2(1, MIN2(remaining / width, V3D_TFU_MAX_DIM));
+      uint32_t pixels_this_job = width * height;
+      assert(pixels_this_job <= remaining);
+
+      struct drm_v3d_submit_tfu tfu = {
+         .icfg = icfg,
+         .ioa = bo->offset + offset,
+         .ios = (height << 16) | width,
+         .bo_handles = { bo->handle },
+         .v71 = {
+            .ioc = (V3D71_TFU_IOC_FORMAT_RASTER << V3D71_TFU_IOC_FORMAT_SHIFT) |
+                   (width << V3D71_TFU_IOC_STRIDE_SHIFT),
+            .ccol = { data },
+         },
+      };
+      v3dv_cmd_buffer_add_tfu_job(cmd_buffer, &tfu);
+
+      remaining -= pixels_this_job;
+      offset += pixels_this_job * cpp;
+   }
+}
+#endif
+
 void
 v3dX(meta_fill_buffer)(struct v3dv_cmd_buffer *cmd_buffer,
                        struct v3dv_bo *bo,
@@ -1637,13 +1686,20 @@ v3dX(meta_fill_buffer)(struct v3dv_cmd_buffer *cmd_buffer,
    assert(size > 0 && size % 4 == 0);
    assert(offset + size <= bo->size);
 
-#if V3D_VERSION >= 71 && !USE_V3D_SIMULATOR
-   /* The V3D simulator does not implement TFU stride-0 input and would
-    * assert on this path, so fall back to the TLB-based fill there.
-    */
+#if V3D_VERSION >= 71
    if (!V3D_DBG(DISABLE_TFU)) {
+      if (cmd_buffer->device->pdevice->has_tfu_ccol) {
+         meta_fill_buffer_tfu_ccol(cmd_buffer, bo, offset, size, data);
+         return;
+      }
+
+#if !USE_V3D_SIMULATOR
+      /* The V3D simulator does not implement TFU stride-0 input and would
+       * assert on this path, so fall back to the TLB-based fill there.
+       */
       meta_fill_buffer_tfu_stride0(cmd_buffer, bo, offset, size, data);
       return;
+#endif
    }
 #endif
 
@@ -1661,7 +1717,7 @@ v3dX(meta_fill_buffer)(struct v3dv_cmd_buffer *cmd_buffer,
       framebuffer_size_for_pixel_count(num_items, &width, &height);
 
       v3dv_job_start_frame(job, width, height, 1, true, 1, internal_bpp,
-                           4 * v3d_internal_bpp_words(internal_bpp), false);
+                           4 * v3d_internal_bpp_words(internal_bpp), false, NULL);
 
       struct v3dv_meta_framebuffer framebuffer;
       v3dX(meta_framebuffer_init)(&framebuffer, VK_FORMAT_R8G8B8A8_UINT,

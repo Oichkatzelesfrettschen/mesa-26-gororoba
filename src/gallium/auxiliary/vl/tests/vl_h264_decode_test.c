@@ -336,7 +336,6 @@ main(void)
    struct pipe_video_codec templat = {0};
    templat.profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE;
    templat.entrypoint = PIPE_VIDEO_ENTRYPOINT_BITSTREAM;
-   templat.chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420;
    templat.width = MB;
    templat.height = MB;
    templat.max_references = 1;

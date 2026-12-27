@@ -51,6 +51,7 @@ DEPS=(
     libelf-dev
     libexpat1-dev
     "libllvm${LLVM_VERSION}"
+    "libllvmspirvlib-${LLVM_VERSION}-dev"
     libpng-dev
     libvulkan-dev
     libx11-dev
@@ -71,9 +72,11 @@ DEPS=(
     libwayland-dev
     libwayland-egl-backend-dev
     "llvm-${LLVM_VERSION}-dev"
+    "llvm-spirv-${LLVM_VERSION}"
     ninja-build
     openssh-server
     pkgconf
+    python3-flatbuffers
     python3-mako
     python3-pil
     python3-pip
@@ -109,11 +112,11 @@ arch=armhf
 
 . .gitlab-ci/container/build-mold.sh
 
-. .gitlab-ci/container/build-llvm-spirv.sh
-
 . .gitlab-ci/container/build-libclc.sh
 
 . .gitlab-ci/container/build-rust.sh build
+
+. .gitlab-ci/container/build-sccache.sh
 
 . .gitlab-ci/container/build-bindgen.sh
 

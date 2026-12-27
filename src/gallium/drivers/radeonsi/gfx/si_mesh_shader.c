@@ -10,6 +10,8 @@
 #include "si_gfx.h"
 #include "util/u_upload_mgr.h"
 
+#include "ac_cmdbuf_cp.h"
+
 #define SI_MESH_PIPELINE_STATE_DIRTY_MASK \
    (BITFIELD_BIT(MESA_SHADER_TASK) | \
     BITFIELD_BIT(MESA_SHADER_MESH) | \
@@ -159,9 +161,13 @@ static void si_emit_draw_mesh_tasks_ace_packets(struct si_context *sctx,
    unsigned dispatch_initiator =
       S_00B800_COMPUTE_SHADER_EN(1) |
       S_00B800_DISABLE_DISP_PREMPT_EN(1) |
-      S_00B800_ORDER_MODE(1) |
       S_00B800_TUNNEL_ENABLE(1) |
       S_00B800_CS_W32_EN(shader->wave_size == 32);
+
+   if (sctx->gfx_level >= GFX13)
+      dispatch_initiator |= S_00B800_ORDER_MODE_GFX13(1);
+   else
+      dispatch_initiator |= S_00B800_ORDER_MODE_GFX6(1);
 
    if (info->indirect) {
       si_emit_buffered_compute_sh_regs(sctx, cs);
@@ -632,13 +638,11 @@ static void si_emit_task_shader_packets(struct si_context *sctx)
 
    unsigned threads_per_threadgroup =
       workgroup_size[0] * workgroup_size[1] * workgroup_size[2];
-   unsigned waves_per_threadgroup =
+   unsigned waves_per_workgroup =
       DIV_ROUND_UP(threads_per_threadgroup, shader->wave_size);
-   unsigned threadgroups_per_cu = waves_per_threadgroup == 1 ? 2 : 1;
    unsigned compute_resource_limits =
-      ac_get_compute_resource_limits(&sctx->screen->info, waves_per_threadgroup,
-                                     sctx->cs_max_waves_per_sh,
-                                     threadgroups_per_cu);
+      ac_get_compute_resource_limits(&sctx->screen->info, waves_per_workgroup,
+                                     sctx->cs_max_waves_per_sh);
 
    uint32_t num_threads[3];
    if (sctx->gfx_level >= GFX12) {
@@ -771,7 +775,7 @@ static void handle_indirect_resource(struct si_context *sctx, struct si_resource
 
    /* Indirect buffers are read through L2 on GFX9-GFX11, but not other hw. */
    if (sscreen->info.cp_sdma_ge_use_system_memory_scope && res->L2_cache_dirty) {
-      si_set_barrier_flags(sctx, SI_BARRIER_WB_L2 | SI_BARRIER_PFP_SYNC_ME);
+      si_set_barrier_flags(sctx, AC_BARRIER_WB_L2 | AC_BARRIER_PFP_SYNC_ME);
       res->L2_cache_dirty = false;
    }
 
@@ -787,8 +791,8 @@ static void si_emit_task_wait_packets(struct si_context *sctx)
    si_cp_write_data(sctx, sctx->task_wait_buf, 0, 4, V_371_MEMORY, V_371_MICRO_ENGINE,
                     &sctx->task_wait_count);
 
-   si_cp_wait_mem(sctx, sctx->gfx_cs.gang_cs, sctx->task_wait_buf->gpu_address,
-                  sctx->task_wait_count, 0xffffffff, WAIT_REG_MEM_EQUAL);
+   ac_emit_cp_wait_mem(&sctx->gfx_cs.gang_cs->current, sctx->task_wait_buf->gpu_address,
+                       sctx->task_wait_count, 0xffffffff, WAIT_REG_MEM_EQUAL);
 
    sctx->last_task_wait_count = sctx->task_wait_count;
 }
@@ -864,7 +868,7 @@ static void si_draw_mesh_tasks(struct pipe_context *ctx,
    if (sctx->bo_list_add_all_mesh_resources)
       si_mesh_resources_add_all_to_bo_list(sctx);
 
-   if (unlikely(sctx->sqtt_enabled)) {
+   if (unlikely(si_is_sqtt_active(sctx))) {
       enum rgp_sqtt_marker_event_type event;
       if (info->indirect) {
          if (info->indirect_draw_count) {
@@ -887,7 +891,7 @@ static void si_draw_mesh_tasks(struct pipe_context *ctx,
       si_emit_draw_mesh_shader_only_packets(sctx, info);
    }
 
-   if (unlikely(sctx->sqtt_enabled)) {
+   if (unlikely(si_is_sqtt_active(sctx))) {
       radeon_begin(&sctx->gfx_cs);
       radeon_event_write(V_028A90_THREAD_TRACE_MARKER);
       radeon_end();

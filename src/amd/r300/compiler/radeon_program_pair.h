@@ -13,6 +13,7 @@
 #include "radeon_program_constants.h"
 
 struct radeon_compiler;
+struct rc_instruction;
 
 /**
  * \file
@@ -91,6 +92,8 @@ struct rc_pair_instruction_source *rc_pair_get_src(struct rc_pair_instruction *p
 
 int rc_pair_get_src_index(struct rc_pair_instruction *pair_inst,
                           struct rc_pair_instruction_source *src);
+
+void rc_pair_update_source_usage(struct rc_pair_instruction *pair);
 /*@}*/
 
 /**
@@ -115,6 +118,12 @@ void rc_pair_remove_dead_sources(struct radeon_compiler *c, void *user);
  * lanes and true is returned; on failure (a source-slot, presubtract, or
  * output/ALU-result conflict) rgb is left unchanged and false is returned. */
 bool rc_pair_try_merge(struct rc_pair_instruction *rgb, struct rc_pair_instruction *alpha);
+
+/* True when inst's presubtract operation reads a component of a temporary that
+ * the immediately preceding pair writes, the hazard that requires the NOP bit
+ * on that preceding pair.  A write to components the presubtract result does
+ * not consume needs no NOP. */
+bool rc_pair_reads_presub_from_prev(struct rc_instruction *inst);
 /*@}*/
 
 #endif /* __RADEON_PROGRAM_PAIR_H_ */
