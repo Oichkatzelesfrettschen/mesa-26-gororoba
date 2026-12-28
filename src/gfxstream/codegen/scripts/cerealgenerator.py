@@ -187,7 +187,7 @@ def envGetOrDefault(key, default=None):
         return os.environ[key]
     return default
 
-# ---- methods overriding base class ----
+# Methods overriding the base class:
 # beginFile(genOpts)
 # endFile()
 # beginFeature(interface, emit)
@@ -449,6 +449,7 @@ using DlSymFunc = void* (void*, const char*);
 """
 
         dispatchImplIncludes = """
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

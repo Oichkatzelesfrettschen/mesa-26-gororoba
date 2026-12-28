@@ -217,9 +217,95 @@ bool vulkan_dispatch_check_%s_%s(
             "out->%s = (%s)%s->vkGetDeviceProcAddr(%s, \"%s\")" % \
             (apiname, typedecl, dispatch, device, apiname))
 
+    def commandAliases(self):
+        # Maps each canonical command of the registry to the names the
+        # registry lists as its aliases, in registry order.
+        aliasOf = {}
+        for command in self.typeInfo.generator.registry.reg.iter("command"):
+            if command.get("alias") is not None:
+                aliasOf[command.get("name")] = command.get("alias")
+
+        aliases = {}
+        for alias, canonical in aliasOf.items():
+            seen = {alias}
+            while canonical in aliasOf:
+                if canonical in seen:
+                    raise ValueError("command alias cycle at " + canonical)
+                seen.add(canonical)
+                canonical = aliasOf[canonical]
+            aliases.setdefault(canonical, []).append(alias)
+        return aliases
+
+    # Promotion of an extension to core keeps its command names as aliases
+    # (Vulkan specification, "Extending Vulkan", Promotion), so a driver
+    # older than the promotion exports a command under the extension name
+    # alone: Vulkan 1.1 with VK_KHR_timeline_semaphore has
+    # vkWaitSemaphoresKHR and returns null for vkWaitSemaphores. The guest
+    # encodes both names as one opcode, which the decoder calls through the
+    # canonical entry. The table lists each alias name of each command in
+    # the dispatch, and foldCommandAliases gives each canonical entry a
+    # lookup left null the first of its alias names that resolves.
+    def emitAliasFoldSupport(self, cgen, apis):
+        aliases = self.commandAliases()
+
+        cgen.line("""
+namespace {
+
+// One alias name of a command, with the offset of the command's entry in VulkanDispatch.
+struct CommandAlias {
+    size_t entryOffset;
+    const char* canonical;
+    const char* alias;
+};
+
+const CommandAlias kCommandAliases[] = {""")
+        for vulkanApi, _typeDecl, feature in apis:
+            for alias in aliases.get(vulkanApi.name, []):
+                self.syncFeature(cgen, feature)
+                cgen.line("{offsetof(VulkanDispatch, %s), \"%s\", \"%s\"}," %
+                          (vulkanApi.name, vulkanApi.name, alias))
+        self.syncFeature(cgen, "")
+        cgen.line("""};
+
+// A driver older than the promotion of a command exports it under the extension name alone:
+// Vulkan 1.1 with VK_KHR_timeline_semaphore has vkWaitSemaphoresKHR and returns null for
+// vkWaitSemaphores. The decoder calls through the canonical entry, so each canonical entry that
+// the lookup left null takes the first of its alias names that resolves.
+template <typename Lookup>
+void foldCommandAliases(VulkanDispatch* out, const char* tableKind, Lookup lookup) {
+    uint32_t folded = 0;
+    const CommandAlias* first = nullptr;
+    for (const CommandAlias& commandAlias : kCommandAliases) {
+        char* entry = reinterpret_cast<char*>(out) + commandAlias.entryOffset;
+        PFN_vkVoidFunction current = nullptr;
+        memcpy(&current, entry, sizeof(current));
+        if (current) continue;
+        PFN_vkVoidFunction resolved = lookup(commandAlias.alias);
+        if (!resolved) continue;
+        memcpy(entry, &resolved, sizeof(resolved));
+        if (folded == 0) first = &commandAlias;
+        ++folded;
+    }
+    if (folded > 0) {
+        GFXSTREAM_INFO("%s dispatch: %u commands resolve under an alias name alone (first: %s <- %s)",
+                       tableKind, folded, first->canonical, first->alias);
+    }
+}
+
+}  // namespace
+""")
+
     def onEnd(self):
         self.cgenHeader.line("};")
         self.module.appendHeader(self.cgenHeader.swapCode())
+
+        allApis = \
+            self.apisToGet["global"] + \
+            self.apisToGet["global-instance"] + \
+            self.apisToGet["instance"] + \
+            self.apisToGet["device"] + \
+            self.apisToGet.get("global-only", [])
+        self.emitAliasFoldSupport(self.cgenImpl, allApis)
 
         # Getting dispatch tables from the loader
         self.cgenImpl.line("""
@@ -249,6 +335,8 @@ void init_vulkan_dispatch_from_system_loader(
             self.makeDlsymCall(self.cgenImpl, vulkanApi.name, typeDecl)
 
         self.syncFeature(self.cgenImpl, "")
+        self.cgenImpl.stmt(
+            "foldCommandAliases(out, \"loader\", [&](const char* name) { return (PFN_vkVoidFunction)dlSymFunc(lib, name); })")
         self.cgenImpl.endBlock()
 
         # Getting instance dispatch tables
@@ -274,6 +362,8 @@ void init_vulkan_dispatch_from_instance(
                 self.cgenImpl, "vk", "instance", vulkanApi.name, typeDecl)
 
         self.syncFeature(self.cgenImpl, "")
+        self.cgenImpl.stmt(
+            "foldCommandAliases(out, \"instance\", [&](const char* name) { return vk->vkGetInstanceProcAddr(instance, name); })")
         self.cgenImpl.endBlock()
 
         # Getting device dispatch tables
@@ -299,6 +389,8 @@ void init_vulkan_dispatch_from_device(
                 self.cgenImpl, "vk", "device", vulkanApi.name, typeDecl)
 
         self.syncFeature(self.cgenImpl, "")
+        self.cgenImpl.stmt(
+            "foldCommandAliases(out, \"device\", [&](const char* name) { return vk->vkGetDeviceProcAddr(device, name); })")
         self.cgenImpl.endBlock()
 
         # Check Vulkan 1.0 / 1.1 functions
