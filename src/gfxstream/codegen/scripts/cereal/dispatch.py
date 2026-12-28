@@ -227,18 +227,24 @@ bool vulkan_dispatch_check_%s_%s(
 
         aliases = {}
         for alias, canonical in aliasOf.items():
+            seen = {alias}
             while canonical in aliasOf:
+                if canonical in seen:
+                    raise ValueError("command alias cycle at " + canonical)
+                seen.add(canonical)
                 canonical = aliasOf[canonical]
             aliases.setdefault(canonical, []).append(alias)
         return aliases
 
-    # A driver older than the promotion of a command exports it under the
-    # extension name alone: Vulkan 1.1 with VK_KHR_timeline_semaphore has
+    # Promotion of an extension to core keeps its command names as aliases
+    # (Vulkan specification, "Extending Vulkan", Promotion), so a driver
+    # older than the promotion exports a command under the extension name
+    # alone: Vulkan 1.1 with VK_KHR_timeline_semaphore has
     # vkWaitSemaphoresKHR and returns null for vkWaitSemaphores. The guest
     # encodes both names as one opcode, which the decoder calls through the
-    # canonical entry. The table lists each alias name of each command in the
-    # dispatch, and foldCommandAliases gives each canonical entry a lookup
-    # left null the first of its alias names that resolves.
+    # canonical entry. The table lists each alias name of each command in
+    # the dispatch, and foldCommandAliases gives each canonical entry a
+    # lookup left null the first of its alias names that resolves.
     def emitAliasFoldSupport(self, cgen, apis):
         aliases = self.commandAliases()
 
@@ -297,7 +303,8 @@ void foldCommandAliases(VulkanDispatch* out, const char* tableKind, Lookup looku
             self.apisToGet["global"] + \
             self.apisToGet["global-instance"] + \
             self.apisToGet["instance"] + \
-            self.apisToGet["device"]
+            self.apisToGet["device"] + \
+            self.apisToGet.get("global-only", [])
         self.emitAliasFoldSupport(self.cgenImpl, allApis)
 
         # Getting dispatch tables from the loader
